@@ -32,6 +32,10 @@ final class SereinApi {
                 .getString("api_base", "https://api.example.invalid");
     }
     String baseUrl() { return baseUrl; }
+    private static String encodeQueryValue(String value) {
+        try { return java.net.URLEncoder.encode(value, StandardCharsets.UTF_8.name()); }
+        catch (java.io.UnsupportedEncodingException impossible) { throw new AssertionError(impossible); }
+    }
     String normalizeBaseUrl(String value) {
         String clean = value == null ? "" : value.trim().replaceAll("/+$", "");
         try { URL parsed = new URL(clean); if (!"https".equalsIgnoreCase(parsed.getProtocol()) || parsed.getHost().isEmpty() || parsed.getUserInfo()!=null || (parsed.getPath()!=null&&!parsed.getPath().isEmpty()&&!parsed.getPath().equals("/")) || parsed.getQuery()!=null || parsed.getRef()!=null) throw new IllegalArgumentException("Use an HTTPS server origin without a path, credentials, or query values."); }
@@ -91,7 +95,7 @@ final class SereinApi {
     void settings(Callback cb) { request("GET", "/api/v1/settings", null, cb); }
     void messageHistory(String afterCreatedAt, String afterId, Callback cb) {
         String path="/api/v1/messages?limit=100";
-        if(afterCreatedAt!=null&&afterId!=null)try{path+="&after_created_at="+java.net.URLEncoder.encode(afterCreatedAt,"UTF-8")+"&after_id="+java.net.URLEncoder.encode(afterId,"UTF-8");}catch(Exception ignored){}
+        if(afterCreatedAt!=null&&afterId!=null)path+="&after_created_at="+encodeQueryValue(afterCreatedAt)+"&after_id="+encodeQueryValue(afterId);
         request("GET", path, null, cb);
     }
     void acknowledgeMessage(String id, Callback cb) { request("POST", "/api/v1/messages/" + id + "/ack", new JSONObject(), cb); }
@@ -127,18 +131,18 @@ final class SereinApi {
     CompletableFuture<JSONObject> promoteMainDevice(){return future("POST","/api/v1/devices/main",new JSONObject()).thenApply(value->(JSONObject)value);}
     CompletableFuture<Object> historyPage(String afterCreatedAt, String afterId) {
         String path="/api/v1/messages?limit=100";
-        if(afterCreatedAt!=null&&afterId!=null)try{path+="&after_created_at="+java.net.URLEncoder.encode(afterCreatedAt,"UTF-8")+"&after_id="+java.net.URLEncoder.encode(afterId,"UTF-8");}catch(Exception ignored){}
+        if(afterCreatedAt!=null&&afterId!=null)path+="&after_created_at="+encodeQueryValue(afterCreatedAt)+"&after_id="+encodeQueryValue(afterId);
         return future("GET", path, null);
     }
     CompletableFuture<JSONObject> messageDeletionsPage(String afterCreatedAt,String afterId) {
         String path="/api/v1/messages/deletions?limit=100";
-        if(afterCreatedAt!=null&&afterId!=null)path+="&after_created_at="+java.net.URLEncoder.encode(afterCreatedAt,java.nio.charset.StandardCharsets.UTF_8)+"&after_id="+java.net.URLEncoder.encode(afterId,java.nio.charset.StandardCharsets.UTF_8);
+        if(afterCreatedAt!=null&&afterId!=null)path+="&after_created_at="+encodeQueryValue(afterCreatedAt)+"&after_id="+encodeQueryValue(afterId);
         return future("GET",path,null).thenApply(value->(JSONObject)value);
     }
     CompletableFuture<Object> deleteMessages(String scope,JSONArray messages){try{return future("POST","/api/v1/messages/deletions",new JSONObject().put("scope",scope).put("messages",messages));}catch(Exception error){CompletableFuture<Object> failed=new CompletableFuture<>();failed.completeExceptionally(error);return failed;}}
     CompletableFuture<Object> expiredMessagesPage(String contactId,String afterCreatedAt,String afterId) {
-        String path="/api/v1/messages/expiries?limit=100&contact_id="+java.net.URLEncoder.encode(contactId,java.nio.charset.StandardCharsets.UTF_8);
-        if(afterCreatedAt!=null&&afterId!=null)path+="&after_created_at="+java.net.URLEncoder.encode(afterCreatedAt,java.nio.charset.StandardCharsets.UTF_8)+"&after_id="+java.net.URLEncoder.encode(afterId,java.nio.charset.StandardCharsets.UTF_8);
+        String path="/api/v1/messages/expiries?limit=100&contact_id="+encodeQueryValue(contactId);
+        if(afterCreatedAt!=null&&afterId!=null)path+="&after_created_at="+encodeQueryValue(afterCreatedAt)+"&after_id="+encodeQueryValue(afterId);
         return future("GET",path,null);
     }
     CompletableFuture<Object> sendEnvelopeFuture(String id, String deviceId, String iv, String ciphertext, int cryptoVersion) {

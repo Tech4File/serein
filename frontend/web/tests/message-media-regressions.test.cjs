@@ -69,7 +69,7 @@ test('emoji picker keeps the composer focused by default, exposes an accessible 
 });
 
 test('presence is refreshed while visible and immediately when the web client regains focus', () => {
-  assert.match(app, /setInterval\(\(\)=>\{if\(state\.user&&document\.visibilityState==='visible'\)refreshContacts\(\)\.catch\(\(\)=>\{\}\);\},8000\)/);
+  assert.match(app, /setInterval\(\(\)=>\{if\(state\.user&&document\.visibilityState==='visible'\)refreshContacts\(\)\.catch\(\(\)=>\{\}\);\},20000\)/);
   assert.match(app, /window\.addEventListener\('focus',[\s\S]*?refreshContacts\(\)\.catch\(\(\)=>\{\}\)/);
   assert.match(app, /renderSelectedContactProfilePresence\(next\)/);
   assert.match(app, /contact-presence-dot/);

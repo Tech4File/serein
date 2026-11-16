@@ -3,6 +3,8 @@ plugins { id 'com.android.application' }
 android {
     namespace 'io.serein.chat'
     compileSdk 35
+    // Keep Android CMake on the same NDK revision used by the Rust cross-build and CI.
+    ndkVersion '27.2.12479018'
     // AGP 8 disables BuildConfig generation by default; instrumentation tests
     // compare the packaged app version with the shared native-core version.
     buildFeatures { buildConfig true }
@@ -54,7 +56,24 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
 
+def sereinRepositoryRoot = rootProject.projectDir.parentFile.parentFile
+def androidCoreAbis = ['arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64']
+def androidCoreOutputs = files(androidCoreAbis.collectMany { abi ->
+    [file("${sereinRepositoryRoot}/target/native-core/android/${abi}/libserein_core.a"),
+     file("${sereinRepositoryRoot}/target/native-core/android/${abi}/serein_core.h")]
+ })
+
 def buildSereinCoreAndroid = tasks.register('buildSereinCoreAndroid', Exec) {
+    inputs.files(files(
+        fileTree("${sereinRepositoryRoot}/crates/serein-core/src"),
+        file("${sereinRepositoryRoot}/crates/serein-core/Cargo.toml"),
+        file("${sereinRepositoryRoot}/crates/serein-core/include/serein_core.h"),
+        file("${sereinRepositoryRoot}/Cargo.toml"),
+        file("${sereinRepositoryRoot}/Cargo.lock"),
+        file("${sereinRepositoryRoot}/VERSION"),
+        file("${sereinRepositoryRoot}/scripts/build_native_core.sh")
+    ))
+    outputs.files(androidCoreOutputs)
     workingDir rootProject.projectDir
     commandLine 'bash', '../../scripts/build_native_core.sh', 'android'
 }

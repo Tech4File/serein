@@ -1011,3 +1011,61 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { border-radiu
 /* Cross-device message selection and deletion */
 .message-selection-bar{display:flex;align-items:center;gap:8px;width:min(680px,calc(100% - 28px));margin:8px auto 2px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:10px;background:var(--surface);box-shadow:0 3px 12px #12202a0a;color:var(--text);font-size:max(12px,calc(12px * var(--font-scale,1)))}
 .message-selection-bar[hidden]{display:none}.message-selection-bar span{flex:1;font-weight:700}.message-selection-bar button{border:1px solid var(--border);border-radius:8px;padding:6px 11px;background:var(--surface);color:var(--text);font:inherit;cursor:pointer}.message-selection-bar button.danger{border-color:#cc6464;color:#b42318}.message-row.selected .bubble{outline:3px solid color-mix(in srgb,var(--accent) 72%,transparent);outline-offset:2px}.message-row{cursor:context-menu}.message-row.selected{cursor:pointer}.confirm-dialog .confirm-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
+
+
+/* Final media/picker sizing: preserve intrinsic media width and give GIFs one vertical scroll owner. */
+.message-row > .bubble { flex: 0 1 auto; box-sizing: border-box; }
+.message-row > .bubble.bubble-media { width: fit-content; max-width: min(76%, 390px); }
+.chat-media-preview { width: fit-content; max-width: min(100%, 360px); box-sizing: border-box; }
+.chat-media-content, .chat-gif-frame { width: auto; height: auto; max-width: 100%; }
+.chat-media-content { max-height: 300px; }
+.chat-gif-frame { max-height: 300px; }
+@media (max-width: 680px) {
+  .message-row > .bubble.bubble-media { max-width: min(86%, 344px); }
+  .chat-media-preview { max-width: min(100%, 320px); }
+  .chat-media-content, .chat-gif-frame { max-height: 240px; }
+}
+
+.emoji-picker { min-height: 0; }
+.emoji-panel, .gif-panel {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.emoji-search-row, .gif-search { flex: 0 0 auto; }
+.emoji-categories, .gif-categories {
+  min-width: 0;
+  max-height: none;
+  flex: 0 0 auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.emoji-categories::-webkit-scrollbar, .gif-categories::-webkit-scrollbar { display: none; }
+.emoji-grid, .gif-results {
+  min-height: 0;
+  max-height: none;
+  flex: 1 1 auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+}
+.gif-load-more, .gif-status, .gif-provider-note, .emoji-help { flex: 0 0 auto; }
+@media (min-width: 681px) {
+  .emoji-picker { height: min(52dvh, 520px, calc(100dvh - 230px)); }
+}
+@media (max-width: 680px) {
+  .emoji-picker { height: min(54dvh, 430px, calc(100dvh - 118px - env(safe-area-inset-bottom))); }
+}
+@media (max-width: 370px) {
+  .emoji-picker { height: min(48dvh, 350px, calc(100dvh - 108px - env(safe-area-inset-bottom))); }
+}
+@media (max-height: 520px) {
+  .emoji-picker { height: min(48dvh, calc(100dvh - 100px)); }
+}

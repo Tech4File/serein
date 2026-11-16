@@ -29,6 +29,12 @@ test('Android media preview lambdas capture a final view and transfer cleanup av
   assert.match(engine, /catch\(Throwable abortError\)\{\}throw new java\.util\.concurrent\.CompletionException/);
 });
 
+test('Android URL query encoding uses a charset-name API available from minSdk 26', () => {
+  const api = read('apps/android/app/src/main/java/io/serein/chat/SereinApi.java');
+  assert.match(api, /private static String encodeQueryValue\(String value\)[\s\S]*?URLEncoder\.encode\(value, StandardCharsets\.UTF_8\.name\(\)\)/);
+  assert.doesNotMatch(api, /URLEncoder\.encode\([^\n]*StandardCharsets\.UTF_8\)/);
+});
+
 test('Android declares adaptive launcher icons and compiles platform instrumentation APIs', () => {
   const manifest = read('apps/android/app/src/main/AndroidManifest.xml');
   const appBuild = read('apps/android/app/build.gradle');
@@ -40,4 +46,7 @@ test('Android declares adaptive launcher icons and compiles platform instrumenta
   assert.match(icon, /<monochrome android:drawable="@drawable\/ic_launcher_monochrome"/);
   assert.match(roundIcon, /<adaptive-icon/);
   assert.match(appBuild, /useLibrary 'android\.test\.base'/);
+  assert.match(appBuild, /ndkVersion '27\.2\.12479018'/);
+  assert.match(appBuild, /inputs\.files\(files\([\s\S]*?Cargo\.lock/);
+  assert.match(appBuild, /outputs\.files\(androidCoreOutputs\)/);
 });
