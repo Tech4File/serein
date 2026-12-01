@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Serein Native Call Companion",
+  "version": "0.1.0",
+  "description": "First-party local bridge for Serein QUIC/MOQT calling.",
+  "permissions": ["nativeMessaging", "storage", "scripting", "activeTab"],
+  "optional_host_permissions": ["https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_title": "Serein Call Companion",
+    "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "serein-call-companion@serein.invalid",
+      "strict_min_version": "128.0"
+    }
+  }
+}

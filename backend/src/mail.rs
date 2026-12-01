@@ -56,7 +56,10 @@ impl Mailer {
                     || url.query().is_some()
                     || url.fragment().is_some()
                 {
-                    return Err("MAIL_API_URL must be an HTTPS URL without user info, query, or fragment".into());
+                    return Err(
+                        "MAIL_API_URL must be an HTTPS URL without user info, query, or fragment"
+                            .into(),
+                    );
                 }
                 let from = parse_mailbox(&required("MAIL_FROM")?, "MAIL_FROM")?;
                 let client = reqwest::Client::builder()
@@ -68,16 +71,30 @@ impl Mailer {
                     .user_agent(concat!("Serein/", env!("CARGO_PKG_VERSION")))
                     .build()
                     .map_err(|e| format!("could not initialize mail API client: {e}"))?;
-                Backend::Api { client, endpoint, key, from }
+                Backend::Api {
+                    client,
+                    endpoint,
+                    key,
+                    from,
+                }
             }
             "smtp" => {
                 let host = required("SMTP_HOST")?;
-                if host.trim() != host || host.is_empty() || host.contains('/') || host.contains('@') {
-                    return Err("SMTP_HOST must be a hostname without whitespace, path, or user info".into());
+                if host.trim() != host
+                    || host.is_empty()
+                    || host.contains('/')
+                    || host.contains('@')
+                {
+                    return Err(
+                        "SMTP_HOST must be a hostname without whitespace, path, or user info"
+                            .into(),
+                    );
                 }
                 let tls_mode = env::var("SMTP_TLS_MODE").unwrap_or_else(|_| "starttls".to_owned());
                 let port = match env::var("SMTP_PORT") {
-                    Ok(raw) => raw.parse::<u16>().map_err(|_| "SMTP_PORT must be a valid port".to_owned())?,
+                    Ok(raw) => raw
+                        .parse::<u16>()
+                        .map_err(|_| "SMTP_PORT must be a valid port".to_owned())?,
                     Err(_) if tls_mode == "implicit" => 465,
                     Err(_) if tls_mode == "starttls" => 587,
                     Err(_) => return Err("SMTP_TLS_MODE must be 'implicit' or 'starttls'".into()),
@@ -104,7 +121,10 @@ impl Mailer {
                 if let (Some(username), Some(password)) = (username, password) {
                     builder = builder.credentials(Credentials::new(username, password));
                 }
-                Backend::Smtp { client: builder.build(), from }
+                Backend::Smtp {
+                    client: builder.build(),
+                    from,
+                }
             }
             _ => return Err("MAIL_DELIVERY must be 'disabled', 'api', or 'smtp'".into()),
         };
@@ -134,7 +154,12 @@ impl Mailer {
         );
         match &self.backend {
             Backend::Disabled => Err("Email delivery is not configured".to_owned()),
-            Backend::Api { client, endpoint, key, from } => {
+            Backend::Api {
+                client,
+                endpoint,
+                key,
+                from,
+            } => {
                 let payload = ApiMail {
                     from: from.to_string(),
                     to: [recipient],
@@ -174,7 +199,8 @@ impl Mailer {
 }
 
 fn required(name: &str) -> Result<String, String> {
-    let value = env::var(name).map_err(|_| format!("{name} is required for the selected mail provider"))?;
+    let value =
+        env::var(name).map_err(|_| format!("{name} is required for the selected mail provider"))?;
     if value.trim().is_empty() {
         return Err(format!("{name} must not be empty"));
     }
@@ -182,5 +208,7 @@ fn required(name: &str) -> Result<String, String> {
 }
 
 fn parse_mailbox(value: &str, name: &str) -> Result<Mailbox, String> {
-    value.parse().map_err(|_| format!("{name} must be a valid email mailbox"))
+    value
+        .parse()
+        .map_err(|_| format!("{name} must be a valid email mailbox"))
 }

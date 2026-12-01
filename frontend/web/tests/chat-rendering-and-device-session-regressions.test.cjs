@@ -86,18 +86,20 @@ test('native clients refresh selected-contact keys on their own foreground caden
 test('Online now is based on visible, recent WebSocket presence and not on device-session listing', () => {
   const contactHandler = backend.slice(backend.indexOf('async fn list_contacts('), backend.indexOf('async fn get_settings('));
   const devicesHandler = backend.slice(backend.indexOf('async fn list_devices('), backend.indexOf('async fn revoke_device('));
-  assert.match(contactHandler, /contact\.online\|=presence_visible&&recently_active\.unwrap_or\(false\)&&state\.peers\.contains_key\(&device_id\)/);
-  assert.match(devicesHandler, /online:recently_active&&state\.peers\.contains_key\(&id\)/);
+  assert.match(contactHandler, /contact\.online\s*\|=\s*presence_visible\s*&&\s*recently_active\.unwrap_or\(false\)\s*&&\s*state\.peers\.contains_key\(&device_id\)/);
+  assert.match(devicesHandler, /online\s*:\s*recently_active\s*&&\s*state\.peers\.contains_key\(&id\)/);
   assert.match(web, /async function refreshContacts\(\)[\s\S]*?api\('\/api\/v1\/contacts'\)/);
   assert.match(iosApi, /func refreshContactPresence\(\) async[\s\S]*?request\("\/api\/v1\/contacts"\)/);
   assert.match(android, /private void refreshContactPresence\(\)[\s\S]*?api\.contacts\(/);
 });
 
-test('device-session SQL safely maps a missing designated main to false and logs SQLx details server-side', () => {
+test('device-session SQL safely maps a missing designated main and logs useful SQL diagnostics', () => {
   const handler = backend.slice(backend.indexOf('async fn list_devices('), backend.indexOf('async fn revoke_device('));
   assert.match(handler, /query_as::<_,\(Uuid,String,String,String,String,bool,bool,bool\)>/);
   assert.match(handler, /COALESCE\(d\.id=a\.main_device_id,FALSE\)/);
-  assert.match(handler, /Err\(error\)=>\{warn!\(error=%error,"device session query failed"\)/);
+  assert.match(handler, /error=%error,"device session query failed"/);
+  const warning = handler.slice(handler.indexOf('warn!'), handler.indexOf('return api_error(StatusCode::SERVICE_UNAVAILABLE'));
+  assert.doesNotMatch(warning, /ctx\.user_id|ctx\.device_id/);
   assert.match(handler, /api_error\(StatusCode::SERVICE_UNAVAILABLE,"device sessions unavailable"\)/);
   assert.match(read('backend/migrations/0020_main_device_history_sync.sql'), /main_device_id UUID NULL/);
 });

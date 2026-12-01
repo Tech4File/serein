@@ -66,7 +66,13 @@ def androidCoreOutputs = files(androidCoreAbis.collectMany { abi ->
 def buildSereinCoreAndroid = tasks.register('buildSereinCoreAndroid', Exec) {
     inputs.files(files(
         fileTree("${sereinRepositoryRoot}/crates/serein-core/src"),
+        fileTree("${sereinRepositoryRoot}/crates/serein-quic-core/src"),
+        fileTree("${sereinRepositoryRoot}/crates/serein-quic-transport/src"),
+        fileTree("${sereinRepositoryRoot}/crates/serein-call-client/src"),
         file("${sereinRepositoryRoot}/crates/serein-core/Cargo.toml"),
+        file("${sereinRepositoryRoot}/crates/serein-quic-core/Cargo.toml"),
+        file("${sereinRepositoryRoot}/crates/serein-quic-transport/Cargo.toml"),
+        file("${sereinRepositoryRoot}/crates/serein-call-client/Cargo.toml"),
         file("${sereinRepositoryRoot}/crates/serein-core/include/serein_core.h"),
         file("${sereinRepositoryRoot}/Cargo.toml"),
         file("${sereinRepositoryRoot}/Cargo.lock"),

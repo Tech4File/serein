@@ -31,11 +31,11 @@ final class SereinChatEngine {
     interface Listener { void changed(); }
     static final class Peer {
         final String userId, deviceId, name, fingerprint;
-        final JSONObject publicJwk, layer2PublicJwk;
+        final JSONObject publicJwk, layer2PublicJwk, signingPublicJwk;
         final byte[] conversationKey, layer2Key;
         final int ratchetVersion;
         final boolean trusted;
-        Peer(String userId,String deviceId,String name,String fingerprint,JSONObject publicJwk,JSONObject layer2PublicJwk,byte[] key,byte[] layer2Key,int ratchetVersion,boolean trusted){this.userId=userId;this.deviceId=deviceId;this.name=name;this.fingerprint=fingerprint;this.publicJwk=publicJwk;this.layer2PublicJwk=layer2PublicJwk;this.conversationKey=key;this.layer2Key=layer2Key;this.ratchetVersion=ratchetVersion;this.trusted=trusted;}
+        Peer(String userId,String deviceId,String name,String fingerprint,JSONObject publicJwk,JSONObject layer2PublicJwk,JSONObject signingPublicJwk,byte[] key,byte[] layer2Key,int ratchetVersion,boolean trusted){this.userId=userId;this.deviceId=deviceId;this.name=name;this.fingerprint=fingerprint;this.publicJwk=publicJwk;this.layer2PublicJwk=layer2PublicJwk;this.signingPublicJwk=signingPublicJwk;this.conversationKey=key;this.layer2Key=layer2Key;this.ratchetVersion=ratchetVersion;this.trusted=trusted;}
     }
     private final Context context;
     private final SereinApi api;
@@ -69,9 +69,39 @@ final class SereinChatEngine {
     }
     String status(){return status;}
     boolean ready(){return ready;}
+    void markBlockedHistory(boolean blocked){try{contact.put("blocked",blocked);contact.put("history_only",true);synchronized(this){peers.clear();}if(local!=null){local.putMeta("blocked-chat:"+contactId,new JSONObject().put("user_id",contactId).put("username",contactUsername).put("display_name",contactName).put("blocked",blocked));JSONObject index=local.meta("blocked-chat-index");if(index==null)index=new JSONObject();JSONArray ids=index.optJSONArray("ids");if(ids==null)ids=new JSONArray();boolean found=false;for(int i=0;i<ids.length();i++)if(contactId.equals(ids.optString(i)))found=true;if(!found)ids.put(contactId);while(ids.length()>100)ids.remove(0);local.putMeta("blocked-chat-index",new JSONObject().put("ids",ids));}status=blocked?"Blocked · saved local history · read-only":"Saved local history · reconnect before messaging";notifyUi();}catch(Exception error){status="Saved history only · local archive label could not be updated.";notifyUi();}}
     boolean busy(){return busy;}
     String contactName(){return contactName;}
     String contactId(){return contactId;}
+    String localUserId(){return userId;}
+    String localDeviceId(){return deviceId;}
+    java.security.KeyPair callSigningKeyPair(){if(!ready||signingPair==null)throw new IllegalStateException("Signed-in call key is unavailable.");return signingPair;}
+    synchronized Peer pinnedCallPeer(String targetUserId,String targetDeviceId){
+        if(!ready||contact.optBoolean("deleted")||contact.optBoolean("blocked")||contact.optBoolean("history_only")
+                ||!contactId.equals(targetUserId))return null;
+        Peer peer=peers.get(targetDeviceId);
+        return peer!=null&&peer.trusted&&peer.signingPublicJwk!=null?peer:null;
+    }
+    SereinCallControlConsumer.PinnedIdentityResolver callIdentityResolver(){
+        return (targetUserId,targetDeviceId)->resolvePinnedCallIdentity(targetUserId,targetDeviceId);
+    }
+    private SereinCallControlConsumer.PinnedDevice resolvePinnedCallIdentity(UUID targetUserId,UUID targetDeviceId)throws Exception{
+        if(targetUserId==null||targetDeviceId==null)return null;
+        final UUID expectedUser;
+        try{expectedUser=UUID.fromString(contactId);}catch(IllegalArgumentException invalid){return null;}
+        if(!expectedUser.equals(targetUserId))return null;
+        Peer peer=pinnedCallPeer(targetUserId.toString(),targetDeviceId.toString());
+        if(peer==null)return null;
+        byte[] publicSec1=SereinDeviceCrypto.signingPublicSec1(peer.signingPublicJwk);
+        byte[] signingFingerprint=null;
+        try{
+            signingFingerprint=java.security.MessageDigest.getInstance("SHA-256").digest(publicSec1);
+            return new SereinCallControlConsumer.PinnedDevice(targetUserId,targetDeviceId,publicSec1,signingFingerprint,true);
+        }finally{
+            Arrays.fill(publicSec1,(byte)0);
+            if(signingFingerprint!=null)Arrays.fill(signingFingerprint,(byte)0);
+        }
+    }
     synchronized List<Peer> peers(){return new ArrayList<>(peers.values());}
     String previousFingerprint(String targetDeviceId){return local==null?"":local.trustedFingerprint(contactId,targetDeviceId);}
     int previousRatchetVersion(String targetDeviceId){return local==null?2:local.trustedRatchetVersion(contactId,targetDeviceId);}
@@ -79,7 +109,7 @@ final class SereinChatEngine {
     private void notifyUi(){if(listener!=null)listener.changed();}
 
     CompletableFuture<Void> initialize(){
-        if(contact.optBoolean("deleted")){return CompletableFuture.runAsync(()->{try{if(userId.isEmpty()||contactId.isEmpty())throw new IllegalStateException("Archived conversation identity is unavailable.");local=new SereinLocalStore(context,userId);JSONObject deletionCursor=local.meta("messageDeletionCursor");if(deletionCursor!=null){deletionCursorTime=deletionCursor.optString("after_created_at",null);deletionCursorId=deletionCursor.optString("after_id",null);}ready=true;status="Archived conversation · this account was deleted · read-only";notifyUi();}catch(Exception error){throw new java.util.concurrent.CompletionException(error);}});}
+        if(contact.optBoolean("deleted")||contact.optBoolean("blocked")||contact.optBoolean("history_only")){return CompletableFuture.runAsync(()->{try{if(userId.isEmpty()||contactId.isEmpty())throw new IllegalStateException("Archived conversation identity is unavailable.");local=new SereinLocalStore(context,userId);JSONObject deletionCursor=local.meta("messageDeletionCursor");if(deletionCursor!=null){deletionCursorTime=deletionCursor.optString("after_created_at",null);deletionCursorId=deletionCursor.optString("after_id",null);}ready=true;status=contact.optBoolean("blocked")?"Blocked · saved local history · read-only":contact.optBoolean("deleted")?"Archived conversation · this account was deleted · read-only":"Saved local history · reconnect before messaging";notifyUi();}catch(Exception error){throw new java.util.concurrent.CompletionException(error);}});}
         final long rotationTimestamp=System.currentTimeMillis()/1000L;
         return CompletableFuture.supplyAsync(()->{
             try{if(userId.isEmpty()||deviceId.isEmpty())throw new IllegalStateException("Signed-in device identity is unavailable.");SereinAttachmentStore.cleanTemporaryFiles(context);pair=SereinDeviceCrypto.loadOrCreate(context,userId,deviceId);layer2Pair=SereinDeviceCrypto.loadOrCreateLayer2(context,userId,deviceId);signingPair=SereinDeviceCrypto.loadOrCreateSigning(context,userId,deviceId);ownFingerprint=SereinDeviceCrypto.fingerprintBundle(SereinDeviceCrypto.publicJwk(pair),SereinDeviceCrypto.publicJwk(layer2Pair));local=new SereinLocalStore(context,userId);JSONObject expiryCursor=local.meta("expiryCursor:"+contactId);if(expiryCursor!=null){expiryCursorTime=expiryCursor.optString("after_created_at",null);expiryCursorId=expiryCursor.optString("after_id",null);}JSONObject deletionCursor=local.meta("messageDeletionCursor");if(deletionCursor!=null){deletionCursorTime=deletionCursor.optString("after_created_at",null);deletionCursorId=deletionCursor.optString("after_id",null);}return null;}
@@ -115,7 +145,8 @@ final class SereinChatEngine {
                     JSONObject jwk=entry.optJSONObject("public_key"),layer2Jwk=entry.optJSONObject("layer2_public_key");if(jwk==null||layer2Jwk==null||entry.optInt("key_version")!=2||!"ECDH-P256".equals(entry.optString("algorithm")))throw new IllegalStateException("A contact device has not published both E2EE key layers.");
                     String fingerprint=SereinDeviceCrypto.fingerprintBundle(jwk,layer2Jwk);if(!fingerprint.equals(entry.optString("fingerprint")))throw new IllegalStateException("A contact device key-bundle fingerprint is inconsistent.");
                     int ratchetVersion=entry.optInt("ratchet_version",2);if(ratchetVersion!=2&&ratchetVersion!=3)throw new IllegalStateException("A contact device advertises an unsupported ratchet capability.");String trustedFingerprint=local.trustedFingerprint(contactId,id);int pinnedVersion=local.trustedRatchetVersion(contactId,id);JSONObject pin=local.trustedDeviceIdentity(contactId,id),signingJwk=entry.optJSONObject("signing_public_key");long keyEpoch=entry.optLong("key_epoch",1),pinnedEpoch=pin==null?0:pin.optLong("key_epoch",0);JSONObject pinnedSigner=pin==null?null:pin.optJSONObject("signing_public_key");boolean firstSeen=trustedFingerprint.isEmpty();boolean sameFingerprint=fingerprint.equals(trustedFingerprint);boolean signerMatches=signingJwk==null?pinnedSigner==null:pinnedSigner==null|| (signingJwk.optString("x").equals(pinnedSigner.optString("x"))&&signingJwk.optString("y").equals(pinnedSigner.optString("y")));boolean legacyBootstrapAccepted=firstSeen||signingJwk==null||pinnedSigner!=null||!sameFingerprint||SereinDeviceCrypto.verifyDeviceKeyRotation(signingJwk,contactId,id,"",fingerprint,entry.optLong("rotation_timestamp"),1,entry.optString("rotation_proof"));boolean chainVerified=false;if(!firstSeen&&!sameFingerprint&&signerMatches&&pinnedSigner!=null&&pinnedEpoch>0){String expectedFingerprint=trustedFingerprint;long expectedEpoch=pinnedEpoch;JSONArray chain=entry.optJSONArray("rotation_chain");for(int c=0;chain!=null&&c<chain.length();c++){JSONObject step=chain.optJSONObject(c);if(step==null||step.optLong("key_epoch")<=pinnedEpoch)continue;long stepEpoch=step.optLong("key_epoch");if(stepEpoch!=expectedEpoch+1||!expectedFingerprint.equals(step.optString("old_fingerprint"))||!SereinDeviceCrypto.verifyDeviceKeyRotation(pinnedSigner,contactId,id,expectedFingerprint,step.optString("new_fingerprint"),step.optLong("timestamp"),stepEpoch,step.optString("proof"))){chainVerified=false;break;}expectedEpoch=stepEpoch;expectedFingerprint=step.optString("new_fingerprint");chainVerified=expectedEpoch==keyEpoch&&expectedFingerprint.equals(fingerprint);}}boolean capabilityAccepted=(pinnedVersion==2||pinnedVersion==3)&&ratchetVersion>=pinnedVersion;boolean trustedBundle=firstSeen||(sameFingerprint&&capabilityAccepted&&signerMatches&&legacyBootstrapAccepted)||(chainVerified&&capabilityAccepted);if(firstSeen){local.trustDeviceIdentity(contactId,id,fingerprint,ratchetVersion,keyEpoch,signingJwk);trustedFingerprint=fingerprint;pinnedVersion=ratchetVersion;}else if(trustedBundle){local.trustDeviceIdentity(contactId,id,fingerprint,ratchetVersion,keyEpoch,pinnedSigner==null?signingJwk:pinnedSigner);trustedFingerprint=fingerprint;pinnedVersion=ratchetVersion;}byte[] key=SereinDeviceCrypto.conversationKey(pair.getPrivate(),userId,deviceId,contactId,id,jwk);byte[] layer2Key=SereinDeviceCrypto.layer2ConversationKey(layer2Pair.getPrivate(),userId,deviceId,contactId,id,layer2Jwk);
-                    next.put(id,new Peer(contactId,id,d.optString("name","Device"),fingerprint,jwk,layer2Jwk,key,layer2Key,ratchetVersion,trustedBundle));
+                    JSONObject callSigner=trustedBundle?(pinnedSigner==null?signingJwk:pinnedSigner):null;
+                    next.put(id,new Peer(contactId,id,d.optString("name","Device"),fingerprint,jwk,layer2Jwk,callSigner,key,layer2Key,ratchetVersion,trustedBundle));
                 }
                 if(publishedById.keySet().stream().anyMatch(id->{for(int i=0;i<active.length();i++)if(id.equals(active.optJSONObject(i)==null?"":active.optJSONObject(i).optString("id")))return false;return true;}))throw new IllegalStateException("The contact device list is still changing. Retry shortly; changed pinned keys remain blocked.");
                 synchronized(this){peers.clear();peers.putAll(next);}status=peerStatus();notifyUi();
@@ -185,6 +216,7 @@ final class SereinChatEngine {
     CompletableFuture<Integer> receiveHistorySync(JSONObject request){return CompletableFuture.supplyAsync(()->{try{String requestId=request.getString("id"),mainId=request.getString("main_device_id");JSONObject directory=api.ownDeviceKeyDirectory().join();if(!mainId.equals(directory.optString("main_device_id")))throw new SecurityException("History source is no longer the designated main device.");JSONArray devices=directory.optJSONArray("devices");JSONObject main=null;for(int i=0;devices!=null&&i<devices.length();i++){JSONObject row=devices.optJSONObject(i);if(row!=null&&mainId.equals(row.optString("device_id")))main=row;}if(main==null)throw new IllegalStateException("Main-device key is unavailable.");pinOwnSyncDevice(main);JSONObject response=api.historySyncBatches(requestId).join();int count=response.optInt("batch_count");JSONArray batches=response.optJSONArray("batches");if(!"ready".equals(response.optString("status"))||count<1||count>128||batches==null||batches.length()!=count)throw new IllegalStateException("Complete history batch set is not ready.");JSONArray records=new JSONArray();for(int i=0;i<batches.length();i++){JSONObject batch=batches.getJSONObject(i);int index=batch.optInt("batch_index");JSONObject envelope=batch.getJSONObject("ciphertext");String canonical=SereinDeviceCrypto.canonicalJson(envelope);if(!SereinDeviceCrypto.sha256Hex(canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8)).equals(batch.optString("digest"))||batch.optInt("batch_count")!=count||index!=i)throw new SecurityException("History batch digest or sequence is invalid.");byte[] key=SereinDeviceCrypto.deriveHistorySyncKey(pair.getPrivate(),userId,deviceId,mainId,main.getJSONObject("public_key"),mainId,deviceId,requestId,index,count),clear=null;try{clear=SereinDeviceCrypto.decryptHistorySyncBatch(key,envelope,userId,mainId,deviceId,requestId,index,count);JSONObject payload=new JSONObject(SereinDeviceCrypto.decodeUtf8Strict(clear));if(payload.optInt("schema_version")!=1||!userId.equals(payload.optString("account_id"))||!mainId.equals(payload.optString("main_device_id"))||!deviceId.equals(payload.optString("child_device_id"))||!requestId.equals(payload.optString("request_id"))||payload.optInt("batch_index")!=index||payload.optInt("batch_count")!=count)throw new SecurityException("History batch routing or schema mismatch.");JSONArray items=payload.optJSONArray("messages");if(items==null)throw new IllegalArgumentException("History batch messages are malformed.");for(int j=0;j<items.length();j++)records.put(items.get(j));}finally{java.util.Arrays.fill(key,(byte)0);if(clear!=null)java.util.Arrays.fill(clear,(byte)0);}}refreshMessageDeletions();int added=local.mergeHistorySyncMessages(records);api.acknowledgeHistorySync(requestId).join();return added;}catch(Exception error){throw new java.util.concurrent.CompletionException(error);}});}
     CompletableFuture<Void> sendText(String text){return sendMessage(text,null);}
     private CompletableFuture<Void> sendMessage(String text,JSONObject attachment){
+        if(contact.optBoolean("blocked")||contact.optBoolean("history_only"))return failed(new IllegalStateException("This saved conversation is read-only until the connection is restored."));
         if(!ready)return failed(new IllegalStateException("Protected device setup is not ready."));
         if(text==null||text.trim().isEmpty())return failed(new IllegalArgumentException("Message cannot be empty."));
         if(text.codePointCount(0,text.length())>4000)return failed(new IllegalArgumentException("Messages are limited to 4,000 characters."));
@@ -390,6 +422,7 @@ final class SereinChatEngine {
     }
 
     CompletableFuture<Void> uploadAttachment(File source,String filename,String contentType){
+        if(contact.optBoolean("blocked")||contact.optBoolean("history_only"))return failed(new IllegalStateException("This saved conversation is read-only until the connection is restored."));
         final String selectedName=filename==null?"attachment":filename;
         final String selectedType=contentType==null?"application/octet-stream":contentType;
         return refreshPeersForSend().thenComposeAsync(ignored->CompletableFuture.runAsync(()->{

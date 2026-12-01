@@ -2043,7 +2043,7 @@ dependencies = [
 
 [[package]]
 name = "serein-api"
-version = "0.4.10-dev"
+version = "0.5.43-dev"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2056,9 +2056,11 @@ dependencies = [
  "p256",
  "rand_core 0.6.4",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "serein-core",
+ "serein-quic-transport",
  "sha2 0.10.9",
  "sha2 0.11.1",
  "sqlx",
@@ -2071,12 +2073,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "serein-call-client"
+version = "0.5.43-dev"
+dependencies = [
+ "base64 0.22.1",
+ "jni",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "serein-core",
+ "serein-quic-transport",
+ "zeroize",
+]
+
+[[package]]
 name = "serein-core"
-version = "0.4.10-dev"
+version = "0.5.43-dev"
 dependencies = [
  "aes-gcm",
  "hkdf 0.13.0",
  "hmac 0.13.0",
+ "p256",
+ "serein-quic-core",
  "sha2 0.11.1",
  "x25519-dalek",
  "zeroize",
@@ -2084,7 +2103,23 @@ dependencies = [
 
 [[package]]
 name = "serein-moq-engine"
-version = "0.4.10-dev"
+version = "0.5.43-dev"
+
+[[package]]
+name = "serein-quic-core"
+version = "0.5.43-dev"
+
+[[package]]
+name = "serein-quic-transport"
+version = "0.5.43-dev"
+dependencies = [
+ "base64 0.22.1",
+ "p256",
+ "rustls",
+ "rustls-platform-verifier",
+ "serein-core",
+ "tokio",
+]
 
 [[package]]
 name = "sha1"

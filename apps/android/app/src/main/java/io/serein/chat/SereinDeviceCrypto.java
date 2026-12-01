@@ -65,6 +65,35 @@ final class SereinDeviceCrypto {
         }
         KeyPair pair = generateKeyPair();persistKeyPair(context,prefix,userId,deviceId,pair);return pair;
     }
+    static void secureRandomBytes(byte[] output) { if (output == null || output.length == 0) throw new IllegalArgumentException("Secure random output is required."); RANDOM.nextBytes(output); }
+    static byte[] signingPublicSec1(KeyPair pair) {
+        if (pair == null || pair.getPublic() == null) throw new IllegalArgumentException("Signing key pair is required.");
+        return signingPublicSec1(pair.getPublic());
+    }
+    static byte[] signingPublicSec1(JSONObject jwk) throws Exception {
+        return signingPublicSec1(publicKey(jwk));
+    }
+    private static byte[] signingPublicSec1(PublicKey publicKey) {
+        if (!(publicKey instanceof java.security.interfaces.ECPublicKey)) throw new IllegalArgumentException("P-256 signing public key is required.");
+        java.security.interfaces.ECPublicKey key = (java.security.interfaces.ECPublicKey) publicKey;
+        byte[] x = fixed32(key.getW().getAffineX()), y = fixed32(key.getW().getAffineY()), result = new byte[65];
+        result[0] = 4; System.arraycopy(x, 0, result, 1, 32); System.arraycopy(y, 0, result, 33, 32);
+        Arrays.fill(x, (byte) 0); Arrays.fill(y, (byte) 0); return result;
+    }
+    static byte[] signingPublicFingerprint(JSONObject jwk) throws Exception {
+        byte[] sec1 = signingPublicSec1(jwk);
+        try { return MessageDigest.getInstance("SHA-256").digest(sec1); }
+        finally { Arrays.fill(sec1, (byte) 0); }
+    }
+    static byte[] signCallHandshakeTranscript(PrivateKey signingPrivate, byte[] canonicalTranscript) throws Exception {
+        // Signed lifecycle and setup-control envelopes use a shorter canonical
+        // statement than the full handshake transcript. Match the shared Web
+        // signer bound while still rejecting empty and oversized messages.
+        if (signingPrivate == null || canonicalTranscript == null || canonicalTranscript.length < 100 || canonicalTranscript.length > 4096) throw new IllegalArgumentException("Call signing input is invalid.");
+        java.security.Signature signer = java.security.Signature.getInstance("SHA256withECDSA");
+        signer.initSign(signingPrivate, RANDOM); signer.update(canonicalTranscript); return signer.sign();
+    }
+
     static KeyPair generateKeyPair() throws Exception {KeyPairGenerator generator=KeyPairGenerator.getInstance("EC");generator.initialize(new ECGenParameterSpec("secp256r1"),RANDOM);return generator.generateKeyPair();}
     static void persistKeyPair(Context context,String prefix,String userId,String deviceId,KeyPair pair)throws Exception{String storeKey=prefix+userId+":"+deviceId;JSONObject savedPair=new JSONObject().put("private_pkcs8",Base64.encodeToString(pair.getPrivate().getEncoded(),Base64.NO_WRAP)).put("public_jwk",publicJwk(pair));SereinSecureVault.put(context,storeKey,savedPair.toString().getBytes(StandardCharsets.UTF_8));}
 

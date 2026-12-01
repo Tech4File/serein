@@ -46,6 +46,13 @@ final class SereinDeviceCrypto {
         let point=key.publicKey.x963Representation
         return ["kty":"EC","crv":"P-256","x":base64URL(point.subdata(in:1..<33)),"y":base64URL(point.subdata(in:33..<65))]
     }
+    static func signingPublicSEC1(_ key: P256.Signing.PrivateKey) -> Data { key.publicKey.x963Representation }
+    static func signCallHandshakeTranscript(_ key: P256.Signing.PrivateKey, canonicalTranscript: Data) throws -> Data {
+        // Lifecycle envelopes are shorter than the complete endpoint transcript;
+        // retain the shared Web/Android minimum while keeping a strict upper bound.
+        guard canonicalTranscript.count >= 100, canonicalTranscript.count <= 4096 else { throw CryptoError.invalidEnvelope }
+        return try key.signature(for: canonicalTranscript).derRepresentation
+    }
     static func signDeviceKeyRotation(_ key:P256.Signing.PrivateKey,userID:String,deviceID:String,oldFingerprint:String,newFingerprint:String,timestamp:Int,epoch:Int)throws->String {
         let statement=try rotationStatement(userID:userID,deviceID:deviceID,oldFingerprint:oldFingerprint,newFingerprint:newFingerprint,timestamp:timestamp,epoch:epoch)
         return base64URL(try key.signature(for:statement).derRepresentation)

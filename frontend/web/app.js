@@ -166,7 +166,7 @@
       const firstSeen=!trust,previousFingerprint=trust?.fingerprint||'',storedVersion=trust?.ratchetVersion==null?2:Number(trust.ratchetVersion),previousRatchetVersion=Number.isInteger(storedVersion)?storedVersion:0;
       const signingPublicKey=entry.signing_public_key&&typeof entry.signing_public_key==='object'?entry.signing_public_key:null,keyEpoch=Number(entry.key_epoch)||1,rotationChain=Array.isArray(entry.rotation_chain)?entry.rotation_chain:[];
       let signingTrusted=!!signingPublicKey;
-      if(trust?.signingPublicKey&&JSON.stringify(trust.signingPublicKey)!==JSON.stringify(signingPublicKey))signingTrusted=false;
+      if(trust?.signingPublicKey&&!sameSigningJwk(trust.signingPublicKey,signingPublicKey))signingTrusted=false;
       const legacyBootstrapAccepted=firstSeen||!signingPublicKey||!!trust?.signingPublicKey||previousFingerprint!==fingerprint||await window.SereinDeviceCrypto.verifyDeviceKeyRotation(signingPublicKey,contact.id,device.id,'',fingerprint,Number(entry.rotation_timestamp),1,entry.rotation_proof);
       let continuityAccepted=false;
       if(!firstSeen&&previousFingerprint!==fingerprint&&signingTrusted&&trust.signingPublicKey&&Number.isInteger(Number(trust.keyEpoch))){let expectedFingerprint=previousFingerprint,expectedEpoch=Number(trust.keyEpoch);for(const step of rotationChain.filter(step=>Number(step.key_epoch)>expectedEpoch).sort((a,b)=>Number(a.key_epoch)-Number(b.key_epoch))){if(Number(step.key_epoch)!==expectedEpoch+1||step.old_fingerprint!==expectedFingerprint||!await window.SereinDeviceCrypto.verifyDeviceKeyRotation(signingPublicKey,contact.id,device.id,step.old_fingerprint,step.new_fingerprint,Number(step.timestamp),Number(step.key_epoch),step.proof)){continuityAccepted=false;break;}expectedFingerprint=step.new_fingerprint;expectedEpoch=Number(step.key_epoch);continuityAccepted=expectedFingerprint===fingerprint&&expectedEpoch===keyEpoch;}}
@@ -174,7 +174,7 @@
       let trusted=firstSeen||(previousFingerprint===fingerprint&&capabilityAccepted&&signingTrusted&&legacyBootstrapAccepted)||(continuityAccepted&&capabilityAccepted);
       if(firstSeen){trust={fingerprint,ratchetVersion,keyEpoch,signingPublicKey,verifiedAt:new Date().toISOString(),source:'app-first-use'};await setLocalMeta(`trusted-peer:${contact.id}:${device.id}`,trust);}
       else if(trusted){trust={...trust,fingerprint,ratchetVersion,keyEpoch,signingPublicKey:trust.signingPublicKey||signingPublicKey,updatedAt:new Date().toISOString(),source:continuityAccepted?'signed-key-continuity':'same-key-capability'};await setLocalMeta(`trusted-peer:${contact.id}:${device.id}`,trust);}
-      keys.push({userId:contact.id,deviceId:device.id,deviceName:device.name||'Device',fingerprint,previousFingerprint,previousRatchetVersion,firstSeen,trusted,publicJwk:entry.public_key,layer2PublicJwk:entry.layer2_public_key,key,layer2Key,ratchetVersion});
+      keys.push({userId:contact.id,deviceId:device.id,deviceName:device.name||'Device',fingerprint,previousFingerprint,previousRatchetVersion,firstSeen,trusted,signingTrusted,signingPublicKey,publicJwk:entry.public_key,layer2PublicJwk:entry.layer2_public_key,key,layer2Key,ratchetVersion});
     }
     for(const item of keys)state.conversationKeys.set(`${contact.id}:${item.deviceId}`,item);
     return {derived:keys.length,missing,missingDevices,total:active.length,devices:keys};
@@ -301,10 +301,11 @@
   }
   function safeBackupContacts(value){
     if(!Array.isArray(value))return[];
-    const unique=new Map();for(const c of value.slice(0,5_000))if(c&&typeof c==='object'&&typeof c.user_id==='string'&&c.user_id.length<=128&&typeof c.username==='string'&&c.username.length<=32&&typeof c.display_name==='string'&&c.display_name.length<=48&&!unique.has(c.user_id))unique.set(c.user_id,{user_id:c.user_id,username:c.username,display_name:c.display_name});return[...unique.values()];
+    const unique=new Map();for(const c of value.slice(0,5_000))if(c&&typeof c==='object'&&typeof c.user_id==='string'&&c.user_id.length<=128&&typeof c.username==='string'&&c.username.length<=32&&typeof c.display_name==='string'&&c.display_name.length<=48&&!unique.has(c.user_id))unique.set(c.user_id,{user_id:c.user_id,username:c.username,display_name:c.display_name,blocked:c.blocked===true});return[...unique.values()];
   }
   function visibleContactRows(){const rows=new Map(state.contacts.map(c=>[c.id,c]));for(const c of state.archivedContacts)if(!rows.has(c.id))rows.set(c.id,c);return[...rows.values()];}
-  async function loadArchivedContacts(){try{const labels=safeBackupContacts(await getLocalMeta('backup:contact-labels'));state.archivedContacts=labels.filter(c=>c.user_id!==state.user?.id).map(c=>({id:c.user_id,user_id:c.user_id,username:c.username,name:c.display_name,verified:false,online:false,devices:[],favorite:false,unread:0,lastPreview:'Restored history · read only',historyOnly:true}));}catch{state.archivedContacts=[];}renderContacts($('search').value);}
+  async function loadArchivedContacts(){try{const [backupLabels,blockedLabels]=await Promise.all([getLocalMeta('backup:contact-labels'),getLocalMeta('blocked-chat-archives')]),labels=[...safeBackupContacts(backupLabels),...safeBackupContacts(blockedLabels)],unique=new Map();for(const c of labels)if(c.user_id!==state.user?.id)unique.set(c.user_id,{...(unique.get(c.user_id)||{}),...c});state.archivedContacts=[...unique.values()].map(c=>({id:c.user_id,user_id:c.user_id,username:c.username||'',name:c.display_name||c.username||'Saved chat',verified:false,online:false,devices:[],favorite:false,unread:0,lastPreview:c.blocked?'Blocked · saved history only':'Saved chat history · reconnect to message',historyOnly:true,blocked:!!c.blocked}));}catch{state.archivedContacts=[];}renderContacts($('search').value);}
+  async function persistBlockedChatArchive(user,blocked=true){const id=user.user_id||user.id;if(!id||!user.username)return;try{const current=safeBackupContacts(await getLocalMeta('blocked-chat-archives')),next=new Map(current.map(row=>[row.user_id,row]));next.set(id,{user_id:id,username:user.username,display_name:user.display_name||user.name||user.username,blocked:!!blocked});await setLocalMeta('blocked-chat-archives',[...next.values()].slice(-500));}catch(error){console.info('Saved-chat label could not be saved on this device.',error);}}
   function updateRestoreProgress(title,label,detail,value=null){const banner=$('restoreProgressBanner'),bar=$('restoreProgressBar');banner.classList.remove('hidden');$('restoreProgressTitle').textContent=title;$('restoreProgressLabel').textContent=label;$('restoreProgressDetail').textContent=detail;if(value===null)bar.removeAttribute('value');else{bar.value=Math.max(0,Math.min(100,value));}}
   function finishRestoreProgress(message,success=true){updateRestoreProgress(success?'Backup restored':'Restore stopped',success?'Complete':'Not completed',message,success?100:0);state.restoreJob=false;if(success&&state.settings.notifications&&'Notification'in window&&Notification.permission==='granted')try{new Notification('Serein backup restore complete',{body:'Your chat history is available.'});}catch{}setTimeout(()=>$('restoreProgressBanner').classList.add('hidden'),success?9000:12000);}
   function updateBackupProgress(title,label,detail,value=null){updateRestoreProgress(title,label,detail,value);if(document.hidden&&state.settings.notifications&&'Notification'in window&&Notification.permission==='granted')try{state.backupNotification?.close();state.backupNotification=new Notification(title,{body:detail,tag:'serein-backup-progress'});}catch{}}
@@ -329,7 +330,7 @@
   function updateMessageSelectionBar(){const bar=$('messageSelectionBar');if(!bar)return;const ids=state.selectedMessages;bar.hidden=!ids.size;$('messageSelectionCount').textContent=`${ids.size} selected`;const selected=(state.messages[state.selected?.id]||[]).filter(item=>ids.has(item.id));const everyoneHidden=!selected.length||selected.length!==ids.size||!selected.every(item=>item.mine),everyone=$('messageDeleteEveryone');everyone.hidden=everyoneHidden;everyone.classList.toggle('hidden',everyoneHidden);}
   async function selectMessageForDeletion(id,toggle=false){const item=(state.messages[state.selected?.id]||[]).find(row=>row.id===id);if(!item)return;if(state.selectedMessages.has(id)&&toggle)state.selectedMessages.delete(id);else state.selectedMessages.add(id);updateMessageSelectionBar();renderSelectedConversation();}
   async function confirmMessageDeletion(scope){$('messageDeleteDialog').close();if(!state.selectedMessages.size)return;const n=state.selectedMessages.size,scopeName=scope==='everyone'?'everyone':'your Serein devices';if(!await askConfirmation({title:`Delete ${n} message${n===1?'':'s'} for ${scopeName}?`,message:'The selected message and attached media will be removed from Serein-managed copies. Offline devices clean up when they next sync. Exports and screenshots cannot be erased.',confirmLabel:'Delete',danger:true}))return;try{await deleteSelectedMessages(scope);}catch(error){toast(`Message deletion was not completed: ${error.message}`);}}
-  function renderSelectedConversation({scrollToBottom=false}={}){if(!state.selected)return;const list=el.messageList,listRect=list.getBoundingClientRect(),wasAtBottom=list.scrollHeight-list.scrollTop-list.clientHeight<48,oldTop=list.scrollTop,anchor=[...list.querySelectorAll('.message-row[data-message-id]')].find(row=>row.getBoundingClientRect().bottom>listRect.top),anchorId=anchor?.dataset.messageId||'',anchorOffset=anchor?anchor.getBoundingClientRect().top-listRect.top:0,contact=state.selected,baseName=contact.name.replace(/\s+\(Deleted User\)$/,'');state.messageMediaObserver?.disconnect();state.messageMediaObserver=null;for(const node of list.querySelectorAll('.chat-gif-preview'))node._gifController?.dispose();const timeline=[...(state.messages[contact.id]||[])];if(contact.connectedAt)timeline.push({system:true,text:`You and ${baseName} are now friends.`,createdAt:contact.connectedAt,id:'connection-event'});if(contact.deleted&&contact.deletedAt)timeline.push({system:true,text:`${baseName} deleted his account. No new messages are allowed.`,createdAt:contact.deletedAt,id:'deleted-event'});timeline.sort((a,b)=>a.createdAt.localeCompare(b.createdAt)||String(a.id).localeCompare(String(b.id)));list.replaceChildren();updateMessageSelectionBar();for(const item of timeline){appendMessageDaySeparator(item.createdAt);if(item.system)paintSystemEvent(item.text,item.createdAt);else paintMessage(item,{scroll:false});}if(scrollToBottom||wasAtBottom)list.scrollTop=list.scrollHeight;else if(anchorId){const replacement=[...list.querySelectorAll('.message-row[data-message-id]')].find(row=>row.dataset.messageId===anchorId);list.scrollTop=replacement?list.scrollTop+replacement.getBoundingClientRect().top-list.getBoundingClientRect().top-anchorOffset:oldTop;}else list.scrollTop=oldTop;updateJumpToLatest();if(isContactProfileOpen())renderProfileMedia();}
+  function renderSelectedConversation({scrollToBottom=false}={}){if(!state.selected)return;const list=el.messageList,listRect=list.getBoundingClientRect(),wasAtBottom=list.scrollHeight-list.scrollTop-list.clientHeight<48,oldTop=list.scrollTop,anchor=[...list.querySelectorAll('.message-row[data-message-id]')].find(row=>row.getBoundingClientRect().bottom>listRect.top),anchorId=anchor?.dataset.messageId||'',anchorOffset=anchor?anchor.getBoundingClientRect().top-listRect.top:0,contact=state.selected,baseName=contact.name.replace(/\s+\(Deleted User\)$/,'');state.messageMediaObserver?.disconnect();state.messageMediaObserver=null;for(const node of list.querySelectorAll('.chat-gif-preview'))node._gifController?.dispose();const timeline=[...(state.messages[contact.id]||[])];if(contact.connectedAt)timeline.push({system:true,text:`You and ${baseName} are now friends.`,createdAt:contact.connectedAt,id:'connection-event'});if(contact.deleted&&contact.deletedAt)timeline.push({system:true,text:`${baseName} deleted his account. No new messages are allowed.`,createdAt:contact.deletedAt,id:'deleted-event'});timeline.sort((a,b)=>a.createdAt.localeCompare(b.createdAt)||String(a.id).localeCompare(String(b.id)));if(!timeline.length&&(contact.blocked||contact.historyOnly))timeline.push({system:true,text:contact.blocked?'No saved messages were found on this device. Serein does not keep a browsable server chat archive.':'No saved messages are available on this device.',createdAt:new Date().toISOString(),id:'local-history-unavailable'});list.replaceChildren();updateMessageSelectionBar();for(const item of timeline){appendMessageDaySeparator(item.createdAt);if(item.system)paintSystemEvent(item.text,item.createdAt);else paintMessage(item,{scroll:false});}if(scrollToBottom||wasAtBottom)list.scrollTop=list.scrollHeight;else if(anchorId){const replacement=[...list.querySelectorAll('.message-row[data-message-id]')].find(row=>row.dataset.messageId===anchorId);list.scrollTop=replacement?list.scrollTop+replacement.getBoundingClientRect().top-list.getBoundingClientRect().top-anchorOffset:oldTop;}else list.scrollTop=oldTop;updateJumpToLatest();if(isContactProfileOpen())renderProfileMedia();}
 
   async function handleBackupDialogSubmit(event){
     event.preventDefault();if(!state.user||!state.localKey||!window.SereinBackupCrypto){toast('Encrypted backup is unavailable in this browser.');return;}
@@ -355,7 +356,7 @@
   }
   async function api(path,options={}){
     const headers=new Headers(options.headers||{});if(options.body&&!headers.has('Content-Type'))headers.set('Content-Type','application/json');
-    const url=secureApiUrl(path);let response;try{response=await fetch(url,{...options,headers,credentials:'include',redirect:'error'});}catch{const target=new URL(url,location.href),crossOrigin=target.origin!==location.origin;throw new Error(crossOrigin?`Could not reach the account service at ${target.origin}. If the web app and API use different origins, ALLOWED_WEB_ORIGINS must include this page’s exact origin (${location.origin}, scheme, host, and port); also check that the API is running.`:`Could not reach the account service at this page’s origin (${location.origin}). Check that the API is running and reachable.`);}
+    const url=secureApiUrl(path);await window.SereinServerIdentity.verifyOrigin(url.origin);let response;try{response=await fetch(url,{...options,headers,credentials:'include',redirect:'error'});}catch{const target=new URL(url,location.href),crossOrigin=target.origin!==location.origin;throw new Error(crossOrigin?`Could not reach the account service at ${target.origin}. If the web app and API use different origins, ALLOWED_WEB_ORIGINS must include this page’s exact origin (${location.origin}, scheme, host, and port); also check that the API is running.`:`Could not reach the account service at this page’s origin (${location.origin}). Check that the API is running and reachable.`);}
     const body=await response.json().catch(()=>({}));if(!response.ok){const error=new Error(body.error||`API request failed (${response.status}).`);error.status=response.status;error.verification=body.verification;error.retryAfterSeconds=Number(body.retry_after_seconds||response.headers.get('Retry-After'))||0;throw error;}return body;
   }
   function normalizeContactLookupIdentity(value){let identity=clean(value,254).toLowerCase();if(identity.startsWith('@')&&!identity.slice(1).includes('@'))identity=identity.slice(1);if(identity.includes('@'))return/^[a-z0-9_%+-]+(?:\.[a-z0-9_%+-]+)*@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(identity)?identity:'';return/^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$/.test(identity)?identity:'';}
@@ -369,7 +370,7 @@
     card.append(action);root.append(card);}
   function lookupContactIdentity(value,target='sidebar',{immediate=false}={}){const root=$(target==='sidebar'?'contactLookupResults':'contactLookupDialogResult'),generation=++contactLookupGenerations[target],identity=normalizeContactLookupIdentity(value);clearTimeout(contactLookupTimers[target]);contactLookupResults[target]=null;contactLookupIdentities[target]=identity;if(target==='dialog'&&$('contactSubmit'))$('contactSubmit').disabled=!String(value||'').trim();if(!String(value||'').trim()){root.hidden=true;root.replaceChildren();return;}if(!identity){lookupHint(root,'Enter an exact @username or verified email address. Partial names are not searched.');return;}if(!state.user){lookupHint(root,'Sign in to look up a profile.');return;}lookupHint(root,'Looking up this exact identity…');const run=async()=>{try{const reply=await api(`/api/v1/contact-lookup?identity=${encodeURIComponent(identity)}`);if(generation!==contactLookupGenerations[target])return;const result=reply.result||null;contactLookupResults[target]=result;renderContactLookupCard(root,result,identity);}catch(error){if(generation!==contactLookupGenerations[target])return;lookupHint(root,error.status===429?'Too many lookups right now. Wait a little and try again.':`Profile lookup failed: ${error.message}`);}};if(immediate)run();else contactLookupTimers[target]=setTimeout(run,500);}
   async function transferRequest(path,options={}){
-    const headers=new Headers(options.headers||{});const url=secureApiUrl(path);let response;try{response=await fetch(url,{...options,headers,credentials:'include',redirect:'error'});}catch{const target=new URL(url,location.href),crossOrigin=target.origin!==location.origin;throw new Error(crossOrigin?`Could not reach the encrypted-transfer service at ${target.origin}. Check the API service and whether ALLOWED_WEB_ORIGINS includes this page’s exact origin (${location.origin}).`:`Could not reach the encrypted-transfer service at this page’s origin (${location.origin}). Check that the API is running and reachable.`);}
+    const headers=new Headers(options.headers||{});const url=secureApiUrl(path);await window.SereinServerIdentity.verifyOrigin(url.origin);let response;try{response=await fetch(url,{...options,headers,credentials:'include',redirect:'error'});}catch{const target=new URL(url,location.href),crossOrigin=target.origin!==location.origin;throw new Error(crossOrigin?`Could not reach the encrypted-transfer service at ${target.origin}. Check the API service and whether ALLOWED_WEB_ORIGINS includes this page’s exact origin (${location.origin}).`:`Could not reach the encrypted-transfer service at this page’s origin (${location.origin}). Check that the API is running and reachable.`);}
     if(!response.ok){const body=await response.json().catch(()=>({}));throw new Error(body.error||`Transfer request failed (${response.status}).`);}return response;
   }
   function safeHealthText(payload){
@@ -384,12 +385,17 @@
     try{
       const response=await fetch(new URL('/healthz',origin),{method:'GET',cache:'no-store',redirect:'error'});
       const payload=await response.json();
-      if(!response.ok&&response.status!==503)throw new Error(`Server returned HTTP ${response.status}.`);
-      if(!payload||!['ready','degraded'].includes(payload.status)||!payload.components||typeof payload.components!=='object')throw new Error('Unexpected health response.');
-      const ready=payload.status==='ready'&&response.ok;state.connectionReachable=true;state.connectionCheckOrigin=origin;
-      state.connectionStatus=ready?'Connected · all reported components ready':'Server reachable · some components need attention';
+      const components=payload?.components||{};
+      const validStates={api:['ready'],database:['ready','unavailable'],frontend:['available','unavailable'],email_delivery:['configured','disabled']};
+      const statesValid=Object.entries(validStates).every(([name,allowed])=>typeof components[name]==='string'&&allowed.includes(components[name]));
+      const shouldBeReady=components.api==='ready'&&components.database==='ready'&&components.frontend==='available';
+      const healthMatches=payload?.status===(shouldBeReady?'ready':'degraded')&&response.status===(shouldBeReady?200:503);
+      if(!statesValid||payload?.service!=='Serein'||!healthMatches)throw new Error(`Unexpected or inconsistent health response (HTTP ${response.status}).`);
+      await window.SereinServerIdentity.verifyOrigin(origin);
+      const ready=shouldBeReady;state.connectionReachable=true;state.connectionCheckOrigin=origin;
+      state.connectionStatus=ready?'Server ready · sign-in not tested':'Server reachable · some components need attention';
       $('connectionStatus').textContent=`${state.connectionStatus}. ${safeHealthText(payload)}`;$('connectionStatus').className=`connection-status ${ready?'success':'warning'}`;
-    }catch(error){state.connectionStatus='Not connected';const hint=origin!==location.origin?' Check that the server’s ALLOWED_WEB_ORIGINS includes this page’s exact origin.':'';$('connectionStatus').textContent=`Could not read a valid health response. Check the HTTPS origin and server availability.${hint}`;$('connectionStatus').className='connection-status error';}
+    }catch(error){state.connectionStatus='Not connected';const hint=origin!==location.origin?' Check that the server’s ALLOWED_WEB_ORIGINS includes this page’s exact origin.':'';$('connectionStatus').textContent=`Secure server identity check failed: ${error?.message||'verify the HTTPS origin, identity endpoint, and server availability.'}${hint}`;$('connectionStatus').className='connection-status error';}
     finally{button.disabled=false;saveButton.disabled=false;button.textContent='Check connection';$('connectionCurrentOrigin').textContent=configuredApiBase();$('connectionCurrentStatus').textContent=connectionStatusSummary();}
   }
   function openConnectionSettings(){
@@ -433,7 +439,7 @@
     state.contacts=(Array.isArray(rows)?rows:[]).map(c=>({id:c.user_id,user_id:c.user_id,username:c.username||'',name:c.display_name,verified:!!c.email_verified,online:!!c.online,presenceVisible:c.presence_visible!==false,lastSeenAt:c.last_seen_at||'',devices:Array.isArray(c.devices)?c.devices:[],connectedAt:c.connected_at||'',deleted:!!c.deleted,deletedAt:c.deleted_at||'',favorite:!c.deleted&&!!meta[c.user_id]?.favorite,unread:!c.deleted?(meta[c.user_id]?.unread||0):0,lastPreview:c.deleted?'Account deleted · chat history retained':(meta[c.user_id]?.lastPreview||'')}));
     const newlyConnected=state.contactsLoaded?state.contacts.filter(contact=>!contact.deleted&&!previous.has(contact.id)):[];
     state.contactsLoaded=true;
-    if(state.selected){const old=state.selected,next=state.contacts.find(contact=>contact.id===old.id)||state.archivedContacts.find(contact=>contact.id===old.id)||null,deviceSetChanged=!!next&&!sameContactDeviceSet(old,next);state.selected=next;syncFavoriteButton();if(next){renderChatPresence(next);if(isContactProfileOpen())renderSelectedContactProfilePresence(next);if(old.deleted!==next.deleted||old.connectedAt!==next.connectedAt||old.deletedAt!==next.deletedAt||old.historyOnly!==next.historyOnly){if(next.deleted||next.historyOnly)state.conversationKeys.clear();$('chatName').textContent=next.name;$('chatAvatar').setAttribute('label',next.name);$('chatAvatar').setAttribute('tone',colorFor(next.name));renderSelectedConversation();setConnected();}if(deviceSetChanged&&!next.deleted&&!next.historyOnly)refreshSelectedPeerKeys(next);}}
+    if(state.selected){const old=state.selected,next=state.contacts.find(contact=>contact.id===old.id)||state.archivedContacts.find(contact=>contact.id===old.id)||(old.blocked||old.historyOnly?old:null),deviceSetChanged=!!next&&!sameContactDeviceSet(old,next);state.selected=next;syncFavoriteButton();if(next){renderChatPresence(next);if(isContactProfileOpen())renderSelectedContactProfilePresence(next);if(old.deleted!==next.deleted||old.connectedAt!==next.connectedAt||old.deletedAt!==next.deletedAt||old.historyOnly!==next.historyOnly){if(next.deleted||next.historyOnly)state.conversationKeys.clear();$('chatName').textContent=next.name;$('chatAvatar').setAttribute('label',next.name);$('chatAvatar').setAttribute('tone',colorFor(next.name));renderSelectedConversation();setConnected();}if(deviceSetChanged&&!next.deleted&&!next.historyOnly)refreshSelectedPeerKeys(next);}}
     renderContacts($('search').value);
     for(const contact of newlyConnected)toast(`You and ${contact.name} are now friends.`);
     })();
@@ -454,9 +460,9 @@
     state.contactRequestsRefreshPromise=task;
     try{return await task;}finally{if(state.contactRequestsRefreshPromise===task)state.contactRequestsRefreshPromise=null;}
   }
-  async function refreshBlocks(){const rows=await api('/api/v1/blocks');state.blocks=Array.isArray(rows)?rows:[];const list=$('blockList');if(!list)return;list.replaceChildren();if(!state.blocks.length){const empty=document.createElement('p');empty.className='muted';empty.textContent='No blocked accounts.';list.append(empty);return;}for(const user of state.blocks){const row=document.createElement('div');row.className='request-row';const info=document.createElement('div');const name=document.createElement('b');name.textContent=user.display_name;const handle=document.createElement('span');handle.textContent=`@${user.username}`;info.append(name,handle);const unblock=document.createElement('button');unblock.className='btn btn-small btn-outline';unblock.textContent='Unblock';unblock.addEventListener('click',async()=>{try{await api(`/api/v1/blocks/${user.user_id}`,{method:'DELETE'});await refreshBlocks();toast('Account unblocked.');}catch(e){toast(e.message);}});row.append(info,unblock);list.append(row);}}
+  async function refreshBlocks(){const rows=await api('/api/v1/blocks');state.blocks=Array.isArray(rows)?rows:[];for(const archive of state.archivedContacts)archive.blocked=state.blocks.some(user=>user.user_id===archive.id);for(const user of state.blocks){const archive={id:user.user_id,user_id:user.user_id,username:user.username,name:user.display_name,historyOnly:true,blocked:true,verified:false,online:false,devices:[],favorite:false,unread:0,lastPreview:'Blocked · saved history only'};const existing=state.archivedContacts.find(item=>item.id===user.user_id);if(existing)Object.assign(existing,archive);else state.archivedContacts.push(archive);persistBlockedChatArchive(user).catch(()=>{});}if(state.selected?.blocked){const live=state.blocks.find(user=>user.user_id===state.selected.id);if(!live){state.selected.blocked=false;state.selected.historyOnly=true;state.selected.lastPreview='Saved chat history · reconnect to message';}}renderContacts($('search').value);const list=$('blockList');if(!list)return;list.replaceChildren();if(!state.blocks.length){const empty=document.createElement('p');empty.className='muted';empty.textContent='No blocked accounts. Saved chats from accounts you unblocked remain in your chat list until a connection is restored.';list.append(empty);return;}for(const user of state.blocks){const row=document.createElement('div');row.className='request-row blocked-account-row';const info=document.createElement('div');const name=document.createElement('b');name.textContent=user.display_name||user.username;const handle=document.createElement('span');handle.textContent=`@${user.username} · Blocked ${new Date(user.created_at).toLocaleDateString()}`;const detail=document.createElement('span');const hasHistory=!!state.messages[user.user_id]?.length;detail.textContent=hasHistory?'Saved messages on this device · read only':'No saved messages found on this device';info.append(name,handle,detail);const actions=document.createElement('div');actions.className='request-actions';const history=document.createElement('button');history.className='btn btn-small btn-outline';history.type='button';history.textContent='View saved chat';history.disabled=!hasHistory;history.addEventListener('click',()=>{const contact=state.archivedContacts.find(item=>item.id===user.user_id)||{id:user.user_id,user_id:user.user_id,username:user.username,name:user.display_name,devices:[],historyOnly:true,blocked:true,deleted:false,verified:false,online:false,favorite:false,unread:0};$('blockDialog').close();openContact(contact);});const unblock=document.createElement('button');unblock.className='btn btn-small btn-outline';unblock.type='button';unblock.textContent='Unblock';unblock.addEventListener('click',async()=>{unblock.disabled=true;try{await api(`/api/v1/blocks/${user.user_id}`,{method:'DELETE'});await persistBlockedChatArchive(user,false);await refreshBlocks();if(state.selected?.id===user.user_id){state.selected.blocked=false;state.selected.historyOnly=true;state.selected.lastPreview='Saved chat history · reconnect to message';setConnected();}toast('Block removed. The connection was also removed; send a new request and wait for acceptance to message again.');}catch(e){unblock.disabled=false;toast(e.message);}});actions.append(history,unblock);row.append(info,actions);list.append(row);}}
   function filteredContacts(query=''){
-    const q=query.toLowerCase();return visibleContactRows().filter(c=>`${c.name} ${c.username}`.toLowerCase().includes(q)).filter(c=>state.filter==='favorites'?c.favorite:state.filter==='unread'?c.unread>0:true);
+    const q=query.toLowerCase();return visibleContactRows().filter(c=>!c.blocked).filter(c=>`${c.name} ${c.username}`.toLowerCase().includes(q)).filter(c=>state.filter==='favorites'?c.favorite:state.filter==='unread'?c.unread>0:true);
   }
   function renderContacts(query=''){
     syncUnreadIndicators();const list=el.contactList;list.replaceChildren();const allContacts=visibleContactRows(),contacts=filteredContacts(query);
@@ -483,21 +489,21 @@
   function setConnected(){
     const active=MESSAGING_ENABLED&&state.socket?.readyState===WebSocket.OPEN;
     const coreReady=!!window.SereinCore?.wasmActive;
-    const canType=!!state.user&&!!state.selected&&!state.selected.historyOnly&&!state.selected.deleted&&coreReady;
+    const canType=!!state.user&&!!state.selected&&!state.selected.historyOnly&&!state.selected.deleted&&!state.selected.blocked&&coreReady;
     const peers=state.selected?.devices||[];
     const keysTrusted=peers.length>0&&peers.every(device=>state.conversationKeys.get(`${state.selected.id}:${device.id}`)?.trusted);
     const hasDraft=!!el.messageInput.value.trim()||!!state.pendingAttachment;
     const canSend=MESSAGING_ENABLED&&canType&&!!state.localKey&&keysTrusted&&hasDraft&&!state.uploadingAttachment;
     el.messageInput.disabled=!canType;
-    el.messageInput.placeholder=state.selected?.deleted||state.selected?.historyOnly?'This conversation is read-only':!state.selected?'Choose a conversation':state.pendingAttachment?'Add a caption…':!coreReady?'Secure messaging module unavailable':'Write a message…';
+    el.messageInput.placeholder=state.selected?.blocked?'Blocked chat · saved history is read-only':state.selected?.deleted||state.selected?.historyOnly?'This conversation is read-only':!state.selected?'Choose a conversation':state.pendingAttachment?'Add a caption…':!coreReady?'Secure messaging module unavailable':'Write a message…';
     el.sendButton.disabled=!canSend;
     $('attachBtn').disabled=!canType;
-    el.sendButton.title=state.selected?.deleted?'This account was deleted; new messages are disabled.':state.selected?.historyOnly?'Restored chat history is read-only.':!coreReady?'Shared ratchet core is unavailable; encrypted sending is disabled.':canSend?'Send encrypted message':!state.localKey?'Encrypted local storage is unavailable':/changed|blocked/i.test(state.peerKeyState||'')?'A recipient-device key changed or is inconsistent; sending is blocked':!keysTrusted?'Recipient-device keys are not ready':'Enter a message to send';
-    const headerStatus=state.selected?.deleted?'Archived account · read-only':state.selected?.historyOnly?'Restored history · read-only':!coreReady?'Secure messaging module unavailable':state.peerKeyState?concisePeerState():active?'Encrypted relay connected':'Connecting securely…';
+    el.sendButton.title=state.selected?.blocked?'This account is blocked. Unblock it and restore the connection before messaging.':state.selected?.deleted?'This account was deleted; new messages are disabled.':state.selected?.historyOnly?'Saved chat history is read-only until a new connection is accepted.':!coreReady?'Shared ratchet core is unavailable; encrypted sending is disabled.':canSend?'Send encrypted message':!state.localKey?'Encrypted local storage is unavailable':/changed|blocked/i.test(state.peerKeyState||'')?'A recipient-device key changed or is inconsistent; sending is blocked':!keysTrusted?'Recipient-device keys are not ready':'Enter a message to send';
+    const headerStatus=state.selected?.blocked?'Blocked account · saved history only':state.selected?.deleted?'Archived account · read-only':state.selected?.historyOnly?'Saved history · reconnect to message':!coreReady?'Secure messaging module unavailable':state.peerKeyState?concisePeerState():active?'Encrypted relay connected':'Connecting securely…';
     if($('chatState'))$('chatState').textContent=headerStatus;
     if(state.selected)renderChatPresence(state.selected);
     const accountOnline=!!state.user&&active,accountPresence=$('accountPresence'),accountDot=$('accountPresenceDot');if(accountPresence)accountPresence.textContent=accountOnline?'Online':state.user?'Reconnecting…':'Offline';if(accountDot){accountDot.classList.toggle('is-online',accountOnline);accountDot.classList.toggle('is-offline',!!state.user&&!accountOnline);accountDot.setAttribute('aria-label',accountOnline?'Online':state.user?'Reconnecting':'Offline');}
-    if($('securityOpen')){$('securityOpen').disabled=!state.selected;$('securityOpen').setAttribute('aria-label',`Encryption status: ${headerStatus}. Open details.`);}
+    if($('securityOpen')){$('securityOpen').disabled=!state.selected||!!state.selected.historyOnly||!!state.selected.blocked;$('securityOpen').setAttribute('aria-label',`Encryption status: ${headerStatus}. Open details.`);}if($('blockContact')){$('blockContact').disabled=!state.selected||!!state.selected.deleted||!!state.selected.historyOnly||!!state.selected.blocked;$('blockContact').title=state.selected?.blocked?'Already blocked · manage this account in Settings → Privacy':'Block this account';}
   }
   function formatLastSeen(value){const date=new Date(value);if(!value||!Number.isFinite(date.getTime()))return'';const delta=Date.now()-date.getTime();if(delta<60_000)return'just now';if(delta<86_400_000)return`today at ${date.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}`;return date.toLocaleString([],{month:'short',day:'numeric',year:date.getFullYear()===new Date().getFullYear()?undefined:'numeric',hour:'numeric',minute:'2-digit'});}
   function renderChatPresence(contact){const node=$('chatPresence');if(!node)return;const hidden=!contact?.deleted&&(contact?.presenceVisible===false||contact?.historyOnly);if(hidden){node.hidden=true;node.textContent='';node.classList.remove('is-online','is-offline');node.removeAttribute('aria-label');return;}node.hidden=false;const online=!!contact?.online&&!contact?.deleted;const lastSeen=contact?.lastSeenAt?formatLastSeen(contact.lastSeenAt):'';node.textContent=contact?.deleted?'Archived account':online?'Online now':lastSeen?`Last seen ${lastSeen}`:'Offline';node.classList.toggle('is-online',online);node.classList.toggle('is-offline',!online);node.setAttribute('aria-label',node.textContent);}
@@ -521,7 +527,7 @@
   function isConversationActivelyViewed(contactId){return !!contactId&&document.visibilityState==='visible'&&document.hasFocus?.()!==false&&state.selected?.id===contactId&&!$('app').classList.contains('hidden')&&!$('conversation').classList.contains('hidden');}
   function markConversationMessagesRead(contactId){if(!isConversationActivelyViewed(contactId))return;const ids=(state.messages[contactId]||[]).filter(item=>!item.mine&&item.status==='received').slice(-200).map(item=>item.id);if(ids.length)api('/api/v1/messages/read',{method:'POST',body:JSON.stringify({ids})}).catch(error=>console.info('Read receipts will retry on the next chat visit.',error));}
   function markSelectedConversationViewed(){const contact=state.selected;if(!contact||contact.deleted||contact.historyOnly||!isConversationActivelyViewed(contact.id))return;if(contact.unread){contact.unread=0;saveContacts();}markConversationMessagesRead(contact.id);}
-  function leaveConversation(){if(isContactProfileOpen())closeContactProfilePanel({restoreFocus:false});state.selectedMessages.clear();updateMessageSelectionBar();const contact=state.selected;if(contact?.id)state.drafts[contact.id]=el.messageInput.value;state.selected=null;state.conversationKeys.clear();state.peerKeyState='';$('conversation').classList.add('hidden');$('settings').classList.add('hidden');$('emptyState').classList.remove('hidden');el.app.classList.remove('chat-open');syncFavoriteButton();renderContacts($('search').value);setConnected();}
+  function leaveConversation(){clearCallPreview();if(isContactProfileOpen())closeContactProfilePanel({restoreFocus:false});state.selectedMessages.clear();updateMessageSelectionBar();const contact=state.selected;if(contact?.id)state.drafts[contact.id]=el.messageInput.value;state.selected=null;state.conversationKeys.clear();state.peerKeyState='';$('conversation').classList.add('hidden');$('settings').classList.add('hidden');$('emptyState').classList.remove('hidden');el.app.classList.remove('chat-open');syncFavoriteButton();renderContacts($('search').value);setConnected();}
   function updateOutgoingReceiptMeta(item){
     if(state.selected?.id!==item.conversationId)return;
     const row=[...el.messageList.querySelectorAll('.message-row[data-message-id]')].find(node=>node.dataset.messageId===item.id),meta=row?.querySelector('.bubble-meta');
@@ -704,7 +710,7 @@
     $('settingUsername').textContent=`@${state.user.username}`;$('settingVerification').textContent=state.user.email_verified?'Verified':'Not verified';
     $('connectionCurrentOrigin').textContent=configuredApiBase();$('connectionCurrentStatus').textContent=connectionStatusSummary();$('settingRelay').textContent=state.socket?.readyState===WebSocket.OPEN?'Connected · secure WebSocket':'Disconnected · reconnecting';setConnected();
     await syncMessageDeletions().catch(error=>console.warn('Message deletion sync will retry',error));const results=await Promise.allSettled([refreshContacts(),refreshContactRequests(),refreshBlocks(),refreshDevices(),loadLocalTimeline()]);
-    const failed=results.find(result=>result.status==='rejected');if(failed)toast(`Account loaded; some details could not be refreshed: ${failed.reason?.message||'service unavailable'}`);connectMessaging().catch(error=>console.warn('Message service connection failed',error));clearInterval(state.deletionSyncTimer);state.deletionSyncTimer=setInterval(()=>{if(document.visibilityState==='visible')syncMessageDeletions().catch(error=>console.warn('Deletion sync will retry',error));},60000);setTimeout(showWhatsNewIfNeeded,250);
+    const failed=results.find(result=>result.status==='rejected');if(failed)toast(`Account loaded; some details could not be refreshed: ${failed.reason?.message||'service unavailable'}`);connectMessaging().catch(error=>console.warn('Message service connection failed',error));void ensureCallSession().catch(()=>{});clearInterval(state.deletionSyncTimer);state.deletionSyncTimer=setInterval(()=>{if(document.visibilityState==='visible')syncMessageDeletions().catch(error=>console.warn('Deletion sync will retry',error));},60000);setTimeout(showWhatsNewIfNeeded,250);
   }
   async function acceptAccount(result){
     sessionCurtain.show('Preparing Serein','Setting up this device and loading your secure workspace…');state.signingOut=false;const account=result.account;if(!account?.user||!account?.device)throw new Error('Account service returned an incomplete session.');$('accountPassword').value='';
@@ -811,8 +817,9 @@
   function openContactProfile(){const contact=state.selected;if(!contact)return;if($('contactProfilePanel').classList.contains('media-library-open'))closeMediaLibrary({restoreFocus:false});$('profileDetailsView').scrollTop=0;$('mediaLibraryView').scrollTop=0;clearProfileThumbnails();const name=contact.name.replace(/\s+\(Deleted User\)$/,'');$('profileName').textContent=name;$('profileHandle').textContent=`@${contact.username||'unknown'}`;$('profileAvatar').setAttribute('label',name);$('profileAvatar').setAttribute('tone',colorFor(name));const verified=!!contact.verified;$('profileVerification').textContent=verified?'✓ Email verified':'Email not verified';$('profileVerification').classList.toggle('is-unverified',!verified);renderSelectedContactProfilePresence(contact);$('profileUsername').textContent=`@${contact.username||'unknown'}`;$('profileEmailStatus').textContent=verified?'Verified · address kept private':'Not verified';$('profileConnected').textContent=contact.connectedAt?new Date(contact.connectedAt).toLocaleDateString([],{year:'numeric',month:'short',day:'numeric'}):'Connection date unavailable';$('profileDevices').textContent=contact.deleted?'No active devices':`${contact.devices?.length||0} active device${contact.devices?.length===1?'':'s'}`;const favorite=$('profileFavorite');favorite.textContent=contact.favorite?'★ Remove from favorites':'☆ Add to favorites';favorite.disabled=!!contact.deleted||!!contact.historyOnly;$('profileBlock').disabled=!!contact.deleted||!!contact.historyOnly;renderProfileMedia();openContactProfilePanel();}
 
   function toggleSelectedFavorite(){const contact=state.selected;if(!contact||contact.deleted||contact.historyOnly)return;contact.favorite=!contact.favorite;syncFavoriteButton();saveContacts();$('profileFavorite').textContent=contact.favorite?'★ Remove from favorites':'☆ Add to favorites';toast(contact.favorite?'Added to favorites.':'Removed from favorites.');}
-  async function openContact(contact){if(state.pendingAttachment&&state.attachmentContactId!==contact.id){if(!await askConfirmation({title:'Discard attachment draft?',message:'The selected file belongs to another conversation. Discard it and open this chat?',confirmLabel:'Discard and switch',danger:true}))return;clearComposerAttachment();}if(state.selected?.id!==contact.id&&isContactProfileOpen())closeContactProfilePanel({restoreFocus:false});if(state.selected?.id)state.drafts[state.selected.id]=el.messageInput.value;if(state.selected?.id&&state.selected.id!==contact.id){clearMessageMediaCache();state.selectedMessages.clear();updateMessageSelectionBar();}state.selected=contact;syncFavoriteButton();contact.unread=0;state.conversationKeys.clear();state.peerKeyState='Loading contact device keys…';$('peerKeyControls').replaceChildren();saveContacts();$('emptyState').classList.add('hidden');$('settings').classList.add('hidden');$('conversation').classList.remove('hidden');if(matchMedia('(max-width: 650px)').matches)el.app.classList.add('chat-open');
-    $('chatName').textContent=contact.name;renderChatPresence(contact);$('chatAvatar').setAttribute('label',contact.name);$('chatAvatar').setAttribute('tone',colorFor(contact.name));renderSelectedConversation({scrollToBottom:true});markConversationMessagesRead(contact.id);syncExpiredNotices(contact.id).catch(error=>console.info('Expired-message notices will retry.',error));refreshOutgoingReceipts(contact.id).catch(error=>console.info('Outgoing receipt refresh deferred.',error));el.messageInput.value=state.drafts[contact.id]||'';updateComposerCounter();setConnected();if(contact.historyOnly||contact.deleted){state.peerKeyState=contact.deleted?'Deleted account · archived read-only chat.':'Restored chat history · this person is not an active contact.';$('chatState').textContent=contact.deleted?'This account was deleted. New messages are disabled; history remains readable on this device.':state.peerKeyState;$('e2eeProgressText').textContent=contact.deleted?'This contact is permanently disconnected. A reused username creates a different account and cannot access this conversation.':'This backup restores the conversation for reading. Add or accept this contact again before sending messages.';setConnected();return;}
+  function focusComposerIfAvailable(){if(!state.selected||el.messageInput.disabled||$('conversation').classList.contains('hidden')||isContactProfileOpen()||document.querySelector('dialog[open]'))return;el.messageInput.focus({preventScroll:true});}
+  async function openContact(contact){if(callPreviewState&&callPreviewState.contactId!==contact.id)clearCallPreview();if(state.pendingAttachment&&state.attachmentContactId!==contact.id){if(!await askConfirmation({title:'Discard attachment draft?',message:'The selected file belongs to another conversation. Discard it and open this chat?',confirmLabel:'Discard and switch',danger:true}))return;clearComposerAttachment();}if(state.selected?.id!==contact.id&&isContactProfileOpen())closeContactProfilePanel({restoreFocus:false});if(state.selected?.id)state.drafts[state.selected.id]=el.messageInput.value;if(state.selected?.id&&state.selected.id!==contact.id){clearMessageMediaCache();state.selectedMessages.clear();updateMessageSelectionBar();}state.selected=contact;syncFavoriteButton();contact.unread=0;state.conversationKeys.clear();state.peerKeyState='Loading contact device keys…';$('peerKeyControls').replaceChildren();saveContacts();$('emptyState').classList.add('hidden');$('settings').classList.add('hidden');$('conversation').classList.remove('hidden');if(matchMedia('(max-width: 650px)').matches)el.app.classList.add('chat-open');
+    $('chatName').textContent=contact.name;renderChatPresence(contact);$('chatAvatar').setAttribute('label',contact.name);$('chatAvatar').setAttribute('tone',colorFor(contact.name));renderSelectedConversation({scrollToBottom:true});el.messageInput.value=state.drafts[contact.id]||'';updateComposerCounter();setConnected();focusComposerIfAvailable();if(contact.historyOnly||contact.deleted||contact.blocked){state.peerKeyState=contact.blocked?'Blocked contact · saved history only.':contact.deleted?'Deleted account · archived read-only chat.':'Saved chat history · read-only.';$('chatState').textContent=contact.blocked?'Blocked · saved history only':contact.deleted?'This account was deleted. New messages are disabled; history remains readable on this device.':'Saved history · unblock or reconnect to message again.';$('e2eeProgressText').textContent=contact.blocked?'This account is blocked. Unblock it in Settings → Privacy; the removed connection must be restored with a new request accepted by the other person.':contact.deleted?'This contact is permanently disconnected. A reused username creates a different account and cannot access this conversation.':'This saved history is local to this device. Send a fresh connection request and wait for acceptance before messaging again.';setConnected();return;}markConversationMessagesRead(contact.id);syncExpiredNotices(contact.id).catch(error=>console.info('Expired-message notices will retry.',error));refreshOutgoingReceipts(contact.id).catch(error=>console.info('Outgoing receipt refresh deferred.',error));
     try{const result=await deriveCandidateConversationKeys(contact);if(state.selected?.id!==contact.id)return;renderPeerKeyControls(contact,result.devices,result.missingDevices);state.peerKeyState=peerKeyStatus(result);$('e2eeProgressText').textContent=`${state.peerKeyState} The app checks both public-key layers against the combined fingerprint and pins first use locally.`;setConnected();}catch(error){if(state.selected?.id!==contact.id)return;state.peerKeyState=`Key agreement unavailable: ${error.message}`;$('e2eeProgressText').textContent=state.peerKeyState;$('peerKeyControls').replaceChildren();}if(state.selected?.id===contact.id)$('chatState').textContent=state.peerKeyState;
   }
   async function sendMessage(event,attachment=null,contactOverride=null,expectedRecipientDeviceIds=null,retry=null){
@@ -898,7 +905,7 @@
     finally{contentKey.rawKey.fill(0);layer2ContentKey.rawKey.fill(0);noncePrefix.fill(0);layer2NoncePrefix.fill(0);attachButton.classList.remove('is-uploading');attachButton.title='Send an encrypted file';attachButton.setAttribute('aria-label','Send an encrypted file');if(state.selected&&!state.uploadingAttachment)setConnected();}
   }
   function clearAttachmentPreview(){if(state.attachmentObjectUrl&&state.attachmentObjectUrlOwned)URL.revokeObjectURL(state.attachmentObjectUrl);state.attachmentObjectUrl='';state.attachmentObjectUrlOwned=true;const ids=['attachmentPreviewImage','attachmentPreviewVideo','attachmentPreviewAudio','attachmentPreviewDocument','attachmentPreviewText','attachmentPreviewMessage'];for(const id of ids){const node=$(id);node.hidden=true;node.classList.add('hidden');if(node.tagName==='IFRAME')node.removeAttribute('src');}for(const id of ['attachmentPreviewImage','attachmentPreviewVideo','attachmentPreviewAudio'])$(id).removeAttribute('src');$('attachmentPreviewDownload').removeAttribute('href');$('attachmentPreviewVideo').pause();$('attachmentPreviewAudio').pause();}
-  async function showAttachmentPreview(result,kind){clearAttachmentPreview();const {blob,filename,contentType}=result;state.attachmentObjectUrl=URL.createObjectURL(blob);$('attachmentPreviewTitle').textContent=filename;$('attachmentPreviewDetails').textContent=`${contentType} · ${formatBytes(blob.size)} · Stored in browser-managed data; filesystem path unavailable`;$('attachmentPreviewDownload').href=state.attachmentObjectUrl;$('attachmentPreviewDownload').download=filename;$('attachmentPreviewDownload').removeAttribute('aria-disabled');const show=node=>{node.hidden=false;node.classList.remove('hidden');};const image=$('attachmentPreviewImage'),video=$('attachmentPreviewVideo'),audio=$('attachmentPreviewAudio'),documentFrame=$('attachmentPreviewDocument'),text=$('attachmentPreviewText'),message=$('attachmentPreviewMessage');if(kind==='image'){image.src=state.attachmentObjectUrl;image.alt=filename;image.loading='eager';show(image);}else if(kind==='video'){video.autoplay=false;video.controls=true;video.playsInline=true;video.src=state.attachmentObjectUrl;show(video);}else if(kind==='audio'){audio.src=state.attachmentObjectUrl;show(audio);}else if(contentType==='application/pdf'){documentFrame.src=state.attachmentObjectUrl;show(documentFrame);}else if(contentType.startsWith('text/')||/\/(json|xml)$/.test(contentType)){if(blob.size<=2*1024*1024){text.textContent=await blob.text();show(text);}else{message.textContent='Text preview is limited to 2 MiB. Use Save file to open the complete document.';show(message);}}else{message.textContent='This document is decrypted on this device. Use Save file to open or export it with an app on this device.';show(message);}$('attachmentPreviewDialog').showModal();}
+  async function showAttachmentPreview(result,kind){clearAttachmentPreview();const {blob,filename,contentType}=result;state.attachmentObjectUrl=URL.createObjectURL(blob);$('attachmentPreviewTitle').textContent=filename;$('attachmentPreviewDetails').textContent=`${contentType} · ${formatBytes(blob.size)} · Stored in browser-managed data; filesystem path unavailable`;$('attachmentPreviewDownload').href=state.attachmentObjectUrl;$('attachmentPreviewDownload').download=filename;$('attachmentPreviewDownload').removeAttribute('aria-disabled');const show=node=>{node.hidden=false;node.classList.remove('hidden');};const image=$('attachmentPreviewImage'),video=$('attachmentPreviewVideo'),audio=$('attachmentPreviewAudio'),documentFrame=$('attachmentPreviewDocument'),text=$('attachmentPreviewText'),message=$('attachmentPreviewMessage');if(kind==='image'){image.src=state.attachmentObjectUrl;image.alt=filename;image.loading='eager';show(image);}else if(kind==='video'){video.autoplay=false;video.controls=true;video.playsInline=true;video.src=state.attachmentObjectUrl;show(video);}else if(kind==='audio'){audio.src=state.attachmentObjectUrl;show(audio);}else if(contentType==='application/pdf'){documentFrame.src=state.attachmentObjectUrl;show(documentFrame);}else if(contentType.startsWith('text/')||/\/(json|xml)$/.test(contentType)){if(blob.size<=2*1024*1024){text.textContent=await blob.text();show(text);}else{message.textContent='Text preview is limited to 2 MiB. Use Save file to open the complete document.';show(message);}}else{message.textContent='This document is decrypted on this device. Use Save file to open or export it with an app on this device.';show(message);}$('attachmentPreviewDialog').showModal();$('attachmentPreviewClose').focus({preventScroll:true});}
   async function openEncryptedAttachment(item){
     const attachment=item.attachment;if(!attachment||!state.user||!state.device)throw new Error('This encrypted file is not ready on the current session.');
     const records=await api('/api/v1/transfers');const transfer=Array.isArray(records)?records.find(row=>row.id===attachment.transferId):null;if(!transfer||!transfer.ready_at){const missing=new Error('Media file was removed or is no longer available.');missing.code='attachment_missing';throw missing;}
@@ -924,7 +931,7 @@
   }
   async function addContact(event){event.preventDefault();const identity=clean(el.contactUsername.value,254);if(!normalizeContactLookupIdentity(identity)){lookupContactIdentity(identity,'dialog',{immediate:true});$('contactRequestStatus').textContent='';return;}lookupContactIdentity(identity,'dialog',{immediate:true});$('contactRequestStatus').textContent='Profile lookup is privacy-aware. We never reveal whether an email is registered unless its owner enabled email discovery.';$('contactRequestStatus').className='connection-status';}
 
-  async function blockSelectedAccount(){const contact=state.selected;if(!contact||!await askConfirmation({title:`Block @${contact.username}?`,message:'This removes the contact link and prevents requests, messages, and transfers. Existing encrypted history is retained.',confirmLabel:'Block contact',danger:true}))return;try{await api(`/api/v1/blocks/${contact.id}`,{method:'PUT'});state.selected=null;state.messages[contact.id]=state.messages[contact.id]||[];$('conversation').classList.add('hidden');$('emptyState').classList.remove('hidden');el.app.classList.remove('chat-open');await Promise.all([refreshContacts(),refreshContactRequests(),refreshBlocks()]);toast('Account blocked. New requests and message delivery are denied.');}catch(e){toast(e.message);}}
+  async function blockSelectedAccount(){const contact=state.selected;if(!contact||contact.deleted||contact.historyOnly||contact.blocked||!await askConfirmation({title:`Block @${contact.username}?`,message:'This removes the connection for both accounts and stops new requests, messages, and transfers. This device’s saved chat history will remain available as read-only; the server does not provide a browsable chat archive.',confirmLabel:'Block contact',danger:true}))return;try{await api(`/api/v1/blocks/${contact.id}`,{method:'PUT'});const archive={...contact,blocked:true,historyOnly:true,lastPreview:'Blocked · saved history only',devices:[],online:false};state.selected=archive;if(!state.archivedContacts.some(item=>item.id===contact.id))state.archivedContacts.push(archive);else Object.assign(state.archivedContacts.find(item=>item.id===contact.id),archive);await persistBlockedChatArchive(contact);state.conversationKeys.clear();state.selectedMessages.clear();updateMessageSelectionBar();renderSelectedConversation();syncFavoriteButton();setConnected();await Promise.all([refreshContacts(),refreshContactRequests(),refreshBlocks()]);toast('Account blocked. This chat stays open as read-only saved history; manage it in Settings → Privacy.');}catch(e){toast(e.message);}}
   async function refreshBackupStatus(){try{const last=await getLocalMeta('backup:last-success'),restored=await getLocalMeta('backup:last-restore');if(last?.created_at)setBackupStatus(`Last downloaded backup: ${new Date(last.created_at).toLocaleString()} · ${Number(last.messages)||0} messages.`,'success');else if(restored?.created_at)setBackupStatus(`Last restore: ${new Date(restored.created_at).toLocaleString()} · ${Number(restored.imported)||0} new messages merged.`,'success');else setBackupStatus('No backup created in this browser yet.');}catch{setBackupStatus('Backup status is unavailable in this browser.','warning');}}
   function showSettings(section='profile'){if(isContactProfileOpen())closeContactProfilePanel({restoreFocus:false}); $('conversation').classList.add('hidden');$('emptyState').classList.add('hidden');$('settings').classList.remove('hidden');if(matchMedia('(max-width: 650px)').matches)el.app.classList.add('chat-open');selectSettings(section);if(section==='devices')refreshDevices().catch(()=>{});if(section==='storage')refreshBackupStatus();}
   function selectSettings(section){document.querySelectorAll('.settings-nav button[data-section]').forEach(b=>b.classList.toggle('selected',b.dataset.section===section));document.querySelectorAll('.settings-section[data-panel]').forEach(p=>{const active=p.dataset.panel===section;p.classList.toggle('hidden',!active);p.classList.toggle('active',active);});}
@@ -965,6 +972,8 @@
   }
   async function disconnect({requireServerRevocation=false,accountAlreadyDeleted=false}={}){
     if(state.restoreJob){toast('Please wait for the active backup restore to finish before signing out.');return false;}if(state.signingOut)return false;
+    await closeCallSession();
+    clearCallPreview();
     state.signingOut=true;
     let serverRevoked=accountAlreadyDeleted;if(!accountAlreadyDeleted)try{const result=await api('/api/v1/auth/logout',{method:'POST',body:'{}'});serverRevoked=result?.ok===true&&result?.device_revoked===true;}catch{}
     if(requireServerRevocation&&!serverRevoked){state.signingOut=false;return false;}
@@ -1001,15 +1010,398 @@
     try{await ensureDeviceKeyEnrollment();}catch(keyError){state.deviceKeyPair=null;state.deviceKeyFingerprint='';toast(`Device key setup is incomplete; encrypted sending is unavailable: ${keyError.message}`);}
     sessionCurtain.show('Preparing Serein','Opening your encrypted local history and checking account data…');await loadAccountSettings();await loadArchivedContacts();await showAccountApp();state.sessionRestoreInProgress=false;retryButton.disabled=false;sessionCurtain.hide();
   }
-  function init(){loadTheme();loadFontScale();loadUnreadBadgePreference();try{const savedSound=localStorage.getItem(NOTIFICATION_SOUND_KEY);if(savedSound!==null)state.settings.notification_sound=savedSound==='true';}catch{}syncNotificationControls();enableBackdropDismissal();$('authTheme').addEventListener('change',e=>setTheme(e.target.value));$('signinTab').addEventListener('click',()=>authMode('signin'));$('registerTab').addEventListener('click',()=>authMode('register'));el.authForm.addEventListener('submit',handleAuthSubmit);['accountPassword','confirmPassword','regName','regHandle','regEmail','loginIdentity'].forEach(id=>$(id).addEventListener('input',updateAuthValidation));document.querySelectorAll('[data-toggle-password]').forEach(button=>button.addEventListener('click',()=>{const input=$(button.dataset.togglePassword),revealed=input.type==='password';input.type=revealed?'text':'password';button.setAttribute('aria-pressed',String(revealed));button.setAttribute('aria-label',`${revealed?'Hide':'Show'} ${button.dataset.togglePassword==='confirmPassword'?'confirmation password':'password'}`);input.focus();}));updateAuthValidation();window.SereinCore?.ready.then(()=>{updateAuthValidation();setConnected();});document.querySelectorAll('.otp-digit').forEach(input=>{input.addEventListener('input',handleOtpInput);input.addEventListener('keydown',handleOtpKeydown);input.addEventListener('focus',()=>input.select());});
+  let callReadinessMode=1;
+  let callPreviewState=null;
+  let activeCallState=null;
+  let incomingCallState=null;
+  let callSessionTransport=null;
+  let callSessionControl=null;
+  let callControlConsumer=null;
+  let callHandshakeCoordinator=null;
+  let callHandshakeCallId=null;
+  let callSessionConnectPromise=null;
+  let callAudioSession=null;
+  let callSessionGeneration=0;
+  let closingCallPreviewProgrammatically=false;
+  function renderCallPreviewMinibar(){
+    const bar=$('callPreviewMinimized');
+    const visible=!!callPreviewState?.minimized&&state.selected?.id===callPreviewState.contactId;
+    bar.hidden=!visible;
+    if(visible)$('callPreviewMiniTitle').textContent=`${callPreviewState.mediaKind===1?'Audio':'Video'} preview · ${callPreviewState.name}`;
+  }
+  function setCallPreviewMode(mediaKind){
+    callReadinessMode=mediaKind;
+    if(callPreviewState)callPreviewState.mediaKind=mediaKind;
+    const audio=mediaKind===1;
+    $('callReadinessTitle').textContent=audio?'Audio call':'Video call';
+    $('callPreviewAudio').setAttribute('aria-pressed',String(audio));
+    $('callPreviewVideo').setAttribute('aria-pressed',String(!audio));
+    $('callPreviewModeNote').textContent=audio?'Audio call preview · microphone off':'Video call preview · camera off';
+    renderCallPreviewMinibar();
+  }
+  function clearCallHandshake(callId=callHandshakeCallId){
+    if(callId&&callHandshakeCallId&&callId!==callHandshakeCallId)return;
+    const current=callHandshakeCoordinator,finishedId=callHandshakeCallId;
+    callHandshakeCoordinator=null;callHandshakeCallId=null;
+    if(current)current.close();
+    if(finishedId)callControlConsumer?.forgetCall(finishedId);
+  }
+  function sameSigningJwk(left,right){
+    return !!left&&!!right&&left.kty==='EC'&&right.kty==='EC'&&left.crv==='P-256'&&right.crv==='P-256'
+      &&left.x===right.x&&left.y===right.y;
+  }
+  async function resolvePinnedCallDevice(userId,deviceId){
+    let contact=state.contacts.find(item=>item.id===userId&&!item.deleted&&!item.blocked&&!item.historyOnly);
+    if(!contact){await refreshContacts();contact=state.contacts.find(item=>item.id===userId&&!item.deleted&&!item.blocked&&!item.historyOnly);}
+    if(!contact||!contact.devices.some(device=>device.id===deviceId))throw new Error('Call peer device is no longer in the active contact directory.');
+    const derived=await deriveCandidateConversationKeys(contact);
+    const peer=derived.devices.find(item=>item.deviceId===deviceId);
+    const pin=await getLocalMeta(`trusted-peer:${userId}:${deviceId}`);
+    if(!peer?.trusted||!peer.signingTrusted||!peer.signingPublicKey||!pin?.signingPublicKey
+      ||!sameSigningJwk(pin.signingPublicKey,peer.signingPublicKey))
+      throw new Error('Call peer signing identity is not locally pinned or changed.');
+    const signingPublicSec1=window.SereinDeviceCrypto.signingPublicKeySec1(peer.signingPublicKey);
+    const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',signingPublicSec1));
+    return {userId,deviceId,signingPublicSec1,signingFingerprint:digest,signingPublicJwk:peer.signingPublicKey,trust:'pinned'};
+  }
+  async function handleVerifiedCallSetupControl(message){
+    if(message?.kind==='rejected')throw new Error(message.reason||'Signed endpoint setup control was rejected.');
+    if(!callHandshakeCoordinator||message.callId!==callHandshakeCallId)throw new Error('No matching endpoint call handshake is active.');
+    const result=await callHandshakeCoordinator.accept(message);
+    if(result.mediaReady)setActiveCallStatus('ENDPOINT KEYS VERIFIED · AUDIO NOT STARTED','Both independent endpoint key confirmations verified. Microphone permission remains off until you explicitly enable audio; this is not Connected.');
+  }
+  async function startEndpointCallHandshake(event){
+    if(!activeCallState||event.call_id!==activeCallState.callId||callHandshakeCoordinator)return;
+    if(!window.SereinCallHandshakeCoordinator||!callControlConsumer)throw new Error('Shared endpoint handshake and pinned call-control consumer are unavailable.');
+    const call=activeCallState;
+    const peerUserId=call.isCaller?call.contactId:event.caller_user_id;
+    const peerDeviceId=call.isCaller
+      ?event.participants?.find(item=>item?.user_id===call.contactId)?.device_id
+      :event.caller_device_id;
+    if(!peerDeviceId||peerDeviceId===state.device.id)throw new Error('Hub winner device does not match an eligible remote endpoint.');
+    const peer=await resolvePinnedCallDevice(peerUserId,peerDeviceId);
+    const relayNonce=event.relay_nonce_b64;
+    if(typeof relayNonce!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(relayNonce))throw new Error('Hub call nonce is malformed.');
+    const nonceBinary=atob(relayNonce.replaceAll('-','+').replaceAll('_','/')+'=');
+    const nonce=Uint8Array.from(nonceBinary,char=>char.charCodeAt(0));
+    try{
+      if(nonce.length!==32)throw new Error('Hub call nonce has an invalid length.');
+      const coordinator=window.SereinCallHandshakeCoordinator.create({
+        core:window.SereinCore,deviceCrypto:window.SereinDeviceCrypto,callId:call.callId,
+        membershipEpoch:event.membership_epoch,relayNonce:nonce,mediaMode:call.mediaMode,
+        initiator:!!call.isCaller,localDeviceId:state.device.id,peerDeviceId,
+        localSigningKeyPair:{privateKey:state.deviceKeyPair.signingPrivateKey,publicJwk:state.deviceKeyPair.signingPublicJwk},
+        peerSigningPublicJwk:peer.signingPublicJwk,
+        sendControl:wire=>callSessionControl.sendSignedControlWire(wire),
+      });
+      callHandshakeCoordinator=coordinator;callHandshakeCallId=call.callId;
+      call.recipientDeviceId=peerDeviceId;call.membershipEpoch=event.membership_epoch;
+      await coordinator.begin();
+      setActiveCallStatus('CONNECTING · ENDPOINT KEY SETUP','Fresh endpoint key shares are being exchanged over the authenticated QUIC/MOQT hub. Media is not ready.');
+    }finally{nonce.fill(0);peer.signingPublicSec1.fill(0);peer.signingFingerprint.fill(0);}
+  }
+  async function ensureCallSession(){
+    if(callSessionTransport&&callSessionControl)return callSessionControl;
+    if(callSessionConnectPromise)return callSessionConnectPromise;
+    if(!state.user||!state.device||!state.deviceKeyPair?.signingPrivateKey||!window.SereinNativeCallTransport||!window.SereinCallSessionControl||!window.SereinServerIdentity)
+      throw new Error('Secure call companion, signed-in device, and enrolled signing key are required.');
+    const generation=++callSessionGeneration;
+    callSessionConnectPromise=(async()=>{
+      const transport=window.SereinNativeCallTransport.create();
+      let control=null;
+      try{
+        const serverOrigin=new URL(configuredApiBase()).origin;
+        const result=await transport.connectFromWebSession({serverOrigin,deviceId:state.device.id,apiRequest:api,identityProvider:window.SereinServerIdentity});
+        if(generation!==callSessionGeneration||!state.user||result.media_ready!==false||result.connected_call!==false){transport.dispose?.();throw new Error('Authenticated QUIC session did not satisfy the call transport contract.');}
+        control=window.SereinCallSessionControl.create({core:window.SereinCore,deviceCrypto:window.SereinDeviceCrypto,signingPrivateKey:state.deviceKeyPair.signingPrivateKey,localDeviceId:state.device.id,transport});
+        const consumer=window.SereinCallControlConsumer.create({core:window.SereinCore,localDeviceId:state.device.id,resolvePinnedDevice:resolvePinnedCallDevice,onControl:handleVerifiedCallSetupControl});
+        callSessionTransport=transport;callSessionControl=control;callControlConsumer=consumer;
+        void pollCallSession(transport,control,generation);
+        return control;
+      }catch(error){control?.close();transport.dispose?.();throw error;}
+    })();
+    try{return await callSessionConnectPromise;}finally{callSessionConnectPromise=null;}
+  }
+  async function pollCallSession(transport,control,generation){
+    while(generation===callSessionGeneration&&callSessionTransport===transport&&callSessionControl===control){
+      try{
+        const batch=await transport.poll(500);
+        if(!batch||!Array.isArray(batch.events)||batch.call_connected!==false||batch.media_ready!==false)throw new Error('Call transport returned an invalid readiness or event state.');
+        for(const raw of batch.events){
+          if(raw?.kind==='object'){
+            try{callAudioSession?.receiveObject(raw);}catch(error){if(activeCallState)await failEndpointCallSetup(error);}
+            continue;
+          }
+          if(['publish_ok','subscribe_ok','request_error'].includes(raw?.kind)){
+            try{callAudioSession?.handleTrackEvent(raw);}catch(error){if(activeCallState)setActiveCallStatus('AUDIO TRACK FAILED · NOT CONNECTED',error.message||'MOQT media track failed.');}
+            continue;
+          }
+          const event=control.decodeHubEvent(raw);
+          if(!event)continue;
+          if(event.kind==='control'){
+            try{await callControlConsumer.consume(event);}catch(error){
+              if(activeCallState?.callId===event.call_id)await failEndpointCallSetup(error);
+              else callControlConsumer.forgetCall(event.call_id);
+            }
+          }else await handleCallHubEvent(event);
+        }
+      }catch(error){
+        if(generation!==callSessionGeneration)return;
+        callSessionTransport=null;callSessionControl=null;callControlConsumer?.close();callControlConsumer=null;
+        if(callAudioSession){await callAudioSession.stop().catch(()=>{});callAudioSession=null;}
+        clearCallHandshake();control.close();transport.dispose?.();
+        if(activeCallState){setActiveCallStatus('CALL TRANSPORT LOST · NOT CONNECTED',`The authenticated QUIC session closed. No media was connected. ${error.message||'Reconnect the companion before placing another call.'}`);}
+        return;
+      }
+    }
+  }
+  async function closeCallSession(){
+    callSessionGeneration++;
+    const transport=callSessionTransport,control=callSessionControl,consumer=callControlConsumer;
+    callSessionTransport=null;callSessionControl=null;callControlConsumer=null;callSessionConnectPromise=null;
+    consumer?.close();
+    if(callAudioSession){await callAudioSession.stop().catch(()=>{});callAudioSession=null;}
+    clearCallHandshake();
+    if(control)control.close();
+    if(transport){try{await transport.close();}catch{transport.dispose?.();}}
+    const incoming=$('callIncomingDialog');if(incoming?.open)incoming.close();incomingCallState=null;
+    activeCallState=null;
+  }
+  function setActiveCallStatus(label,detail){
+    if(callPreviewState?.callId===activeCallState?.callId){$('callPreviewStatus').textContent=label;$('callPreviewModeNote').textContent=detail;}
+    if(activeCallState){activeCallState.status=label;activeCallState.detail=detail;}
+  }
+  async function finishActiveCall(label,detail){
+    const call=activeCallState;if(!call)return;
+    const audioWasActive=!!callAudioSession?.started;
+    setActiveCallStatus(label,audioWasActive?`${detail} Encrypted audio capture and playback are stopping.`:detail);
+    if(callAudioSession){await callAudioSession.stop().catch(()=>{});callAudioSession=null;}
+    clearCallHandshake(call.callId);
+    activeCallState=null;
+    $('callAudioStart').disabled=true;$('callAudioStart').textContent='Enable encrypted audio';
+    $('callStartControl').textContent='Start call request';$('callStartControl').disabled=false;
+    $('callPreviewAudio').disabled=false;$('callPreviewVideo').disabled=false;
+  }
+  async function failEndpointCallSetup(error){
+    const call=activeCallState;if(!call)return;
+    const description=String(error?.message||'Endpoint key setup failed.');
+    const audioWasActive=!!callAudioSession?.started;
+    setActiveCallStatus(audioWasActive?'MEDIA AUTHENTICATION FAILED · NOT CONNECTED':'CALL SETUP FAILED · NOT CONNECTED',
+      audioWasActive?`${description} Audio capture and playback are stopping; the signed call session will be ended.`:`${description} No call media was started.`);
+    if(callAudioSession){await callAudioSession.stop().catch(()=>{});callAudioSession=null;}
+    clearCallHandshake(call.callId);
+    try{
+      if(call.isCaller)await callSessionControl?.endCall({callId:call.callId,membershipEpoch:call.membershipEpoch||1,recipientDeviceId:call.recipientDeviceId});
+      else await callSessionControl?.leaveCall({callId:call.callId,membershipEpoch:call.membershipEpoch||1,recipientDeviceId:call.recipientDeviceId});
+    }catch{}
+    activeCallState=null;$('callStartControl').textContent='Start call request';$('callStartControl').disabled=false;
+    $('callPreviewAudio').disabled=false;$('callPreviewVideo').disabled=false;
+  }
+  async function handleCallHubEvent(event){
+    if(event.kind==='invite'){
+      if(event.caller_user_id===state.user?.id)return;
+      let contact=state.contacts.find(item=>item.id===event.caller_user_id&&!item.deleted&&!item.blocked&&!item.historyOnly);
+      if(!contact){await refreshContacts().catch(()=>{});contact=state.contacts.find(item=>item.id===event.caller_user_id&&!item.deleted&&!item.blocked&&!item.historyOnly);}
+      if(!contact||!contact.devices.some(device=>device.id===event.caller_device_id))return;
+      if(incomingCallState&&incomingCallState.call_id!==event.call_id)return;
+      incomingCallState={...event,contact};
+      $('incomingCallName').textContent=contact.name||contact.username||'Serein contact';
+      $('incomingCallMode').textContent=event.media_mode==='video'?'Video call request':'Audio call request';
+      $('incomingCallStatus').textContent='Incoming hub-routed invitation. Answering only claims this device; camera, microphone, keys, and media are not ready.';
+      $('callIncomingDialog').showModal();
+      return;
+    }
+    if(incomingCallState&&event.call_id===incomingCallState.call_id){
+      if(event.kind==='participant_connecting'){
+        const claimed=Array.isArray(event.participants)?event.participants.find(item=>item?.user_id===incomingCallState.contact.id):null;
+        if(claimed?.device_id&&claimed.device_id!==state.device?.id){
+          incomingCallState=null;
+          const dialog=$('callIncomingDialog');if(dialog.open)dialog.close();
+          $('callControlStatus').textContent='This invitation was answered on another device. Ringing stopped here.';
+          return;
+        }
+      }else if(['declined','expired','ended','setup_failed','participant_left'].includes(event.kind)){
+        incomingCallState=null;
+        const dialog=$('callIncomingDialog');if(dialog.open)dialog.close();
+        $('callControlStatus').textContent=event.kind==='expired'?'This invitation expired.':event.kind==='declined'?'This invitation was declined.':'This call invitation ended.';
+        return;
+      }
+    }
+    if(!activeCallState||event.call_id!==activeCallState.callId)return;
+    if(event.kind==='calling'){
+      setActiveCallStatus('CALLING · INVITE QUEUED',`The hub accepted the signed request for ${activeCallState.name}. Waiting for an eligible device to answer. Media is unavailable.`);
+    }else if(event.kind==='participant_connecting'){
+      setActiveCallStatus('CONNECTING · ENDPOINT KEY SETUP','The other device accepted. Establishing pinned-device identity and independent endpoint key confirmations over QUIC/MOQT; media is not ready.');
+      try{await startEndpointCallHandshake(event);}catch(error){await failEndpointCallSetup(error);}
+    }else if(event.kind==='participant_joined'){
+      activeCallState.membershipEpoch=event.membership_epoch;
+      activeCallState.endpointSetupVerified=true;
+      setActiveCallStatus('ENDPOINT SETUP VERIFIED · AUDIO NOT STARTED','Both pinned endpoint confirmations passed. Enable microphone explicitly to request encrypted audio tracks; no Connected claim is made.');
+      $('callAudioStart').disabled=false;
+      $('callAudioStart').textContent='Enable encrypted audio';
+    }else if(event.kind==='declined'){
+      await finishActiveCall('CALL DECLINED','The invited account declined.');
+    }else if(event.kind==='expired'){
+      await finishActiveCall('CALL EXPIRED','The invitation timed out.');
+    }else if(event.kind==='setup_failed'){
+      await finishActiveCall('CALL SETUP FAILED','Endpoint setup did not complete.');
+    }else if(event.kind==='ended'||event.kind==='participant_left'){
+      await finishActiveCall(event.kind==='ended'?'CALL ENDED':'PARTICIPANT LEFT','The hub ended this call-control session.');
+    }
+  }
+  async function startCallControl(){
+    const contact=state.contacts.find(item=>item.id===state.selected?.id);
+    const button=$('callStartControl'),status=$('callControlStatus');
+    if(!contact||contact.deleted||contact.blocked||contact.historyOnly){status.textContent='Calls are available only in an active contact chat.';return;}
+    if(activeCallState){status.textContent='A call-control session is already active.';return;}
+    const devices=contact.devices.filter(device=>device?.id&&device.id!==state.device?.id).map(device=>device.id);
+    if(!devices.length){status.textContent='No other signed-in device is currently listed for this contact.';return;}
+    button.disabled=true;status.textContent='Opening authenticated QUIC/MOQT and preparing a signed invite…';
+    try{
+      await ensureCallSession();
+      const callId=crypto.randomUUID(),recipientDeviceId=[...devices].sort()[0];
+      activeCallState={callId,contactId:contact.id,name:contact.name||contact.username,mediaMode:callReadinessMode,recipientDeviceId,isCaller:true,membershipEpoch:1,status:'CALLING · REQUEST SENT'};
+      callPreviewState={...(callPreviewState||{}),contactId:contact.id,name:contact.name||contact.username,mediaKind:callReadinessMode,callId,minimized:false};
+      await callSessionControl.createOneToOne({callId,recipientUserId:contact.id,recipientDeviceIds:devices,mediaMode:callReadinessMode});
+      $('callAudioStart').disabled=true;$('callAudioStart').textContent='Waiting for endpoint setup';
+      $('callPreviewStatus').textContent='CALLING · WAITING FOR HUB';
+      $('callPreviewModeNote').textContent='Signed call request sent through QUIC/MOQT. No camera, microphone, endpoint setup, or media is active.';$('callPreviewAudio').disabled=true;$('callPreviewVideo').disabled=true;
+      status.textContent='Signed call request sent through the authenticated QUIC session. Waiting for the hub response; no media is active.';
+      button.textContent='End call request';button.disabled=false;
+    }catch(error){
+      activeCallState=null;
+      if(callPreviewState)callPreviewState.callId=null;
+      status.textContent=`Call request was not started: ${error.message||'authenticated QUIC companion unavailable'}`;
+      button.disabled=false;
+    }
+  }
+  async function startCallAudio(){
+    const button=$('callAudioStart');
+    if(!activeCallState||!callHandshakeCoordinator?.mediaReady||!callSessionTransport){
+      $('callControlStatus').textContent='Audio stays unavailable until both pinned endpoint key confirmations and the QUIC/MOQT session are ready.';return;
+    }
+    if(callAudioSession?.started){
+      await callAudioSession.stop();callAudioSession=null;
+      button.textContent='Enable encrypted audio';
+      setActiveCallStatus('AUDIO STOPPED · NOT CONNECTED','Microphone capture and audio playback stopped. The signed call setup remains active.');
+      return;
+    }
+    button.disabled=true;$('callControlStatus').textContent='Requesting microphone permission and negotiating encrypted audio tracks…';
+    try{
+      const peerDeviceId=activeCallState.recipientDeviceId;
+      callAudioSession=window.SereinCallAudioSession.create({
+        core:window.SereinCore,transport:callSessionTransport,handshake:callHandshakeCoordinator,
+        callId:activeCallState.callId,membershipEpoch:activeCallState.membershipEpoch||1,
+        localDeviceId:state.device.id,peerDeviceId,initiator:!!activeCallState.isCaller,
+        onStatus:(label,detail)=>{setActiveCallStatus(label,detail);$('callControlStatus').textContent=detail;},
+      });
+      await callAudioSession.start();
+      button.textContent='Stop audio';
+    }catch(error){
+      if(callAudioSession){await callAudioSession.stop().catch(()=>{});callAudioSession=null;}
+      setActiveCallStatus('AUDIO START FAILED · NOT CONNECTED',error.message||'Audio capture or media setup failed.');
+      $('callControlStatus').textContent=error.message||'Audio capture or media setup failed.';
+      button.textContent='Enable encrypted audio';
+    }finally{button.disabled=false;}
+  }
+  async function endCallControl(){
+    const button=$('callStartControl'),status=$('callControlStatus');
+    if(!activeCallState||!callSessionControl){status.textContent='There is no active call-control session to end.';return;}
+    button.disabled=true;status.textContent='Sending signed end/leave request over QUIC/MOQT…';
+    try{
+      const call=activeCallState;
+      if(call.isCaller)await callSessionControl.endCall({callId:call.callId,membershipEpoch:call.membershipEpoch||1,recipientDeviceId:call.recipientDeviceId});
+      else await callSessionControl.leaveCall({callId:call.callId,membershipEpoch:call.membershipEpoch||1,recipientDeviceId:call.recipientDeviceId});
+      setActiveCallStatus('ENDING · WAITING FOR HUB',callAudioSession?.started?'Signed end/leave request sent. Encrypted audio capture/playback is stopping.':'Signed end/leave request sent. No audio capture was active.');
+      if(callAudioSession){await callAudioSession.stop().catch(()=>{});callAudioSession=null;}
+      clearCallHandshake(call.callId);activeCallState=null;
+      $('callAudioStart').disabled=true;$('callAudioStart').textContent='Enable encrypted audio';
+      button.textContent='Start call request';$('callPreviewAudio').disabled=false;$('callPreviewVideo').disabled=false;
+    }catch(error){status.textContent=`End/leave request failed: ${error.message||'QUIC session unavailable'}`;}
+    finally{button.disabled=false;}
+  }
+  async function answerIncomingCall(){
+    const invite=incomingCallState;
+    if(!invite)return;
+    const button=$('callAnswerIncoming');button.disabled=true;$('incomingCallStatus').textContent='Claiming this device’s answer through the authenticated QUIC hub…';
+    try{
+      await ensureCallSession();
+      const contact=invite.contact;
+      activeCallState={callId:invite.call_id,contactId:contact.id,name:contact.name||contact.username,mediaMode:invite.media_mode==='video'?2:1,recipientDeviceId:invite.caller_device_id,isCaller:false,membershipEpoch:invite.membership_epoch,status:'CONNECTING · MEDIA NOT READY'};
+      callPreviewState={contactId:contact.id,name:contact.name||contact.username,mediaKind:activeCallState.mediaMode,callId:invite.call_id,minimized:false};
+      await callSessionControl.answerInvite(invite);
+      $('callIncomingDialog').close();incomingCallState=null;
+      $('callPreviewContact').textContent=activeCallState.name;$('callReadinessTitle').textContent=activeCallState.mediaMode===1?'Audio call':'Video call';
+      $('callAudioStart').disabled=true;$('callAudioStart').textContent='Waiting for endpoint setup';
+      $('callPreviewStatus').textContent='CONNECTING · MEDIA NOT READY';
+      $('callPreviewModeNote').textContent='This device won the answer request. Endpoint handshake and media are not available; do not treat this as connected.';$('callPreviewAudio').disabled=true;$('callPreviewVideo').disabled=true;$('callStartControl').textContent='Leave setup';$('callStartControl').disabled=false;
+      if(!$('callReadinessDialog').open)$('callReadinessDialog').showModal();
+    }catch(error){$('incomingCallStatus').textContent=`Answer was not accepted: ${error.message||'QUIC companion unavailable'}`;button.disabled=false;}
+  }
+  async function declineIncomingCall(){
+    const invite=incomingCallState;if(!invite)return;
+    const button=$('callDeclineIncoming');button.disabled=true;
+    try{await ensureCallSession();await callSessionControl.declineInvite(invite);$('incomingCallStatus').textContent='Decline sent securely through QUIC/MOQT.';$('callIncomingDialog').close();incomingCallState=null;}
+    catch(error){$('incomingCallStatus').textContent=`Decline was not sent: ${error.message||'QUIC companion unavailable'}`;button.disabled=false;}
+  }
+  function clearCallPreview(){
+    callPreviewState=null;
+    $('callPreviewMinimized').hidden=true;
+    const dialog=$('callReadinessDialog');
+    if(dialog.open){closingCallPreviewProgrammatically=true;dialog.close();}
+  }
+  function openCallReadiness(mediaKind){
+    const contact=state.selected;
+    if(!contact||contact.deleted||contact.blocked||contact.historyOnly){toast('Calls are available only from an active contact chat.');return;}
+    if(activeCallState&&activeCallState.contactId!==contact.id){toast('End the current call-control session before starting another call.');return;}
+    const name=(contact.name||'Contact').replace(/\s+\(Deleted User\)$/,'');
+    callPreviewState={contactId:contact.id,name,mediaKind:activeCallState?.mediaMode||mediaKind,minimized:false,callId:activeCallState?.callId||null};
+    $('callPreviewContact').textContent=name;
+    $('callPreviewInitials').textContent=name.trim().split(/\s+/).filter(Boolean).slice(0,2).map(part=>part[0]||'').join('').toUpperCase()||'S';
+    if(activeCallState){
+      $('callAudioStart').disabled=!activeCallState.endpointSetupVerified;
+      $('callAudioStart').textContent=callAudioSession?.started?'Stop audio':activeCallState.endpointSetupVerified?'Enable encrypted audio':'Waiting for endpoint setup';
+      $('callPreviewStatus').textContent=activeCallState.status;
+      $('callPreviewModeNote').textContent=activeCallState.detail||'Call control is active; media is not ready.';
+      $('callControlStatus').textContent='A signed call-control session exists. Media is unavailable.';
+      $('callStartControl').textContent=activeCallState.isCaller?'End call request':'Leave setup';
+      $('callPreviewAudio').disabled=true;$('callPreviewVideo').disabled=true;
+    }else{
+      $('callPreviewStatus').textContent='CALL CONTROL · NOT CONNECTED';
+      $('callControlStatus').textContent='Call control may be available through the approved native companion. No call or media is active.';
+      $('callStartControl').textContent='Start call request';$('callStartControl').disabled=false;
+      $('callPreviewAudio').disabled=false;$('callPreviewVideo').disabled=false;
+    }
+    setCallPreviewMode(activeCallState?.mediaMode||mediaKind);
+    if(activeCallState){$('callPreviewStatus').textContent=activeCallState.status;$('callPreviewModeNote').textContent=activeCallState.detail||'Call control is active; media is not ready.';}
+    $('callPreviewMinimized').hidden=true;
+    if(!$('callReadinessDialog').open)$('callReadinessDialog').showModal();
+  }
+  function minimizeCallReadiness(){
+    if(!callPreviewState)return;
+    callPreviewState.minimized=true;
+    renderCallPreviewMinibar();
+    closingCallPreviewProgrammatically=true;
+    $('callReadinessDialog').close();
+  }
+  function resumeCallReadiness(){
+    if(!callPreviewState||state.selected?.id!==callPreviewState.contactId){clearCallPreview();return;}
+    callPreviewState.minimized=false;
+    $('callPreviewContact').textContent=callPreviewState.name;
+    $('callPreviewInitials').textContent=callPreviewState.name.trim().split(/\s+/).filter(Boolean).slice(0,2).map(part=>part[0]||'').join('').toUpperCase()||'S';
+    setCallPreviewMode(callPreviewState.mediaKind);
+    $('callPreviewMinimized').hidden=true;
+    if(!$('callReadinessDialog').open)$('callReadinessDialog').showModal();
+  }
+  function init(){loadTheme();loadFontScale();loadUnreadBadgePreference();try{const savedSound=localStorage.getItem(NOTIFICATION_SOUND_KEY);if(savedSound!==null)state.settings.notification_sound=savedSound==='true';}catch{}syncNotificationControls();enableBackdropDismissal();$('conversation').addEventListener('click',event=>{if(event.detail===0||matchMedia('(pointer: coarse)').matches||!(event.target instanceof Element)||window.getSelection()?.toString())return;if(event.target.closest('button,a,input,textarea,select,[contenteditable="true"],[tabindex],[role="dialog"],dialog,.contact-profile-panel')||state.selectedMessages.size)return;focusComposerIfAvailable();});$('authTheme').addEventListener('change',e=>setTheme(e.target.value));$('signinTab').addEventListener('click',()=>authMode('signin'));$('registerTab').addEventListener('click',()=>authMode('register'));el.authForm.addEventListener('submit',handleAuthSubmit);['accountPassword','confirmPassword','regName','regHandle','regEmail','loginIdentity'].forEach(id=>$(id).addEventListener('input',updateAuthValidation));document.querySelectorAll('[data-toggle-password]').forEach(button=>button.addEventListener('click',()=>{const input=$(button.dataset.togglePassword),revealed=input.type==='password';input.type=revealed?'text':'password';button.setAttribute('aria-pressed',String(revealed));button.setAttribute('aria-label',`${revealed?'Hide':'Show'} ${button.dataset.togglePassword==='confirmPassword'?'confirmation password':'password'}`);input.focus();}));updateAuthValidation();window.SereinCore?.ready.then(()=>{updateAuthValidation();setConnected();});document.querySelectorAll('.otp-digit').forEach(input=>{input.addEventListener('input',handleOtpInput);input.addEventListener('keydown',handleOtpKeydown);input.addEventListener('focus',()=>input.select());});
     $('verificationForm').addEventListener('submit',handleVerificationSubmit);$('resendCode').addEventListener('click',handleResendCode);$('backToVerificationAuth').addEventListener('click',backToAuth);$('authConnectionOpen').addEventListener('click',openConnectionSettings);$('connectionOpen').addEventListener('click',openConnectionSettings);$('connectionSettingsOpen').addEventListener('click',openConnectionSettings);$('connectionClose').addEventListener('click',()=>$('connectionDialog').close());$('connectionForm').addEventListener('submit',saveConnection);$('checkConnection').addEventListener('click',checkServerConnection);$('whatsNewClose').addEventListener('click',closeWhatsNew);$('whatsNewDialog').addEventListener('close',()=>{const version=$('whatsNewDialog').dataset.versionToRemember;if(version)try{localStorage.setItem('serein.whats-new.version',version);}catch{}});
     const openContactDialog=()=>{if(isContactProfileOpen())closeContactProfilePanel({restoreFocus:false});el.contactForm.reset();lookupContactIdentity('','dialog');$('contactRequestStatus').textContent='';$('contactRequestStatus').className='connection-status';el.contactDialog.showModal();el.contactUsername.focus();};$('addContact').addEventListener('click',openContactDialog);$('emptyAdd').addEventListener('click',openContactDialog);$('newChat').addEventListener('click',openContactDialog);$('contactClose').addEventListener('click',()=>el.contactDialog.close());$('contactCancel').addEventListener('click',()=>el.contactDialog.close());el.contactForm.addEventListener('submit',addContact);el.contactUsername.addEventListener('input',()=>lookupContactIdentity(el.contactUsername.value,'dialog'));$('requestsOpen').addEventListener('click',()=>{if(isContactProfileOpen())closeContactProfilePanel({restoreFocus:false});$('requestDialog').showModal();refreshContactRequests().catch(e=>toast(e.message)); });$('requestClose').addEventListener('click',()=> $('requestDialog').close());$('manageBlocks').addEventListener('click',()=>{ $('blockDialog').showModal();refreshBlocks().catch(e=>toast(e.message)); });$('blockClose').addEventListener('click',()=> $('blockDialog').close());$('blockContact').addEventListener('click',blockSelectedAccount);
     $('deleteAccountOpen').addEventListener('click',()=>{if(state.restoreJob){toast('Wait for the active backup restore to finish before deleting this account.');return;}$('deleteAccountPassword').value='';$('deleteAccountPhrase').value='';$('deleteAccountStatus').textContent='';$('deleteAccountStatus').className='connection-status';$('deleteAccountDialog').showModal();});$('deleteAccountClose').addEventListener('click',()=>$('deleteAccountDialog').close());$('deleteAccountCancel').addEventListener('click',()=>$('deleteAccountDialog').close());$('deleteAccountForm').addEventListener('submit',submitAccountDeletion);$('deleteAccountDialog').addEventListener('cancel',event=>{if($('deleteAccountSubmit').disabled)event.preventDefault();});$('deleteAccountDialog').addEventListener('close',()=>{$('deleteAccountPassword').value='';$('deleteAccountPhrase').value='';});
     $('search').addEventListener('focus',()=>{if(isContactProfileOpen())closeContactProfilePanel({restoreFocus:false});});$('search').addEventListener('input',e=>{renderContacts(e.target.value);lookupContactIdentity(e.target.value,'sidebar');});document.querySelectorAll('.filter-chip').forEach(b=>b.addEventListener('click',()=>{if(isContactProfileOpen())closeContactProfilePanel({restoreFocus:false});state.filter=b.dataset.filter;document.querySelectorAll('.filter-chip').forEach(x=>x.classList.toggle('active',x===b));renderContacts($('search').value);}));
     populateEmojiPicker();$('emojiToggle').addEventListener('click',()=>setEmojiPickerOpen($('emojiPicker').hidden||$('emojiPicker').classList.contains('is-closing')));$('emojiTab').addEventListener('click',()=>setPickerTab('emoji'));$('gifTab').addEventListener('click',()=>setPickerTab('gif'));$('emojiBackspace').addEventListener('click',deletePreviousComposerCharacter);$('emojiPickerClose').addEventListener('click',()=>{setEmojiPickerOpen(false);el.messageInput.focus({preventScroll:true});});window.addEventListener('serein:gif-selected',event=>{setEmojiPickerOpen(false);if(event.detail?.file)sendComposerFile(event.detail.file);});document.addEventListener('pointerdown',event=>{const picker=$('emojiPicker'),toggle=$('emojiToggle');if(!picker.hidden&&!picker.contains(event.target)&&!toggle.contains(event.target))setEmojiPickerOpen(false);});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('emojiPicker').hidden){setEmojiPickerOpen(false);el.messageInput.focus({preventScroll:true});}});$('messageForm').addEventListener('submit',sendMessage);el.messageList.addEventListener('contextmenu',event=>{const row=event.target.closest('.message-row[data-message-id]');if(!row)return;event.preventDefault();selectMessageForDeletion(row.dataset.messageId,false);});el.messageList.addEventListener('click',event=>{if(!state.selectedMessages.size)return;const row=event.target.closest('.message-row[data-message-id]');if(!row)return;event.preventDefault();event.stopPropagation();selectMessageForDeletion(row.dataset.messageId,true);},true);el.messageList.addEventListener('keydown',event=>{const row=event.target.closest('.message-row[data-message-id]');if(!row)return;if(event.key==='ContextMenu'||(event.key==='F10'&&event.shiftKey)){event.preventDefault();selectMessageForDeletion(row.dataset.messageId,false);}else if(state.selectedMessages.size&&(event.key==='Enter'||event.key===' ')){event.preventDefault();selectMessageForDeletion(row.dataset.messageId,true);}});$('messageSelectionCancel').addEventListener('click',()=>{state.selectedMessages.clear();updateMessageSelectionBar();renderSelectedConversation();});$('messageSelectionDelete').addEventListener('click',()=>{if(state.selectedMessages.size)$('messageDeleteDialog').showModal();});$('messageDeleteMe').addEventListener('click',()=>confirmMessageDeletion('me'));$('messageDeleteEveryone').addEventListener('click',()=>confirmMessageDeletion('everyone'));document.addEventListener('keydown',event=>{if(event.key==='Escape'&&state.selectedMessages.size){state.selectedMessages.clear();updateMessageSelectionBar();renderSelectedConversation();}});el.messageList.addEventListener('scroll',updateJumpToLatest,{passive:true});$('jumpToLatest').addEventListener('click',()=>{el.messageList.scrollTo({top:el.messageList.scrollHeight,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});updateJumpToLatest();});el.messageInput.addEventListener('input',handleComposerInput);el.messageInput.addEventListener('compositionend',()=>handleComposerInput({isComposing:false}));el.messageInput.addEventListener('paste',handleComposerPaste);el.messageInput.addEventListener('keydown',e=>{if(e.key==='Tab'&&!e.shiftKey&&!$('emojiPicker').hidden){const first=$('emojiPicker').querySelector('button:not([disabled]),input:not([disabled])');if(first){e.preventDefault();first.focus({preventScroll:true});return;}}if(e.key==='Enter'&&!e.shiftKey&&MESSAGING_ENABLED){e.preventDefault();$('messageForm').requestSubmit();}});$('conversation').addEventListener('dragover',event=>{if(Array.from(event.dataTransfer?.types||[]).includes('Files')){event.preventDefault();$('conversation').classList.add('drop-target');}});$('conversation').addEventListener('dragleave',event=>{if(!$('conversation').contains(event.relatedTarget))$('conversation').classList.remove('drop-target');});$('conversation').addEventListener('drop',handleComposerDrop);$('attachmentDraftDiscard').addEventListener('click',discardComposerAttachment);
-    $('settingsOpen').addEventListener('click',()=>showSettings());$('settingsBack').addEventListener('click',()=>{$('settings').classList.add('hidden');if(state.selected){$('conversation').classList.remove('hidden');el.app.classList.add('chat-open');markSelectedConversationViewed();}else{$('emptyState').classList.remove('hidden');el.app.classList.remove('chat-open');}});document.querySelectorAll('.settings-nav button[data-section]').forEach(b=>b.addEventListener('click',()=>showSettings(b.dataset.section)));$('createBackupOpen').addEventListener('click',()=>openBackupDialog('create'));$('restoreBackupOpen').addEventListener('click',()=>openBackupDialog('restore'));$('backupDialogClose').addEventListener('click',()=>$('backupDialog').close());$('backupDialogCancel').addEventListener('click',()=>$('backupDialog').close());$('backupDialog').addEventListener('cancel',event=>{if($('backupDialogSubmit').disabled)event.preventDefault();});$('backupDialog').addEventListener('close',()=>{$('backupPassword').value='';$('backupFileInput').value='';$('backupLegacyPasswordLabel').classList.add('hidden');$('backupDialogStatus').textContent='';});$('backupFileInput').addEventListener('change',inspectSelectedBackup);$('backupForm').addEventListener('submit',handleBackupDialogSubmit);$('attachmentPreviewClose').addEventListener('click',()=>$('attachmentPreviewDialog').close());$('attachmentPreviewDone').addEventListener('click',()=>$('attachmentPreviewDialog').close());$('attachmentPreviewDialog').addEventListener('close',()=>{for(const id of ['attachmentPreviewVideo','attachmentPreviewAudio'])$(id).pause();clearAttachmentPreview();});
+    $('settingsOpen').addEventListener('click',()=>showSettings());$('settingsBack').addEventListener('click',()=>{$('settings').classList.add('hidden');if(state.selected){$('conversation').classList.remove('hidden');el.app.classList.add('chat-open');markSelectedConversationViewed();}else{$('emptyState').classList.remove('hidden');el.app.classList.remove('chat-open');}});document.querySelectorAll('.settings-nav button[data-section]').forEach(b=>b.addEventListener('click',()=>showSettings(b.dataset.section)));$('createBackupOpen').addEventListener('click',()=>openBackupDialog('create'));$('restoreBackupOpen').addEventListener('click',()=>openBackupDialog('restore'));$('backupDialogClose').addEventListener('click',()=>$('backupDialog').close());$('backupDialogCancel').addEventListener('click',()=>$('backupDialog').close());$('backupDialog').addEventListener('cancel',event=>{if($('backupDialogSubmit').disabled)event.preventDefault();});$('backupDialog').addEventListener('close',()=>{$('backupPassword').value='';$('backupFileInput').value='';$('backupLegacyPasswordLabel').classList.add('hidden');$('backupDialogStatus').textContent='';});$('backupFileInput').addEventListener('change',inspectSelectedBackup);$('backupForm').addEventListener('submit',handleBackupDialogSubmit);$('attachmentPreviewClose').addEventListener('click',()=>$('attachmentPreviewDialog').close());$('attachmentPreviewDone').addEventListener('click',()=>$('attachmentPreviewDialog').close());$('attachmentPreviewDialog').addEventListener('cancel',event=>{event.preventDefault();$('attachmentPreviewDialog').close();});document.addEventListener('keydown',event=>{const preview=$('attachmentPreviewDialog');if(event.key==='Escape'&&preview.open){event.preventDefault();event.stopPropagation();preview.close();}},true);$('attachmentPreviewDialog').addEventListener('close',()=>{for(const id of ['attachmentPreviewVideo','attachmentPreviewAudio'])$(id).pause();clearAttachmentPreview();});
     document.querySelectorAll('[data-theme-choice]').forEach(b=>b.addEventListener('click',()=>setTheme(b.dataset.themeChoice)));$('fontScale').addEventListener('change',e=>{applyFontScale(e.target.value);persistSettings({font_scale:e.target.value});});$('presenceVisibility').addEventListener('change',e=>persistSettings({presence_visibility:e.target.value}));$('allowContactRequests').addEventListener('click',e=>{const enabled=e.currentTarget.getAttribute('aria-pressed')!=='true';setPrivacySwitch('allowContactRequests',enabled);persistSettings({allow_contact_requests:enabled});});$('discoverableByEmail').addEventListener('click',e=>{const enabled=e.currentTarget.getAttribute('aria-pressed')!=='true';setPrivacySwitch('discoverableByEmail',enabled);persistSettings({discoverable_by_email:enabled});});$('motionToggle').addEventListener('click',e=>{const on=e.currentTarget.classList.toggle('on');document.documentElement.classList.toggle('reduce-motion',on);persistSettings({reduce_motion:on});});$('notificationToggle').addEventListener('click',toggleBrowserNotifications);$('unreadBadgeToggle').addEventListener('click',toggleUnreadBadge);$('notificationSoundPreview').addEventListener('click',playIncomingTone);document.addEventListener('pointerdown',()=>{if(!state.settings.notification_sound)return;const AudioContextClass=window.AudioContext||window.webkitAudioContext;if(!AudioContextClass)return;try{state.notificationAudioContext=state.notificationAudioContext||new AudioContextClass();if(state.notificationAudioContext.state==='suspended')state.notificationAudioContext.resume().catch(()=>{});}catch{}});$('notificationSoundToggle').addEventListener('click',()=>{const enabled=!state.settings.notification_sound;state.settings.notification_sound=enabled;try{localStorage.setItem(NOTIFICATION_SOUND_KEY,String(enabled));}catch{}if(enabled)try{const AudioContextClass=window.AudioContext||window.webkitAudioContext;if(AudioContextClass){state.notificationAudioContext=state.notificationAudioContext||new AudioContextClass();if(state.notificationAudioContext.state==='suspended')state.notificationAudioContext.resume().catch(()=>{});}}catch{}syncNotificationControls();toast(enabled?'In-tab message sound enabled on this device.':'In-tab message sound turned off.');});window.addEventListener('focus',()=>{syncNotificationControls();markSelectedConversationViewed();if(state.user)refreshContacts().catch(()=>{});});window.addEventListener('focus',()=>{if(state.user)syncMessageDeletions().catch(()=>{});});document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){syncNotificationControls();markSelectedConversationViewed();if(state.user)refreshContacts().catch(()=>{});}});document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&state.user)syncMessageDeletions().catch(()=>{});});window.addEventListener('storage',event=>{if(!state.user)return;if(event.key===UNREAD_BADGE_KEY){state.unreadBadgeEnabled=event.newValue!=='false';syncUnreadIndicators();return;}if(event.key!==metaKey())return;let meta={};try{meta=JSON.parse(event.newValue||'{}');}catch{}for(const contact of state.contacts){const item=meta[contact.user_id]||{};contact.unread=Math.max(0,Number(item.unread)||0);contact.favorite=!!item.favorite;}syncUnreadIndicators();renderContacts($('search').value);});
-    const confirmAndSignOut=async()=>{if(!await askConfirmation({title:'Sign out of this device?',message:'This revokes this device’s session and removes its public-key registration. Your other signed-in devices stay connected.'+(state.pendingAttachment?' The staged attachment will be discarded.':''),confirmLabel:'Sign out',danger:true}))return;if(state.pendingAttachment)clearComposerAttachment();const revoked=await disconnect({requireServerRevocation:true});if(!revoked)toast('Could not reach the account service; this device is still signed in. Retry sign out when online.');};$('logout').addEventListener('click',confirmAndSignOut);$('disconnectDevice').addEventListener('click',confirmAndSignOut);$('revokeOthers').addEventListener('click',terminateOthers);$('historySyncRequest').addEventListener('click',requestHistorySync);$('promoteMainDevice').addEventListener('click',promoteCurrentDevice);$('rotateDeviceKeys').addEventListener('click',()=>rotateCurrentDeviceKeys().catch(error=>toast(`Key rotation was not completed: ${error.message}`)));$('chatInfo').setAttribute('aria-controls','contactProfilePanel');$('chatInfo').setAttribute('aria-expanded','false');$('chatInfo').addEventListener('click',openContactProfile);$('chatAvatar').addEventListener('click',openContactProfile);$('chatAvatar').setAttribute('role','button');$('chatAvatar').setAttribute('tabindex','0');$('chatAvatar').setAttribute('aria-label','Open contact profile');$('chatAvatar').addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();openContactProfile();}});$('chatName').addEventListener('click',openContactProfile);$('chatMenu').addEventListener('click',toggleSelectedFavorite);$('profileBack').addEventListener('click',()=>{if($('contactProfilePanel').classList.contains('media-library-open'))closeMediaLibrary();else closeContactProfilePanel();});$('profileClose').addEventListener('click',()=>closeContactProfilePanel());$('profileMessage').addEventListener('click',()=>{closeContactProfilePanel();el.messageInput.focus();});$('profileFavorite').addEventListener('click',toggleSelectedFavorite);$('profileBlock').addEventListener('click',()=>{closeContactProfilePanel();blockSelectedAccount();});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&isContactProfileOpen()&&!document.querySelector('dialog[open]')){event.preventDefault();if($('contactProfilePanel').classList.contains('media-library-open'))closeMediaLibrary();else closeContactProfilePanel();}});document.querySelectorAll('#mediaLibraryView [data-library-tab]').forEach(button=>{button.addEventListener('click',()=>setMediaLibraryTab(button.dataset.libraryTab));button.addEventListener('keydown',event=>{if(event.key!=='ArrowRight'&&event.key!=='ArrowLeft')return;event.preventDefault();const tabs=[...document.querySelectorAll('#mediaLibraryView [data-library-tab]')],index=tabs.indexOf(button),next=tabs[(index+(event.key==='ArrowRight'?1:tabs.length-1))%tabs.length];setMediaLibraryTab(next.dataset.libraryTab);next.focus();});});document.querySelectorAll('#mediaLibraryFilters [data-library-filter]').forEach(button=>button.addEventListener('click',()=>{libraryMediaFilter=button.dataset.libraryFilter;document.querySelectorAll('#mediaLibraryFilters [data-library-filter]').forEach(item=>item.setAttribute('aria-selected',String(item===button)));renderMediaLibrary();}));$('securityOpen').addEventListener('click',()=>{if(state.selected)$('securityDialog').showModal();});$('securityDialogClose').addEventListener('click',()=>$('securityDialog').close());$('securityDialogDone').addEventListener('click',()=>$('securityDialog').close());const openAttachmentPicker=()=>{state.retryAttachmentOf=null;if(!state.selected){toast('Open a conversation before attaching a file.');return;}if(!state.deviceKeyPair||!state.localKey){toast('This device is not ready for encrypted file transfers.');return;}$('filePicker').removeAttribute('accept');$('filePicker').click();};$('attachBtn').addEventListener('click',openAttachmentPicker);$('filePicker').addEventListener('cancel',()=>{state.retryAttachmentOf=null;});$('filePicker').addEventListener('change',async event=>{const file=event.target.files?.[0],retry=state.retryAttachmentOf;event.target.value='';event.target.removeAttribute('accept');state.retryAttachmentOf=null;if(file){const staged=await stageComposerAttachment(file);if(staged&&retry&&state.selected?.id===retry.conversationId)await sendMessage(null,null,state.selected,null,{text:retry.text,retryOf:retry.id});}});$('mobileBack').addEventListener('click',leaveConversation);$('clearContacts').addEventListener('click',async()=>{if(!await askConfirmation({title:'Remove all active contacts?',message:'This removes active contact entries from both accounts but does not delete stored message history. Deleted-user archived chats will remain.',confirmLabel:'Remove contacts',danger:true}))return;for(const c of state.contacts.filter(contact=>!contact.deleted)){try{await api(`/api/v1/contacts/${c.user_id}`,{method:'DELETE'});}catch{}}await refreshContacts().catch(()=>{});toast('Active contact entries removed; deleted-user archives and local message history remain.');});
+    const confirmAndSignOut=async()=>{if(!await askConfirmation({title:'Sign out of this device?',message:'This revokes this device’s session and removes its public-key registration. Your other signed-in devices stay connected.'+(state.pendingAttachment?' The staged attachment will be discarded.':''),confirmLabel:'Sign out',danger:true}))return;if(state.pendingAttachment)clearComposerAttachment();const revoked=await disconnect({requireServerRevocation:true});if(!revoked)toast('Could not reach the account service; this device is still signed in. Retry sign out when online.');};$('logout').addEventListener('click',confirmAndSignOut);$('disconnectDevice').addEventListener('click',confirmAndSignOut);$('revokeOthers').addEventListener('click',terminateOthers);$('historySyncRequest').addEventListener('click',requestHistorySync);$('promoteMainDevice').addEventListener('click',promoteCurrentDevice);$('rotateDeviceKeys').addEventListener('click',()=>rotateCurrentDeviceKeys().catch(error=>toast(`Key rotation was not completed: ${error.message}`)));$('chatInfo').setAttribute('aria-controls','contactProfilePanel');$('chatInfo').setAttribute('aria-expanded','false');$('chatInfo').addEventListener('click',openContactProfile);$('chatAvatar').addEventListener('click',openContactProfile);$('chatAvatar').setAttribute('role','button');$('chatAvatar').setAttribute('tabindex','0');$('chatAvatar').setAttribute('aria-label','Open contact profile');$('chatAvatar').addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();openContactProfile();}});$('chatName').addEventListener('click',openContactProfile);$('chatMenu').addEventListener('click',toggleSelectedFavorite);$('profileBack').addEventListener('click',()=>{if($('contactProfilePanel').classList.contains('media-library-open'))closeMediaLibrary();else closeContactProfilePanel();});$('profileClose').addEventListener('click',()=>closeContactProfilePanel());$('profileMessage').addEventListener('click',()=>{closeContactProfilePanel();el.messageInput.focus();});$('profileAudio').addEventListener('click',()=>openCallReadiness(1));$('profileVideo').addEventListener('click',()=>openCallReadiness(2));$('chatAudioPreview').addEventListener('click',()=>openCallReadiness(1));$('chatVideoPreview').addEventListener('click',()=>openCallReadiness(2));$('callPreviewMinimize').addEventListener('click',minimizeCallReadiness);$('callPreviewResume').addEventListener('click',resumeCallReadiness);$('callPreviewDismiss').addEventListener('click',clearCallPreview);$('callStartControl').addEventListener('click',()=>activeCallState?endCallControl():startCallControl());$('callAudioStart').addEventListener('click',startCallAudio);$('callAnswerIncoming').addEventListener('click',answerIncomingCall);$('callDeclineIncoming').addEventListener('click',declineIncomingCall);$('callReadinessDialog').addEventListener('close',()=>{if(closingCallPreviewProgrammatically){closingCallPreviewProgrammatically=false;return;}if(callPreviewState&&!callPreviewState.minimized){callPreviewState=null;$('callPreviewMinimized').hidden=true;}});$('callReadinessClose').addEventListener('click',()=>$('callReadinessDialog').close());$('callPreviewEnd').addEventListener('click',clearCallPreview);$('callPreviewAudio').addEventListener('click',()=>setCallPreviewMode(1));$('callPreviewVideo').addEventListener('click',()=>setCallPreviewMode(2));$('callPreviewMessage').addEventListener('click',()=>{clearCallPreview();closeContactProfilePanel();el.messageInput.focus();});$('profileFavorite').addEventListener('click',toggleSelectedFavorite);$('profileBlock').addEventListener('click',()=>{closeContactProfilePanel();blockSelectedAccount();});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&isContactProfileOpen()&&!document.querySelector('dialog[open]')){event.preventDefault();if($('contactProfilePanel').classList.contains('media-library-open'))closeMediaLibrary();else closeContactProfilePanel();}});document.querySelectorAll('#mediaLibraryView [data-library-tab]').forEach(button=>{button.addEventListener('click',()=>setMediaLibraryTab(button.dataset.libraryTab));button.addEventListener('keydown',event=>{if(event.key!=='ArrowRight'&&event.key!=='ArrowLeft')return;event.preventDefault();const tabs=[...document.querySelectorAll('#mediaLibraryView [data-library-tab]')],index=tabs.indexOf(button),next=tabs[(index+(event.key==='ArrowRight'?1:tabs.length-1))%tabs.length];setMediaLibraryTab(next.dataset.libraryTab);next.focus();});});document.querySelectorAll('#mediaLibraryFilters [data-library-filter]').forEach(button=>button.addEventListener('click',()=>{libraryMediaFilter=button.dataset.libraryFilter;document.querySelectorAll('#mediaLibraryFilters [data-library-filter]').forEach(item=>item.setAttribute('aria-selected',String(item===button)));renderMediaLibrary();}));$('securityOpen').addEventListener('click',()=>{if(state.selected)$('securityDialog').showModal();});$('securityDialogClose').addEventListener('click',()=>$('securityDialog').close());$('securityDialogDone').addEventListener('click',()=>$('securityDialog').close());const openAttachmentPicker=()=>{state.retryAttachmentOf=null;if(!state.selected){toast('Open a conversation before attaching a file.');return;}if(!state.deviceKeyPair||!state.localKey){toast('This device is not ready for encrypted file transfers.');return;}$('filePicker').removeAttribute('accept');$('filePicker').click();};$('attachBtn').addEventListener('click',openAttachmentPicker);$('filePicker').addEventListener('cancel',()=>{state.retryAttachmentOf=null;});$('filePicker').addEventListener('change',async event=>{const file=event.target.files?.[0],retry=state.retryAttachmentOf;event.target.value='';event.target.removeAttribute('accept');state.retryAttachmentOf=null;if(file){const staged=await stageComposerAttachment(file);if(staged&&retry&&state.selected?.id===retry.conversationId)await sendMessage(null,null,state.selected,null,{text:retry.text,retryOf:retry.id});}});$('mobileBack').addEventListener('click',leaveConversation);$('clearContacts').addEventListener('click',async()=>{if(!await askConfirmation({title:'Remove all active contacts?',message:'This removes active contact entries from both accounts but does not delete stored message history. Deleted-user archived chats will remain.',confirmLabel:'Remove contacts',danger:true}))return;for(const c of state.contacts.filter(contact=>!contact.deleted)){try{await api(`/api/v1/contacts/${c.user_id}`,{method:'DELETE'});}catch{}}await refreshContacts().catch(()=>{});toast('Active contact entries removed; deleted-user archives and local message history remain.');});
     $('restoreSessionRetry').addEventListener('click',()=>restoreSession());$('authNotice').classList.add('visible');$('appVersionLabel').textContent=`Version ${APP_VERSION}`;$('aboutVersion').textContent=APP_VERSION;renderContacts();setTimeout(showWhatsNewIfNeeded,350);restoreSession();setInterval(()=>{if(state.user&&document.visibilityState==='visible'){refreshContactRequests().catch(()=>{});if(!$('settings').classList.contains('hidden')&&document.querySelector('.settings-section[data-panel="devices"]')?.classList.contains('active'))refreshDevices().catch(()=>{});if(state.socket?.readyState!==WebSocket.OPEN)syncServerHistory().catch(()=>{});resendPendingMessages().catch(()=>{});}},60000);setInterval(()=>{if(state.user&&document.visibilityState==='visible')refreshContacts().catch(()=>{});},20000);setInterval(()=>{if(state.user&&document.visibilityState==='visible')syncExpiredNotices(state.selected?.id).catch(()=>{});},60000);setInterval(()=>{if(state.user&&document.visibilityState==='visible'&&state.selected)refreshOutgoingReceipts(state.selected.id).catch(()=>{});},5000);
   }
   init();

@@ -58,9 +58,9 @@ struct SereinProductRootView: View {
         }
         .onChange(of: api.errorMessage) { value in showingError = value != nil }
         .onChange(of: api.theme) { value in theme = value }
-        .alert("Serein", isPresented: $showingError) {
-            Button("OK", role: .cancel) { api.errorMessage = nil }
-        } message: { Text(api.errorMessage ?? "") }
+        .sereinModal(isPresented: $showingError, title: "Serein", message: api.errorMessage ?? "", actions: [
+            SereinModalAction("OK", style: .primary) { api.errorMessage = nil }
+        ])
         .onAppear { if api.startupReady { if lastWhatsNewVersion != displayedAppVersion { showingWhatsNew = true } else { scheduleRestorePrompt() } } }
         .onChange(of: api.startupReady) { ready in if ready { if lastWhatsNewVersion != displayedAppVersion { showingWhatsNew = true } else { scheduleRestorePrompt() } } }
         .onChange(of: api.user?.id) { userID in if userID != nil && api.startupReady { scheduleRestorePrompt() } }
@@ -473,8 +473,8 @@ private struct SereinContactProfile: View {
                                 .foregroundStyle(contact.email_verified ? SereinPalette.green : .secondary)
                             HStack(spacing: 8) {
                                 profileAction("Message", systemImage: "bubble.left.and.bubble.right.fill", enabled: true) { dismiss() }
-                                profileAction("Audio", systemImage: "phone.fill", enabled: false) { }
-                                profileAction("Video", systemImage: "video.fill", enabled: false) { }
+                                profileAction("Audio call unavailable", systemImage: "phone.fill", enabled: false) { }
+                                profileAction("Video call unavailable", systemImage: "video.fill", enabled: false) { }
                             }.frame(maxWidth: 360).padding(.top, 5)
                             Text("Private account email is not shared.").font(.system(.footnote, relativeTo: .body)).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity).padding(.vertical, 8)
@@ -542,12 +542,10 @@ private struct SereinContactProfile: View {
             .background(NavigationLink(isActive: $showMediaLibrary) { SereinMediaLibrary(engine: engine, messages: allAttachments, onClose: { showMediaLibrary=false }) } label: { EmptyView() }.hidden())
             .onAppear { favorite=UserDefaults.standard.bool(forKey:favoriteKey) }
         }
-        .confirmationDialog("Block @\(contact.username)?", isPresented: $showBlockConfirmation, titleVisibility: .visible) {
-            Button("Block contact", role: .destructive) { Task { await api.block(contact); dismiss() } }
-            Button("Cancel", role: .cancel) { }
-        } message: {
-            Text("Blocking removes this contact link and prevents new requests and messages. Existing encrypted history is retained.")
-        }
+        .sereinModal(isPresented: $showBlockConfirmation, title: "Block @\(contact.username)?", message: "Blocking removes this contact link and prevents new requests and messages. Existing encrypted history is retained.", actions: [
+            SereinModalAction("Block contact", style: .destructive) { Task { await api.block(contact); dismiss() } },
+            SereinModalAction("Cancel", style: .secondary) { }
+        ])
         .fullScreenCover(item: $selectedMedia) { item in SereinDirectMediaViewer(item: item) }
     }
     private func openMedia(_ attachment: SereinEncryptedAttachment) {
@@ -680,7 +678,20 @@ private struct SereinDirectMediaViewer: View {
                 Spacer(minLength:8)
                 HStack { Text(item.url.path).font(.system(size:9,relativeTo:.caption2)).foregroundStyle(.white.opacity(0.68)).lineLimit(2).truncationMode(.middle);Spacer();Button("Open in…"){if let view=UIApplication.shared.connectedScenes.compactMap({$0 as? UIWindowScene}).flatMap(\.windows).first(where:{$0.isKeyWindow})?.rootViewController{try? SereinAttachmentStore.shared.open(item.url,from:view)}}.font(.system(size:11,weight:.semibold)) }.foregroundStyle(.white).padding(.horizontal,14).padding(.bottom,12)
             }
-        }.onAppear{if kind=="video" || kind=="audio"{player=AVPlayer(url:item.url)}}.onDisappear{player?.pause()}
+        }.onAppear{if kind=="video" || kind=="audio"{player=AVPlayer(url:item.url)}}.onDisappear{player?.pause()}.overlay(SereinEscapeKeyHandler{player?.pause();dismiss()}.frame(width:1,height:1).opacity(0.01).accessibilityHidden(true).allowsHitTesting(false))
+    }
+}
+
+private struct SereinEscapeKeyHandler: UIViewRepresentable {
+    let onEscape: () -> Void
+    func makeUIView(context:Context)->EscapeKeyView { let view=EscapeKeyView();view.onEscape=onEscape;return view }
+    func updateUIView(_ view:EscapeKeyView,context:Context){view.onEscape=onEscape}
+    final class EscapeKeyView:UIView {
+        var onEscape:(()->Void)?
+        override var canBecomeFirstResponder:Bool { true }
+        override var keyCommands:[UIKeyCommand]? { [UIKeyCommand(input:UIKeyCommand.inputEscape,modifierFlags:[],action:#selector(escapePressed))] }
+        override func didMoveToWindow(){super.didMoveToWindow();if window != nil{DispatchQueue.main.async{[weak self] in _ = self?.becomeFirstResponder()}}}
+        @objc func escapePressed(){onEscape?()}
     }
 }
 
@@ -781,14 +792,14 @@ private struct SereinNativeConversation: View {
     private var incomingBubble: Color { colorScheme == .dark ? Color(uiColor: .secondarySystemBackground) : Color.white }
     private var livePresenceContact: SereinContact { api.contacts.first(where: { $0.user_id == contact.user_id }) ?? contact }
     private var presenceSummary: String {
-        if contact.isDeleted || engine.archived { return "Archived · read only" }
+        if contact.isReadOnly || engine.archived { return "Archived · read only" }
         guard livePresenceContact.presence_visible != false else { return "" }
         if livePresenceContact.online { return "Online now" }
         guard let raw = livePresenceContact.last_seen_at, let date = ISO8601DateFormatter().date(from: raw) else { return "Offline" }
         return "Last seen " + date.formatted(date: .abbreviated, time: .shortened)
     }
     private var securitySummary: String {
-        if contact.isDeleted || engine.archived { return "Archived · read only" }
+        if contact.isReadOnly || engine.archived { return "Archived · read only" }
         guard engine.ready else { return "Preparing secure messaging…" }
         let detail = engine.status
         if detail.hasPrefix("All ") && detail.localizedCaseInsensitiveContains("app-checked") { return "Encryption ready · device keys checked" }
@@ -809,7 +820,7 @@ private struct SereinNativeConversation: View {
             HStack {
                 SereinStatusPill(title: securitySummary)
                 Spacer()
-                if !contact.isDeleted && !engine.archived { Button { showKeys = true } label: { Label("Security", systemImage: "lock.shield").font(.system(size: 12, weight: .semibold, relativeTo: .body)) } }
+                if !contact.isReadOnly && !engine.archived { Button { showKeys = true } label: { Label("Security", systemImage: "lock.shield").font(.system(size: 12, weight: .semibold, relativeTo: .body)) } }
             }
             if !selectedMessageIDs.isEmpty {
                 HStack(spacing:10) { Text("\(selectedMessageIDs.count) selected").font(.system(size:12,weight:.semibold,relativeTo:.body));Spacer();Button("Cancel"){selectedMessageIDs.removeAll()}.font(.system(size:12,weight:.semibold,relativeTo:.body));Button(role:.destructive){showDeleteSelection=true}label:{Label("Delete",systemImage:"trash").font(.system(size:12,weight:.semibold,relativeTo:.body))} }
@@ -886,13 +897,13 @@ private struct SereinNativeConversation: View {
             }.background(SereinConversationWallpaper())
             HStack(alignment: .bottom, spacing: 5) {
                 Button { showEmojiPicker.toggle() } label: { Image(systemName: "face.smiling").font(.system(size: 19, weight: .medium, relativeTo: .body)).frame(width: 42, height: 44) }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.045), in: RoundedRectangle(cornerRadius: 13, style: .continuous)).accessibilityLabel("Open emoji and GIF picker").disabled(!engine.ready || contact.isDeleted || engine.archived)
+                    .buttonStyle(.plain).foregroundStyle(.secondary).background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.045), in: RoundedRectangle(cornerRadius: 13, style: .continuous)).accessibilityLabel("Open emoji and GIF picker").disabled(!engine.ready || contact.isReadOnly || engine.archived)
                 Button { showFilePicker = true } label: { Image(systemName: "paperclip").font(.system(size: 18, weight: .medium, relativeTo: .body)).frame(width: 42, height: 44) }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.045), in: RoundedRectangle(cornerRadius: 13, style: .continuous)).accessibilityLabel("Attach an encrypted file").disabled(!engine.ready || contact.isDeleted || engine.archived)
-                SereinEmojiComposer(text: $draft, isEnabled: engine.ready && !contact.isDeleted && !engine.archived, onPastedFile: sendPastedImage)
+                    .buttonStyle(.plain).foregroundStyle(.secondary).background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.045), in: RoundedRectangle(cornerRadius: 13, style: .continuous)).accessibilityLabel("Attach an encrypted file").disabled(!engine.ready || contact.isReadOnly || engine.archived)
+                SereinEmojiComposer(text: $draft, isEnabled: engine.ready && !contact.isReadOnly && !engine.archived, onPastedFile: sendPastedImage)
                     .frame(minHeight: 44, maxHeight: 112)
                 Button { let value = draft; draft = ""; Task { await engine.sendText(value) } } label: { Image(systemName: "arrow.up").font(.system(size: 18, weight: .bold, relativeTo: .body)).frame(width: 44, height: 44).foregroundStyle(.white).background(SereinPalette.green, in: RoundedRectangle(cornerRadius: 15, style: .continuous)) }
-                    .buttonStyle(.plain).accessibilityLabel("Send encrypted message").disabled(!engine.ready || contact.isDeleted || engine.archived || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(.plain).accessibilityLabel("Send encrypted message").disabled(!engine.ready || contact.isReadOnly || engine.archived || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(6)
             .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 19, style: .continuous))
@@ -919,12 +930,14 @@ private struct SereinNativeConversation: View {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 1) {
                     Text(engine.peerDisplayName).font(.system(size: 15, weight: .semibold, relativeTo: .body)).lineLimit(1)
-                    if livePresenceContact.presence_visible != false || contact.isDeleted || engine.archived {
+                    if livePresenceContact.presence_visible != false || contact.isReadOnly || engine.archived {
                         Text(presenceSummary).font(.system(size: 10, weight: livePresenceContact.online ? .semibold : .regular, relativeTo: .body)).foregroundStyle(livePresenceContact.online ? SereinPalette.green : Color.secondary).lineLimit(1)
                     }
                 }.accessibilityElement(children: .combine)
             }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button {} label: { Image(systemName: "phone.fill") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Audio calling unavailable · authenticated QUIC/MOQT client is not integrated on iOS").disabled(true)
+                Button {} label: { Image(systemName: "video.fill") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Video calling unavailable · authenticated QUIC/MOQT client is not integrated on iOS").disabled(true)
                 Button { Task { await engine.refreshHistorySync();showHistorySync = true } } label: { Image(systemName: "arrow.triangle.2.circlepath") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Main-device history sync")
                 Button { showProfile = true } label: { Image(systemName: "info.circle") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Contact profile and shared media")
             }
@@ -960,14 +973,17 @@ private struct SereinNativeConversation: View {
                 }.listStyle(.insetGrouped).navigationTitle("History & devices").toolbar { ToolbarItem(placement:.navigationBarLeading){Button { Task { await engine.refreshHistorySync() } } label: { Image(systemName:"arrow.clockwise") }.accessibilityLabel("Refresh history requests") };ToolbarItem(placement:.confirmationAction){Button("Done"){showHistorySync=false}} }
             }
             .task { await engine.refreshHistorySync() }
-            .confirmationDialog("Send local history to this child?",isPresented:Binding(get:{historySyncPendingRequest != nil},set:{if !$0{historySyncPendingRequest=nil}}),titleVisibility:.visible){Button("Sync history"){guard let request=historySyncPendingRequest else{return};historySyncPendingRequest=nil;Task{do{try await engine.sendHistorySync(request)}catch{historySyncError=error.localizedDescription}}};Button("Cancel",role:.cancel){historySyncPendingRequest=nil}} message:{Text("Only this device’s locally decrypted timeline is sent. Ratchets, settings, keys and attachment bytes are excluded. The encrypted server relay expires after 24 hours.")}
-            .alert("History or key operation",isPresented:Binding(get:{historySyncError != nil},set:{if !$0{historySyncError=nil}})){Button("OK",role:.cancel){historySyncError=nil}} message:{Text(historySyncError ?? "Operation did not complete.")}
+            .sereinModal(isPresented: Binding(get: { historySyncPendingRequest != nil }, set: { if !$0 { historySyncPendingRequest = nil } }), title: "Send local history to this child?", message: "Only this device’s locally decrypted timeline is sent. Ratchets, settings, keys and attachment bytes are excluded. The encrypted server relay expires after 24 hours.", actions: [
+                SereinModalAction("Sync history", style: .primary) { guard let request = historySyncPendingRequest else { return }; historySyncPendingRequest = nil; Task { do { try await engine.sendHistorySync(request) } catch { historySyncError = error.localizedDescription } } },
+                SereinModalAction("Cancel", style: .secondary) { historySyncPendingRequest = nil }
+            ])
+            .sereinModal(isPresented: Binding(get: { historySyncError != nil }, set: { if !$0 { historySyncError = nil } }), title: "History or key operation", message: historySyncError ?? "Operation did not complete.", actions: [SereinModalAction("OK") { historySyncError = nil }])
         }
         .fullScreenCover(isPresented: $showProfile) { SereinContactProfile(api: api, engine: engine, contact: contact, messages: engine.messages) }
         .sheet(isPresented: $showGIFPicker) { SereinNativeGIFPicker { url in Task { defer { try? FileManager.default.removeItem(at: url) }; await engine.sendFile(url: url, filename: url.lastPathComponent, contentType: "image/gif") } } }
         .task {
             if !engine.ready { await engine.initialize() }
-            if contact.isDeleted || engine.archived { while !Task.isCancelled { await engine.syncMessageDeletions();try? await Task.sleep(nanoseconds:5_000_000_000) };return }
+            if contact.isReadOnly || engine.archived { while !Task.isCancelled { await engine.syncMessageDeletions();try? await Task.sleep(nanoseconds:5_000_000_000) };return }
             var cycles = 0
             while !Task.isCancelled && !engine.archived {
                 await engine.poll(); cycles += 1
@@ -1002,18 +1018,18 @@ private struct SereinNativeConversation: View {
                 }.listStyle(.insetGrouped).navigationTitle("Encryption status")
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showKeys = false } } }
             }
-            .confirmationDialog("Rotate this device’s encryption keys?", isPresented: $confirmKeyRotation, titleVisibility: .visible) {
-                Button("Rotate keys", role: .destructive) { Task { do { try await engine.rotateDeviceKeys() } catch { keyRotationError = error.localizedDescription } } }
-                Button("Cancel", role: .cancel) { }
-            } message: { Text("The server must confirm the old-key queue is clear. A proof signed by this device’s separate signing identity is required; failed rotation does not update peer pins.") }
-            .alert("Key rotation did not complete", isPresented: Binding(get: { keyRotationError != nil }, set: { if !$0 { keyRotationError = nil } })) { Button("OK", role: .cancel) { keyRotationError = nil } } message: { Text(keyRotationError ?? "The device key was not changed.") }
+            .sereinModal(isPresented: $confirmKeyRotation, title: "Rotate this device’s encryption keys?", message: "The server must confirm the old-key queue is clear. A proof signed by this device’s separate signing identity is required; failed rotation does not update peer pins.", actions: [
+                SereinModalAction("Rotate keys", style: .destructive) { Task { do { try await engine.rotateDeviceKeys() } catch { keyRotationError = error.localizedDescription } } },
+                SereinModalAction("Cancel", style: .secondary) { }
+            ])
+            .sereinModal(isPresented: Binding(get: { keyRotationError != nil }, set: { if !$0 { keyRotationError = nil } }), title: "Key rotation did not complete", message: keyRotationError ?? "The device key was not changed.", actions: [SereinModalAction("OK") { keyRotationError = nil }])
         }
-        .confirmationDialog("Delete \(selectedMessageIDs.count) selected message\(selectedMessageIDs.count == 1 ? "" : "s")?",isPresented:$showDeleteSelection,titleVisibility:.visible){
-            Button("Delete for me",role:.destructive){Task{await deleteSelectedMessages(scope:"me")}}
-            if selectedMessagesAllMine { Button("Delete for everyone",role:.destructive){Task{await deleteSelectedMessages(scope:"everyone")}} }
-            Button("Cancel",role:.cancel){}
-        } message:{Text("Selected messages and attached media are removed from Serein-managed copies. Offline devices apply the request when they next sync.")}
-        .alert("Message deletion did not complete",isPresented:Binding(get:{deletionError != nil},set:{if !$0{deletionError=nil}})){Button("OK",role:.cancel){deletionError=nil}}message:{Text(deletionError ?? "Try again when connected.")}
+        .sereinModal(isPresented: $showDeleteSelection, title: "Delete \(selectedMessageIDs.count) selected message\(selectedMessageIDs.count == 1 ? "" : "s")?", message: "Selected messages and attached media are removed from Serein-managed copies. Offline devices apply the request when they next sync.", actions: [
+            SereinModalAction("Delete for me", style: .destructive) { Task { await deleteSelectedMessages(scope: "me") } },
+            selectedMessagesAllMine ? SereinModalAction("Delete for everyone", style: .destructive) { Task { await deleteSelectedMessages(scope: "everyone") } } : nil,
+            SereinModalAction("Cancel", style: .secondary) { }
+        ].compactMap { $0 })
+        .sereinModal(isPresented: Binding(get: { deletionError != nil }, set: { if !$0 { deletionError = nil } }), title: "Message deletion did not complete", message: deletionError ?? "Try again when connected.", actions: [SereinModalAction("OK") { deletionError = nil }])
         .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
             guard case .success(let urls) = result, let url = urls.first else { return }
             let startedAccess = url.startAccessingSecurityScopedResource()
@@ -1055,7 +1071,7 @@ private struct SereinNativeConversation: View {
         var items=engine.messages.map { $0.isSystem ? SereinConversationTimelineItem(id:$0.id,createdAt:$0.createdAt,message:nil,eventText:$0.text) : SereinConversationTimelineItem(id:$0.id,createdAt:$0.createdAt,message:$0,eventText:nil) }
         let name=engine.peerDisplayName.replacingOccurrences(of:" (Deleted User)",with:"")
         if let connected=contact.connected_at { items.append(SereinConversationTimelineItem(id:"connection-event",createdAt:connected,message:nil,eventText:"You and \(name) are now friends.")) }
-        if (contact.isDeleted || engine.archived),let deleted=engine.deletedAt ?? contact.deleted_at { items.append(SereinConversationTimelineItem(id:"deleted-event",createdAt:deleted,message:nil,eventText:"\(name) deleted his account. No new messages are allowed.")) }
+        if (contact.isReadOnly || engine.archived),let deleted=engine.deletedAt ?? contact.deleted_at { items.append(SereinConversationTimelineItem(id:"deleted-event",createdAt:deleted,message:nil,eventText:"\(name) deleted his account. No new messages are allowed.")) }
         var previousDay=""
         return items.sorted { $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt < $1.createdAt }.map { value in
             var row=value;let key=conversationDay(row.createdAt);row.startsNewDay=previousDay != key;previousDay=key;return row
@@ -1326,7 +1342,10 @@ private struct SereinNativeContacts: View {
             .navigationTitle("Contacts")
             .toolbar { ToolbarItem(placement: .navigationBarLeading) { Button { Task { await api.refreshAccountData() } } label: { Image(systemName: "arrow.clockwise") } }; ToolbarItem(placement: .navigationBarTrailing) { Button { showAdd = true } label: { Image(systemName: "person.badge.plus") } } }
             .sheet(isPresented: $showAdd) { SereinContactFinder(api: api) }
-            .confirmationDialog("Block this account?", isPresented: $confirmBlock, titleVisibility: .visible) { if let target = blockTarget { Button("Block @\(target.username)", role: .destructive) { Task { await api.block(target) } } }; Button("Cancel", role: .cancel) { blockTarget = nil } } message: { Text("Blocking removes the contact link and prevents future requests and message delivery. Existing encrypted history remains stored.") }
+            .sereinModal(isPresented: $confirmBlock, title: "Block this account?", message: "Blocking removes the contact link and prevents messaging. Saved history remains on this device and is available under Settings → Saved chats. Unblocking does not restore the connection; a new request must be accepted.", actions: [
+                blockTarget.map { target in SereinModalAction("Block @\(target.username)", style: .destructive) { Task { await api.block(target) } } },
+                SereinModalAction("Cancel", style: .secondary) { blockTarget = nil }
+            ].compactMap { $0 })
         }
     }
 }
@@ -1344,7 +1363,19 @@ private struct SereinNativeSettings: View {
     @State private var backupDocument = SereinBackupDocument(bytes: Data())
     @State private var backupFilename = "serein-backup.srbk"
     @State private var backupStatus = ""
+    @State private var savedChats: [[String:Any]] = []
     @AppStorage("serein.notifications.sound") private var notificationSound = true
+    private func refreshSavedChats() {
+        guard let user=api.user,let store=try? SereinLocalStore(accountID:user.id) else { savedChats=[];return }
+        var entries=store.metadataEntries(prefix:"blocked-chat:")
+        for blocked in api.blocks where !store.messages(for:blocked.user_id).isEmpty {
+            var row=store.metadata("blocked-chat:\(blocked.user_id)") ?? [:]
+            row["user_id"]=blocked.user_id;row["username"]=blocked.username;row["display_name"]=blocked.display_name;row["blocked"]=true;row["history_only"]=true
+            try? store.setMetadata(row,for:"blocked-chat:\(blocked.user_id)")
+            if !entries.contains(where:{$0["user_id"] as? String == blocked.user_id}){entries.append(row)}
+        }
+        savedChats=entries.filter{row in guard let id=row["user_id"] as? String,!id.isEmpty else{return false};return !store.messages(for:id).isEmpty}
+    }
     private var displayedAppVersion: String {
         let info = Bundle.main.infoDictionary ?? [:]
         return (info["SereinVersion"] as? String) ?? (info["CFBundleShortVersionString"] as? String) ?? "unknown"
@@ -1371,7 +1402,27 @@ private struct SereinNativeSettings: View {
                     if notificationStatus.contains("Settings") { Button("Open iOS Settings") { if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) } } }
                     Toggle("Notification sound", isOn: $notificationSound).disabled(!api.notifications || !notificationsAuthorized)
                 }
-                Section("Privacy") { Picker("Online status", selection: $api.presenceVisibility) { Text("Contacts only").tag("contacts"); Text("Nobody").tag("nobody") }; Toggle("Allow contact requests", isOn: $api.allowContactRequests); Toggle("Find me by verified email", isOn: $api.discoverableByEmail); ForEach(api.blocks) { blocked in HStack { Text("@\(blocked.username)"); Spacer(); Button("Unblock") { Task { await api.unblock(blocked) } } } } }
+                Section("Privacy") {
+                    Picker("Online status", selection: $api.presenceVisibility) { Text("Contacts only").tag("contacts"); Text("Nobody").tag("nobody") }
+                    Toggle("Allow contact requests", isOn: $api.allowContactRequests)
+                    Toggle("Find me by verified email", isOn: $api.discoverableByEmail)
+                    ForEach(api.blocks) { blocked in
+                        VStack(alignment:.leading,spacing:6) {
+                            HStack { Text("@\(blocked.username)"); Spacer(); Button("Unblock") { Task { await api.unblock(blocked);refreshSavedChats() } } }
+                            if savedChats.contains(where:{$0["user_id"] as? String == blocked.user_id}) {
+                                NavigationLink(destination:SereinNativeConversation(api:api,contact:SereinContact(user_id:blocked.user_id,username:blocked.username,display_name:blocked.display_name,blocked:true,history_only:true))) { Label("View saved chat",systemImage:"bubble.left") }.font(.system(size:11,relativeTo:.body))
+                            }
+                        }
+                    }
+                }
+                Section("Saved chats") {
+                    Text("Saved history is device-local. Unblocking does not restore a connection; send a new request and wait for acceptance before messaging.").font(.system(size: 11, relativeTo: .body)).foregroundStyle(.secondary)
+                    if savedChats.isEmpty { Text("No saved blocked chats on this device.").font(.system(size: 12, relativeTo: .body)).foregroundStyle(.secondary) }
+                    ForEach(savedChats.indices, id: \.self) { index in
+                        let saved=savedChats[index],id=saved["user_id"] as? String ?? "",username=saved["username"] as? String ?? "",display=saved["display_name"] as? String ?? username
+                        NavigationLink(destination:SereinNativeConversation(api:api,contact:SereinContact(user_id:id,username:username,display_name:display,blocked:(saved["blocked"] as? Bool ?? false),history_only:true))) { VStack(alignment:.leading,spacing:3){Text(display).font(.system(size:12,weight:.semibold,relativeTo:.body));Text("@\(username) · \(saved["blocked"] as? Bool == true ? "Blocked · read-only" : "Saved history · new request required")").font(.system(size:10,relativeTo:.body)).foregroundStyle(.secondary)} }
+                    }
+                }
                 Section("Signed-in devices") {
                     Text("Only devices with a live sign-in are listed. Signing out revokes that device session and removes its public-key registration from recipient lists. Online presence is reported separately from this list.").font(.system(size: 11, relativeTo: .body)).foregroundStyle(.secondary)
                     if let error = api.deviceSessionsError { Text(error).font(.system(size: 11, relativeTo: .body)).foregroundStyle(.red); Button("Retry device list") { Task { await api.refreshDeviceSessions() } } }
@@ -1382,9 +1433,12 @@ private struct SereinNativeSettings: View {
                 Section("Danger zone") { Text("Account deletion removes server records, sessions, device keys, and this iPhone’s account-scoped local history. Contacts retain a read-only archived chat. Legacy downloads in shared Serein/Downloads cannot yet be attributed to this account and may remain; newer downloads are account-scoped.").font(.system(size: 11, relativeTo: .body)).foregroundStyle(.secondary); Button("Permanently delete account", role: .destructive) { showDeleteAccount = true }.sheet(isPresented: $showDeleteAccount) { SereinDeleteAccountSheet(api: api) } }
                 Section { Button("Sign out", role: .destructive) { Task { _ = await api.signOut() } } }
             }.listStyle(.insetGrouped).navigationTitle("Settings")
-                .task { await api.refreshAccountData(); await refreshNotificationStatus() }
+                .task { await api.refreshAccountData();refreshSavedChats(); await refreshNotificationStatus() }
                 .onChange(of: scenePhase) { phase in if phase == .active { Task { await refreshNotificationStatus() } } }
-                .confirmationDialog("Revoke other devices? Their local data cannot be remotely erased.", isPresented: $confirmRevokeOthers, titleVisibility: .visible) { Button("Revoke devices", role: .destructive) { Task { await api.revokeOthers() } } }
+                .sereinModal(isPresented: $confirmRevokeOthers, title: "Revoke other devices?", message: "Their local data cannot be remotely erased.", actions: [
+                    SereinModalAction("Revoke devices", style: .destructive) { Task { await api.revokeOthers() } },
+                    SereinModalAction("Cancel", style: .secondary) { }
+                ])
                 .sheet(isPresented: $showConnectionSettings) { SereinConnectionSettings(api: api) }
                 .fileExporter(isPresented: $showingBackupExporter, document: backupDocument, contentType: .data, defaultFilename: backupFilename) { result in
                     creatingBackup = false
@@ -1539,7 +1593,7 @@ private struct SereinConnectionSettings: View {
             Form {
                 Section("Server") {
                     TextField("https://serein.example.com", text: $serverOrigin).textInputAutocapitalization(.never).keyboardType(.URL).autocorrectionDisabled()
-                    Text("Enter only the HTTPS origin; paths, credentials, and query values are not accepted. Self-hosted servers are supported.").font(.system(size: 10, relativeTo: .body)).foregroundStyle(.secondary)
+                    Text("Enter only the HTTPS origin; paths, credentials, and query values are not accepted. The app verifies the stable server identity and stores its pin in this device’s Keychain. Self-hosted servers are supported.").font(.system(size: 10, relativeTo: .body)).foregroundStyle(.secondary)
                     Button { Task { checking = true; localMessage = ""; _ = await api.testServerConnection(serverOrigin); checking = false } } label: { HStack { if checking { ProgressView() }; Text(checking ? "Checking…" : "Check connection") } }.disabled(checking || serverOrigin.isEmpty)
                     Text(api.connectionStatus).font(.system(size: 12, weight: .semibold, relativeTo: .body))
                     if !api.connectionDetails.isEmpty { Text(api.connectionDetails).font(.system(size: 10, relativeTo: .body)).foregroundStyle(.secondary) }
@@ -1550,10 +1604,10 @@ private struct SereinConnectionSettings: View {
             .navigationTitle("Connection")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
-            .confirmationDialog("Switch servers? You will be signed out of the current server.", isPresented: $showSwitchConfirmation, titleVisibility: .visible) {
-                Button("Sign out and switch", role: .destructive) { Task { let revoked = await api.signOut(); guard revoked else { localMessage = "Could not confirm sign-out from the current server. The device remains signed in because server revocation could not be confirmed; the connection was not changed."; return }; do { try api.setServerOrigin(pendingOrigin); dismiss() } catch { localMessage = error.localizedDescription } } }
-                Button("Cancel", role: .cancel) { }
-            }
+            .sereinModal(isPresented: $showSwitchConfirmation, title: "Switch servers?", message: "You will be signed out of the current server.", actions: [
+                SereinModalAction("Sign out and switch", style: .destructive) { Task { let revoked = await api.signOut(); guard revoked else { localMessage = "Could not confirm sign-out from the current server. The device remains signed in because server revocation could not be confirmed; the connection was not changed."; return }; do { try api.setServerOrigin(pendingOrigin); dismiss() } catch { localMessage = error.localizedDescription } } },
+                SereinModalAction("Cancel", style: .secondary) { }
+            ])
             .onAppear { serverOrigin = api.apiBase }
             .onChange(of: serverOrigin) { _ in localMessage = "" }
         }

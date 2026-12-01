@@ -12,9 +12,13 @@ const app = read('frontend/web/app.js');
 const androidEngine = read('apps/android/app/src/main/java/io/serein/chat/SereinChatEngine.java');
 const iosEngine = read('apps/ios/SereinChat/SereinChatEngine.swift');
 const backend = read('backend/src/main.rs');
+const productionBackend = backend.slice(0, backend.indexOf('#[cfg(test)]\nmod tests'));
+const callHub = read('backend/src/call_hub.rs');
 const core = read('crates/serein-core/src/lib.rs');
 const symmetricRatchet = read('crates/serein-core/src/ratchet.rs');
 const doubleRatchet = read('crates/serein-core/src/double_ratchet.rs');
+const securityDoc = read('SECURITY.md');
+const callMediaDoc = read('docs/CALL_MEDIA_PRIMITIVES.md');
 
 test('auth view remains vertically scrollable on short screens and at larger text scales', () => {
   assert.match(authCss, /html\.auth-visible, body\.auth-visible\s*\{[^}]*overflow-y:\s*auto/s);
@@ -83,14 +87,29 @@ test('native text and file sends refresh device discovery immediately and retry 
   assert.match(iosEngine, /catch ChatError\.deviceListChanged \{ try await refreshPeerKeys\(\) \}/);
 });
 
-test('transport audit distinguishes live TCP messaging from unimplemented call signalling/media', () => {
+test('transport audit distinguishes messaging, process-local call control, and unavailable call media', () => {
   assert.match(backend, /tokio::net::TcpListener::bind/);
   assert.match(backend, /WebSocketUpgrade/);
+  assert.match(backend, /\"control_plane\": \"not_implemented\"/);
   assert.match(backend, /\"quic_media_transport\": \"not_implemented\"/);
   assert.match(backend, /\"session_signaling\": \"not_implemented\"/);
+  assert.match(backend, /\.route\("\/api\/v1\/calls", post\(call_transport_unavailable\)\)/);
+  assert.match(backend, /\/api\/v1\/calls\/control/);
+  assert.match(backend, /HTTP call control is disabled/);
+  assert.doesNotMatch(backend, /\.route\("\/api\/v1\/calls", post\(create_call\)\)/);
+  assert.match(backend, /media_transport\":\"unavailable/);
+  assert.match(callHub, /fn revoke_relationship/);
+  assert.doesNotMatch(callHub, /\b(?:info|warn|error|debug|trace)!/);
+  assert.doesNotMatch(`${app}\n${read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java')}\n${read('apps/ios/SereinChat/SereinProductView.swift')}`, /\/api\/v1\/calls/);
+  assert.match(callMediaDoc, /HTTP call routes remain disabled/);
+  assert.match(callMediaDoc, /canonical-call-UUID/);
+  assert.match(callMediaDoc, /exact matching subscription/);
+  assert.match(callMediaDoc, /This is still \*\*not live calling\*\*/);
+  assert.match(securityDoc, /Call-specific retention\/logging boundary/);
+  assert.match(securityDoc, /does not prohibit unrelated operational\/error diagnostics/);
   assert.match(html, /Text messaging uses the server’s HTTPS and WebSocket endpoints/);
   assert.match(core, /This framing is NOT a transport protocol/);
-  assert.doesNotMatch(`${backend}\\n${app}`, /UdpSocket|RTCPeerConnection/);
+  assert.doesNotMatch(`${productionBackend}\\n${app}`, /UdpSocket|RTCPeerConnection/);
 });
 
 test('shared Rust ratchets preserve transactional authentication and document bootstrap/security limits', () => {
@@ -110,7 +129,7 @@ test('recipient key pins and exact transfer manifests remain fail-closed with ac
   assert.match(app, /recipient device key changed or its ratchet capability was downgraded\. Sending remains blocked by the local pin/);
   assert.match(app, /Recipient devices changed again while preparing the encrypted upload\. No transfer was created/);
   assert.match(backend, /SELECT d\.id,d\.user_id FROM devices d WHERE d\.user_id IN \(\$1,\$2\) AND d\.revoked_at IS NULL AND EXISTS\(SELECT 1 FROM auth_sessions s WHERE s\.device_id=d\.id AND s\.user_id=d\.user_id AND s\.expires_at>now\(\)\)\s+ORDER BY d\.id FOR SHARE/);
-  assert.match(backend, /if supplied!=expected\{[\s\S]*?manifest must include the sending session and every active recipient device/);
+  assert.match(backend, /if\s+supplied\s*!=\s*expected\s*\{[\s\S]*?manifest must include the sending session and every active recipient device/);
   assert.match(backend, /encrypted transfer quota advisory lock failed/);
   assert.match(backend, /encrypted transfer quota usage query failed/);
   assert.match(backend, /transfer quota lock unavailable/);

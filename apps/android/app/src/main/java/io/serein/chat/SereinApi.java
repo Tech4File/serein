@@ -12,6 +12,9 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.Arrays;
+import java.security.SecureRandom;
+import java.nio.ByteBuffer;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -23,11 +26,15 @@ final class SereinApi {
     private final ExecutorService worker = Executors.newFixedThreadPool(2);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final SessionVault sessionVault;
+    private final SereinServerIdentityStore serverIdentityStore;
+    private volatile String verifiedIdentityOrigin;
+    private volatile long verifiedIdentityAt;
     private volatile String baseUrl;
 
     SereinApi(Context context) {
         this.context = context.getApplicationContext();
         this.sessionVault = new SessionVault(this.context);
+        this.serverIdentityStore = new SereinServerIdentityStore(this.context);
         this.baseUrl = this.context.getSharedPreferences("serein", Context.MODE_PRIVATE)
                 .getString("api_base", "https://api.example.invalid");
     }
@@ -43,9 +50,40 @@ final class SereinApi {
         return clean;
     }
     void setBaseUrl(String value) {
-        String clean=normalizeBaseUrl(value);baseUrl=clean;
+        String clean=normalizeBaseUrl(value);baseUrl=clean;verifiedIdentityOrigin=null;verifiedIdentityAt=0;
         context.getSharedPreferences("serein", Context.MODE_PRIVATE).edit().putString("api_base", clean).apply();
     }
+    CompletableFuture<JSONObject> quicCallClientConfig(String deviceId) {
+        return CompletableFuture.supplyAsync(() -> {
+            byte[] certificate=null,pin=null,challenge=null,signature=null,cid=null,localCid=null;
+            try {
+                if(deviceId==null||!deviceId.matches("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"))throw new SecurityException("Signed-in device ID is invalid.");
+                URL base=new URL(baseUrl);String origin=origin(base);verifyServerIdentity(origin);
+                JSONObject ticket=(JSONObject)future("POST","/api/v1/quic/session-ticket",new JSONObject()).get(15,java.util.concurrent.TimeUnit.SECONDS);
+                if(ticket==null||!deviceId.equalsIgnoreCase(ticket.optString("device_id"))||ticket.optInt("expires_in_seconds",0)<1||ticket.optInt("expires_in_seconds",0)>30
+                        ||!ticket.optString("ticket").matches("[A-Za-z0-9_-]{43}")||ticket.optInt("quic_port",0)<1||ticket.optInt("quic_port",0)>65535)
+                    throw new SecurityException("QUIC session ticket is invalid or not bound to this device.");
+                JSONObject identity=identityRequest(new URL(origin+"/.well-known/serein/server-identity"),"GET",null);
+                String certText=identity.optString("certificate","");
+                certificate=android.util.Base64.decode(certText,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING);
+                if(certificate.length<160||certificate.length>232||!android.util.Base64.encodeToString(certificate,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING).equals(certText))throw new SecurityException("QUIC server identity certificate is malformed.");
+                pin=serverIdentityStore.load(origin);if(pin==null||pin.length!=94)throw new SecurityException("No locally trusted server identity pin exists for QUIC.");
+                challenge=new byte[32];new SecureRandom().nextBytes(challenge);String challengeText=android.util.Base64.encodeToString(challenge,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING);
+                JSONObject proof=identityRequest(new URL(origin+"/.well-known/serein/server-identity"),"POST",json("challenge",challengeText));
+                String signatureText=proof.optString("signature","");signature=android.util.Base64.decode(signatureText,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING);
+                if(!challengeText.equals(proof.optString("challenge",""))||!identity.optString("server_id","").equals(proof.optString("server_id",""))
+                        ||!SereinCoreNative.verifyServerIdentityProof(certificate,challenge,signature))throw new SecurityException("Fresh QUIC server-identity proof is invalid.");
+                cid=new byte[12];localCid=new byte[12];SecureRandom random=new SecureRandom();random.nextBytes(cid);random.nextBytes(localCid);
+                return new JSONObject().put("version",1).put("origin",origin).put("quic_port",ticket.getInt("quic_port")).put("device_id",deviceId.toLowerCase(java.util.Locale.ROOT))
+                        .put("session_token",ticket.getString("ticket")).put("identity_certificate_b64",certText).put("identity_pin_b64",android.util.Base64.encodeToString(pin,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING))
+                        .put("identity_proof_challenge_b64",challengeText).put("identity_proof_signature_b64",signatureText)
+                        .put("initial_destination_cid_b64",android.util.Base64.encodeToString(cid,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING))
+                        .put("local_cid_b64",android.util.Base64.encodeToString(localCid,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING)).put("timeout_ms",10000);
+            } catch(Exception error) { throw new java.util.concurrent.CompletionException(error); }
+            finally { for(byte[] value:new byte[][]{certificate,pin,challenge,signature,cid,localCid})if(value!=null)Arrays.fill(value,(byte)0); }
+        },worker);
+    }
+
     void testConnection(String candidate, Callback cb) {
         final String origin;
         try { origin=normalizeBaseUrl(candidate); } catch (Exception e) { cb.complete(null,e.getMessage());return; }
@@ -54,12 +92,65 @@ final class SereinApi {
             try {
                 connection=(HttpURLConnection)new URL(origin+"/healthz").openConnection();connection.setRequestMethod("GET");connection.setConnectTimeout(8000);connection.setReadTimeout(10000);connection.setInstanceFollowRedirects(false);connection.setRequestProperty("Accept","application/json");
                 int code=connection.getResponseCode();InputStream stream=code>=200&&code<400?connection.getInputStream():connection.getErrorStream();String body=stream==null?"{}":readFully(stream);result=body.isEmpty()?new JSONObject():new org.json.JSONTokener(body).nextValue();
+                if(result instanceof JSONObject)((JSONObject)result).put("_http_status",code);
                 if((code<200||code>=300)&&code!=503)error="Server returned HTTP "+code+".";
-            } catch(Exception e) { error="Could not reach the server over HTTPS."; }
+                connection.disconnect();connection=null;
+                verifyServerIdentity(origin(new URL(origin)));
+            } catch(Exception e) { error="Could not verify the server identity over HTTPS: "+(e.getMessage()==null?"identity proof failed":e.getMessage()); }
             finally { if(connection!=null)connection.disconnect(); }
             Object finalResult=result;String finalError=error;main.post(()->cb.complete(finalResult,finalError));
         });
     }
+    private synchronized void verifyServerIdentity(String canonicalOrigin) throws Exception {
+        if (canonicalOrigin.equals(verifiedIdentityOrigin) && System.currentTimeMillis()-verifiedIdentityAt<30_000) return;
+        URL originUrl=new URL(canonicalOrigin);
+        if(!"https".equalsIgnoreCase(originUrl.getProtocol()))throw new SecurityException("First-contact server identity requires platform-validated HTTPS.");
+        URL identityUrl=new URL(canonicalOrigin+"/.well-known/serein/server-identity");
+        JSONObject document=identityRequest(identityUrl,"GET",null);
+        String certText=document.optString("certificate","");
+        byte[] certificate=android.util.Base64.decode(certText,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING);
+        if(certificate.length<160||certificate.length>232||!android.util.Base64.encodeToString(certificate,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING).equals(certText)
+                ||certificate[0]!=0x53||certificate[1]!=0x52||certificate[2]!=0x49||certificate[3]!=0x44||certificate[4]!=1)throw new SecurityException("Server identity certificate encoding is invalid.");
+        byte[] serverId=Arrays.copyOfRange(certificate,5,21);
+        ByteBuffer idBuffer=ByteBuffer.wrap(serverId);String serverIdText=new UUID(idBuffer.getLong(),idBuffer.getLong()).toString();
+        if(!serverIdText.equals(document.optString("server_id","")))throw new SecurityException("Server identity ID does not match its certificate.");
+        byte[] pin=serverIdentityStore.load(canonicalOrigin);
+        if(pin==null){
+            long highest=0;boolean found=false;
+            for(SereinServerIdentityStore.PinRecord record:serverIdentityStore.loadAll()){
+                byte[] existing=record.pin;
+                if(existing.length==94&&existing[0]==0x53&&existing[1]==0x52&&existing[2]==0x49&&existing[3]==0x50&&existing[4]==1&&Arrays.equals(serverId,Arrays.copyOfRange(existing,5,21))){
+                    long generation=ByteBuffer.wrap(existing,21,8).getLong();
+                    if(!found||Long.compareUnsigned(generation,highest)>0){if(pin!=null)Arrays.fill(pin,(byte)0);pin=existing.clone();highest=generation;found=true;}
+                }
+                Arrays.fill(existing,(byte)0);
+            }
+        }
+        byte[] nextPin=pin==null?SereinCoreNative.bootstrapServerIdentity(certificate):SereinCoreNative.updateServerIdentity(certificate,pin);
+        byte[] challenge=new byte[32];new SecureRandom().nextBytes(challenge);
+        String challengeText=android.util.Base64.encodeToString(challenge,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING);
+        JSONObject proof=identityRequest(identityUrl,"POST",json("challenge",challengeText));
+        String signatureText=proof.optString("signature","");
+        byte[] signature=android.util.Base64.decode(signatureText,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING);
+        boolean proofValid=serverIdText.equals(proof.optString("server_id",""))&&challengeText.equals(proof.optString("challenge",""))
+                &&android.util.Base64.encodeToString(signature,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING).equals(signatureText)
+                &&SereinCoreNative.verifyServerIdentityProof(certificate,challenge,signature);
+        Arrays.fill(challenge,(byte)0);Arrays.fill(signature,(byte)0);Arrays.fill(certificate,(byte)0);if(pin!=null)Arrays.fill(pin,(byte)0);
+        if(!proofValid){Arrays.fill(nextPin,(byte)0);throw new SecurityException("Server identity challenge proof is invalid.");}
+        serverIdentityStore.save(canonicalOrigin,nextPin);Arrays.fill(nextPin,(byte)0);
+        verifiedIdentityOrigin=canonicalOrigin;verifiedIdentityAt=System.currentTimeMillis();
+    }
+
+    private static JSONObject identityRequest(URL url,String method,JSONObject body) throws Exception {
+        HttpURLConnection connection=(HttpURLConnection)url.openConnection();connection.setInstanceFollowRedirects(false);connection.setRequestMethod(method);connection.setConnectTimeout(8000);connection.setReadTimeout(10000);connection.setRequestProperty("Accept","application/json");connection.setRequestProperty("Cache-Control","no-store");
+        try{
+            if(body!=null){connection.setDoOutput(true);connection.setRequestProperty("Content-Type","application/json; charset=utf-8");try(OutputStream output=connection.getOutputStream()){output.write(body.toString().getBytes(StandardCharsets.UTF_8));}}
+            int code=connection.getResponseCode();if(code!=200)throw new SecurityException("Server identity endpoint returned HTTP "+code+".");
+            if(connection.getContentLengthLong()>4096)throw new SecurityException("Server identity response exceeds its size limit.");
+            String text=readBounded(connection.getInputStream(),4096);Object parsed=new org.json.JSONTokener(text).nextValue();if(!(parsed instanceof JSONObject))throw new SecurityException("Server identity endpoint returned invalid JSON.");return(JSONObject)parsed;
+        }finally{connection.disconnect();}
+    }
+
     String stableDeviceId() {
         android.content.SharedPreferences p = context.getSharedPreferences("serein", Context.MODE_PRIVATE);
         String id = p.getString("device_id", null);
@@ -233,9 +324,12 @@ final class SereinApi {
             Object result = null; String error = null; HttpURLConnection connection = null;
             try {
                 URL url = new URL(baseUrl + path); if (!"https".equalsIgnoreCase(url.getProtocol())) throw new SecurityException("Refusing a non-HTTPS API request.");
+                verifyServerIdentity(origin(url));
                 connection = (HttpURLConnection) url.openConnection(); connection.setInstanceFollowRedirects(false);
                 connection.setRequestMethod(method); connection.setConnectTimeout(12000); connection.setReadTimeout(15000);
                 connection.setRequestProperty("Accept", "application/json");
+                if ("POST".equals(method) && "/api/v1/quic/session-ticket".equals(path))
+                    connection.setRequestProperty("X-Serein-Native-Client", "android-v1");
                 String sessionToken = sessionVault.load(origin(url));
                 if (sessionToken != null && !sessionToken.isEmpty()) connection.setRequestProperty("Cookie", "serein_session=" + sessionToken);
                 if (body != null) {
@@ -263,6 +357,11 @@ final class SereinApi {
         String first = setCookie.split(";", 2)[0];
         String value = first.substring("serein_session=".length());
         if (value.isEmpty()) sessionVault.clear(); else sessionVault.save(value, requestOrigin);
+    }
+    private static String readBounded(InputStream stream,int maximum) throws Exception {
+        try(InputStream in=stream;ByteArrayOutputStream out=new ByteArrayOutputStream()){
+            byte[] buffer=new byte[1024];int read;while((read=in.read(buffer))!=-1){if(out.size()+read>maximum)throw new java.io.IOException("Server identity response exceeds its size limit.");out.write(buffer,0,read);}return out.toString(StandardCharsets.UTF_8.name());
+        }
     }
     private static String readFully(InputStream stream) throws Exception {
         try (InputStream in = stream; ByteArrayOutputStream out = new ByteArrayOutputStream()) {

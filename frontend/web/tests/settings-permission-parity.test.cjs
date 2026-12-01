@@ -57,14 +57,20 @@ test('notification permission status refreshes after returning from system setti
   assert.match(ios, /onChange\(of: scenePhase\).*refreshNotificationStatus/s);
 });
 
-test('mobile manifests request no camera or microphone permission', () => {
+test('Android requests microphone permission only after endpoint key confirmation; mobile video permission remains absent', () => {
   const manifest = read('apps/android/app/src/main/AndroidManifest.xml');
   const iosSources = [
     read('apps/ios/SereinChat/SereinProductView.swift'),
     read('apps/ios/SereinChat/SereinAPI.swift'),
     read('apps/ios/SereinChat/SereinChatEngine.swift'),
   ].join('\n');
-  assert.doesNotMatch(manifest, /CAMERA|RECORD_AUDIO|READ_MEDIA|READ_EXTERNAL_STORAGE/);
+  const androidActivity = read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java');
+  const androidMedia = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaSession.java');
+  assert.match(manifest, /android\.permission\.RECORD_AUDIO/);
+  assert.doesNotMatch(manifest, /android\.permission\.CAMERA|READ_MEDIA|READ_EXTERNAL_STORAGE/);
+  assert.match(androidActivity, /onEndpointKeysConfirmed\(UUID callId,int mediaMode\)/);
+  assert.match(androidActivity, /requestPermissions\(new String\[\]\{android\.Manifest\.permission\.RECORD_AUDIO\}/);
+  assert.match(androidMedia, /checkSelfPermission\(android\.Manifest\.permission\.RECORD_AUDIO\)/);
   assert.doesNotMatch(iosSources, /AVCaptureDevice|AVAudioSession|requestRecordPermission|NSCameraUsageDescription|NSMicrophoneUsageDescription/);
   assert.match(manifest, /android\.permission\.POST_NOTIFICATIONS/);
 });

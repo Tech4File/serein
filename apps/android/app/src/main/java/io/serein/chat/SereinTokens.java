@@ -40,6 +40,7 @@ final class SereinTokens {
     static final int PROFILE_PANEL_MIN_WIDTH_DP = 320;
     static final int PROFILE_PANEL_MAX_WIDTH_DP = 440;
     static final int DIALOG_RADIUS_DP = 20;
+    static final int MODAL_MAX_WIDTH_DP = 520;
     static final int MOTION_DURATION_MS = 240;
     static final int LOADING_CURTAIN_DURATION_MS = 540;
 }

@@ -85,6 +85,18 @@
     const integer = bytes => { let start=0;while(start<bytes.length-1&&bytes[start]===0)start++;let body=bytes.slice(start);if(body[0]&0x80)body=Uint8Array.from([0,...body]);return Uint8Array.from([2,body.length,...body]); };
     const r=integer(raw.slice(0,32)),s=integer(raw.slice(32)),body=Uint8Array.from([...r,...s]);return Uint8Array.from([0x30,body.length,...body]);
   }
+  function signingPublicKeySec1(publicJwk) {
+    if (!publicJwk || publicJwk.kty !== 'EC' || publicJwk.crv !== 'P-256') throw new Error('Unsupported device signing key.');
+    const x = decodeBase64Url(publicJwk.x), y = decodeBase64Url(publicJwk.y);
+    if (x.length !== 32 || y.length !== 32) throw new Error('Malformed P-256 signing key coordinates.');
+    const encoded = new Uint8Array(65); encoded[0] = 4; encoded.set(x, 1); encoded.set(y, 33);
+    return encoded;
+  }
+  async function signCallHandshakeTranscript(privateKey, canonicalTranscript) {
+    if (!(canonicalTranscript instanceof Uint8Array) || canonicalTranscript.length < 100 || canonicalTranscript.length > 4096) throw new Error('Malformed call handshake transcript.');
+    const raw = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, canonicalTranscript));
+    try { return derEncodeP256Signature(raw); } finally { raw.fill(0); }
+  }
   function derDecodeP256Signature(der) {
     if (!(der instanceof Uint8Array) || der.length<8 || der.length>72 || der[0]!==0x30 || der[1]!==der.length-2 || der[2]!==2) throw new Error('Malformed ECDSA continuity proof.');
     let at=3, lenR=der[at++];if(!lenR||at+lenR+2>der.length)throw new Error('Malformed ECDSA continuity proof.');let r=der.slice(at,at+lenR);at+=lenR;if(der[at++]!==2)throw new Error('Malformed ECDSA continuity proof.');let lenS=der[at++];if(!lenS||at+lenS!==der.length)throw new Error('Malformed ECDSA continuity proof.');let s=der.slice(at);
@@ -257,5 +269,5 @@
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
     return [...digest].map(byte => byte.toString(16).padStart(2, '0')).join('');
   }
-  window.SereinDeviceCrypto = Object.freeze({ generateDeviceKeyPair, generateSigningKeyPair, signDeviceKeyRotation, verifyDeviceKeyRotation, fingerprintP256, fingerprintDeviceKeyBundle, deriveCandidateConversationKey, deriveLayer2ConversationKey, deriveRatchetBootstrapSecret, encryptMessage, decryptMessage, encryptTransferManifest, decryptTransferManifest, encryptTransferManifestLayer2, decryptTransferManifestLayer2, generateTransferKey, importTransferKey, encryptTransferChunk, decryptTransferChunk, encryptTransferChunkLayer2, decryptTransferChunkLayer2, transferChunkIv, deriveHistorySyncKey, encryptHistorySyncBatch, decryptHistorySyncBatch, historySyncAadBytes: historySyncAad, sha256Hex, encodeBase64, encodeBase64Url, decodeStandardBase64 });
+  window.SereinDeviceCrypto = Object.freeze({ generateDeviceKeyPair, generateSigningKeyPair, signingPublicKeySec1, signCallHandshakeTranscript, signDeviceKeyRotation, verifyDeviceKeyRotation, fingerprintP256, fingerprintDeviceKeyBundle, deriveCandidateConversationKey, deriveLayer2ConversationKey, deriveRatchetBootstrapSecret, encryptMessage, decryptMessage, encryptTransferManifest, decryptTransferManifest, encryptTransferManifestLayer2, decryptTransferManifestLayer2, generateTransferKey, importTransferKey, encryptTransferChunk, decryptTransferChunk, encryptTransferChunkLayer2, decryptTransferChunkLayer2, transferChunkIv, deriveHistorySyncKey, encryptHistorySyncBatch, decryptHistorySyncBatch, historySyncAadBytes: historySyncAad, sha256Hex, encodeBase64, encodeBase64Url, decodeStandardBase64 });
 })();

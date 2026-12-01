@@ -1,6 +1,5 @@
 package io.serein.chat;
 
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
@@ -53,10 +52,9 @@ final class SereinUi {
         return d;
     }
     static int dp(Context c, float v) { return (int)(v * c.getResources().getDisplayMetrics().density + 0.5f); }
-    static void showStyledDialog(AlertDialog dialog,boolean destructive) {
-        dialog.show();Context c=dialog.getContext();if(dialog.getWindow()!=null)dialog.getWindow().setBackgroundDrawable(shape(c,surface(c),SereinTokens.DIALOG_RADIUS_DP));
-        Button positive=dialog.getButton(AlertDialog.BUTTON_POSITIVE);if(positive!=null){positive.setAllCaps(false);positive.setTypeface(Typeface.DEFAULT,Typeface.BOLD);positive.setTextColor(destructive?(isDark(c)?0xFFFF9A9A:0xFFA84347):accent(c));}
-        Button negative=dialog.getButton(AlertDialog.BUTTON_NEGATIVE);if(negative!=null){negative.setAllCaps(false);negative.setTypeface(Typeface.DEFAULT,Typeface.BOLD);negative.setTextColor(muted(c));}
+    static void showStyledDialog(SereinAlertDialog dialog, boolean destructive) {
+        dialog.show();
+        dialog.styleButtons(destructive);
     }
     static float fontSize(Context c, float size) { String scale=c.getSharedPreferences("serein",0).getString("font_scale","system"); float factor=SereinTokens.FONT_SCALE_LARGE; if("extra_large".equals(scale))factor=SereinTokens.FONT_SCALE_EXTRA_LARGE;else if(!"large".equals(scale))factor=1f; return Math.max(SereinTokens.MIN_FONT_SIZE_SP,size*factor); }
     static GradientDrawable shape(Context c, int color, int radius) {

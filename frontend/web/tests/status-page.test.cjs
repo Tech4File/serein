@@ -31,14 +31,14 @@ test('status page reports capability endpoint values conservatively', async () =
   const elements = runStatus(async url => {
     paths.push(url);
     if (url === '/healthz') return { ok: true, json: async () => ({ status: 'ready', components: { api: 'ready', database: 'ready', frontend: 'available', email_delivery: 'disabled' } }) };
-    return { ok: true, json: async () => ({ messaging_enabled: true, e2ee: { message_delivery: 'enabled' }, file_transfers: { server_chunk_store: 'source_implemented_unverified' }, calls: { quic_media_transport: 'not_implemented', session_signaling: 'not_implemented' } }) };
+    return { ok: true, json: async () => ({ messaging_enabled: true, e2ee: { message_delivery: 'enabled' }, file_transfers: { server_chunk_store: 'source_implemented_unverified' }, calls: { control_plane: 'not_implemented', quic_media_transport: 'not_implemented', session_signaling: 'not_implemented' } }) };
   });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(paths.sort(), ['/api/v1/security/capabilities','/healthz']);
   assert.equal(elements.get('overall').textContent, 'Core service is operational');
   assert.equal(elements.get('messaging').textContent, 'Enabled · not live-validated');
   assert.equal(elements.get('transfers').textContent, 'Source present · unverified');
-  assert.equal(elements.get('calls').textContent, 'Not implemented');
+  assert.equal(elements.get('calls').textContent, 'Not implemented · QUIC/MOQT required');
   assert.equal(elements.get('background').textContent, 'Not configured');
   assert.equal(elements.get('email').textContent, 'Not configured');
 });

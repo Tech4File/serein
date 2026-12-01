@@ -63,10 +63,10 @@ struct SereinBackupRestoreOnboarding: View {
             case .success(let urls): guard let url = urls.first else { status = "No backup file was selected."; return }; readSelectedBackup(url)
             }
         }
-        .confirmationDialog("Skip restore permanently?", isPresented: $confirmSkip, titleVisibility: .visible) {
-            Button("Skip permanently", role: .destructive) { onFinished(); dismiss() }
-            Button("Go back", role: .cancel) { }
-        } message: { Text("This is the one-time setup choice. If you confirm, Serein will not offer restore later in Settings. You can still export backups from Settings.") }
+        .sereinModal(isPresented: $confirmSkip, title: "Skip restore permanently?", message: "This is the one-time setup choice. If you confirm, Serein will not offer restore later in Settings. You can still export backups from Settings.", actions: [
+            SereinModalAction("Skip permanently", style: .destructive) { onFinished(); dismiss() },
+            SereinModalAction("Go back", style: .secondary) { }
+        ])
     }
 
     @MainActor private func readSelectedBackup(_ url: URL) {

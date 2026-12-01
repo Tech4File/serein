@@ -53,7 +53,7 @@ test('presence metadata returns latest last-seen only when the contact permits p
   assert.match(backend, /presence_visible: bool/);
   assert.match(backend, /CASE WHEN c\.deleted_at IS NULL AND COALESCE\(us\.settings->>'presence_visibility','contacts'\)<>'nobody' THEN \(SELECT to_char\(MAX\(d_seen\.last_seen_at\)/);
   assert.match(backend, /\(c\.deleted_at IS NULL AND COALESCE\(us\.settings->>'presence_visibility','contacts'\)<>'nobody'\)/);
-  assert.match(backend, /contact\.last_seen_at\.as_ref\(\)\.is_none_or/);
+  assert.match(backend, /contact\s*\.last_seen_at\s*\.as_ref\s*\(\s*\)\s*\.is_none_or/);
   assert.match(app, /presenceVisible:c\.presence_visible!==false/);
   assert.match(app, /if\(hidden\)\{node\.hidden=true;node\.textContent='';/);
   assert.match(app, /function renderSelectedContactProfilePresence\(contact=state\.selected\)[\s\S]*?const hidden=!contact\.deleted&&\(contact\.presenceVisible===false\|\|contact\.historyOnly\)/);

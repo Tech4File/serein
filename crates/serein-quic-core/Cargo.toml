@@ -1,0 +1,11 @@
+[package]
+name = "serein-quic-core"
+version.workspace = true
+edition = "2021"
+license = "UNLICENSED"
+description = "First-party QUIC protocol foundations for Serein; not yet a transport implementation"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]

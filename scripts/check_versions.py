@@ -31,6 +31,8 @@ product_manifests = (
     "backend/Cargo.toml",
     "crates/serein-core/Cargo.toml",
     "crates/serein-moq-engine/Cargo.toml",
+    "crates/serein-quic-core/Cargo.toml",
+    "crates/serein-quic-transport/Cargo.toml",
 )
 for relpath in product_manifests:
     manifest = tomllib.loads((ROOT / relpath).read_text(encoding="utf-8"))
@@ -40,7 +42,7 @@ for relpath in product_manifests:
 lock_path = ROOT / "Cargo.lock"
 if lock_path.exists():
     lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-    for package_name in ("serein-api", "serein-core", "serein-moq-engine"):
+    for package_name in ("serein-api", "serein-core", "serein-moq-engine", "serein-quic-core", "serein-quic-transport"):
         versions = [p["version"] for p in lock.get("package", []) if p.get("name") == package_name]
         if versions != [version]:
             sys.exit(f"Cargo.lock {package_name} version must match VERSION={version!r}; run scripts/sync_versions.py")

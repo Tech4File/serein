@@ -17,13 +17,13 @@ test('sign-out atomically revokes the device and every session, then removes its
   assert.match(logout, /DELETE FROM auth_sessions WHERE device_id=\$1/);
   assert.doesNotMatch(logout, /SELECT EXISTS\(SELECT 1 FROM auth_sessions/);
   assert.match(logout, /UPDATE devices SET revoked_at=COALESCE\(revoked_at,now\(\)\)/);
-  assert.match(logout, /None=>return api_error\(StatusCode::UNAUTHORIZED,"sign in required"\)/);
+  assert.match(logout, /None\s*=>\s*return\s+api_error\(StatusCode::UNAUTHORIZED,\s*"sign in required"\s*\)/);
   assert.match(logout, /DELETE FROM device_public_keys WHERE device_id=\$1/);
   assert.match(logout, /state\.peers\.remove\(&device_id\)/);
   assert.match(logout, /device_revoked.*true/);
   const createSession = backend.slice(backend.indexOf('async fn create_device_session('), backend.indexOf('async fn register('));
   assert.match(createSession, /WHERE id=\$1 FOR UPDATE/);
-  assert.match(createSession, /Some\(_\)=>\{device_id=Uuid::new_v4\(\)/, 'a later sign-in must get a new identity after revocation');
+  assert.match(createSession, /Some\(_\)\s*=>\s*\{\s*device_id\s*=\s*Uuid::new_v4\(\)/, 'a later sign-in must get a new identity after revocation');
 });
 
 test('device, contact-key, and message directories expose only devices with a live session', () => {

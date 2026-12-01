@@ -79,7 +79,7 @@ def main() -> int:
         print(f"VERSION is not valid SemVer: {version!r}", file=sys.stderr)
         return 2
     base = version.split("-", 1)[0].split("+", 1)[0]
-    package_names = {"serein-api", "serein-core", "serein-moq-engine"}
+    package_names = {"serein-api", "serein-core", "serein-moq-engine", "serein-quic-core", "serein-quic-transport", "serein-call-client"}
     changed: list[str] = []
 
     root_cargo = ROOT / "Cargo.toml"
@@ -89,6 +89,8 @@ def main() -> int:
         "backend/Cargo.toml",
         "crates/serein-core/Cargo.toml",
         "crates/serein-moq-engine/Cargo.toml",
+        "crates/serein-quic-core/Cargo.toml",
+        "crates/serein-quic-transport/Cargo.toml",
     ):
         path = ROOT / relative
         if write(path, inherit_workspace_version(path)):

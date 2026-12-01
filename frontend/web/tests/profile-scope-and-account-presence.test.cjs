@@ -11,7 +11,7 @@ const css = fs.readFileSync(path.join(root, 'frontend/web/experience.css'), 'utf
 test('contact profile closes through the existing animated path when leaving its chat or opening another area', () => {
   assert.match(app, /if\(state\.selected\?\.id!==contact\.id&&isContactProfileOpen\(\)\)closeContactProfilePanel\(\{restoreFocus:false\}\)/);
   assert.match(app, /function showSettings\(section='profile'\)\{if\(isContactProfileOpen\(\)\)closeContactProfilePanel\(\{restoreFocus:false\}\)/);
-  assert.match(app, /function leaveConversation\(\)\{if\(isContactProfileOpen\(\)\)closeContactProfilePanel\(\{restoreFocus:false\}\)/);
+  assert.match(app, /function leaveConversation\(\)\{clearCallPreview\(\);if\(isContactProfileOpen\(\)\)closeContactProfilePanel\(\{restoreFocus:false\}\)/);
   assert.match(app, /const openContactDialog=\(\)=>\{if\(isContactProfileOpen\(\)\)closeContactProfilePanel\(\{restoreFocus:false\}\)/);
   assert.match(app, /requestsOpen'\)\.addEventListener\('click',\(\)=>\{if\(isContactProfileOpen\(\)\)closeContactProfilePanel\(\{restoreFocus:false\}\)/);
   assert.match(app, /function closeContactProfilePanel\(\{restoreFocus=true,clear=true\}=\{\}\)[\s\S]*?panel\.classList\.remove\('is-open'\)/);

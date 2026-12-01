@@ -41,13 +41,17 @@ test('web and security-page typography use the shared scales and floor', () => {
   assert.doesNotMatch(`${css}\n${securityJs}`, /--font-scale:1\.45|--font-scale:1\.8|\? 1\.45|\? 1\.8/);
 });
 
-test('nonfunctional call preflight and echo demo are retired from application code', () => {
+test('unrelated call preflight demos are retired and Android audio capture stays behind authenticated setup and OS permission', () => {
   const web = `${read('frontend/web/index.html')}\n${read('frontend/web/app.js')}\n${read('frontend/web/style.css')}`;
-  const android = `${read('apps/android/app/src/main/java/io/serein/chat/MainActivity.java')}\n${read('apps/android/app/src/main/AndroidManifest.xml')}`;
+  const android = `${read('apps/android/app/src/main/java/io/serein/chat/MainActivity.java')}\n${read('apps/android/app/src/main/AndroidManifest.xml')}\n${read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java')}\n${read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaSession.java')}`;
   const ios = `${read('apps/ios/SereinChat/SereinProductView.swift')}\n${read('apps/ios/SereinChat.xcodeproj/project.pbxproj')}`;
-  for (const source of [web, android, ios]) {
-    assert.doesNotMatch(source, /callPermissions|callDialog|SereinNativeCalls|CALL_PERMISSION|RECORD_AUDIO|NSMicrophoneUsageDescription|NSCameraUsageDescription/);
-  }
+  assert.doesNotMatch(web, /callPermissions|callDialog|SereinNativeCalls|CALL_PERMISSION/);
+  assert.doesNotMatch(read('apps/android/app/src/main/java/io/serein/chat/MainActivity.java'), /callPermissions|callDialog|SereinNativeCalls|CALL_PERMISSION/);
+  assert.match(android, /RECORD_AUDIO/);
+  assert.match(android, /onEndpointKeysConfirmed/);
+  assert.match(android, /checkSelfPermission/);
+  assert.doesNotMatch(android, /android\.permission\.CAMERA/);
+  assert.doesNotMatch(ios, /NSMicrophoneUsageDescription|NSCameraUsageDescription/);
   assert.doesNotMatch(read('frontend/web/security.js'), /call-permissions|permission_preflight/);
   assert.match(read('frontend/web/security.html'), /Calling<\/b><small>Not implemented/);
   for (const source of [read('Cargo.toml'), read('Cargo.lock'), read('.github/workflows/ci.yml'), read('scripts/check_versions.py'), read('scripts/sync_versions.py')]) {

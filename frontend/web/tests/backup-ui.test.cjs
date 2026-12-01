@@ -31,7 +31,7 @@ test('verified sign-in requires OTP before returning the account UUID to the cli
   const app = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
   assert.match(backend, /\/api\/v1\/auth\/verify-login/);
   assert.match(backend, /verification_login_response\s*\(\s*&email\s*,\s*message\s*,\s*delivery\s*\)/);
-  assert.match(backend, /struct VerifyLoginInput \{ identity: String, password: String, code: String/);
+  assert.match(backend, /struct\s+VerifyLoginInput\s*\{\s*identity:\s*String,\s*password:\s*String,\s*code:\s*String/);
   assert.match(backend, /email_verification_challenges SET expires_at=now\(\),resend_after=now\(\),attempt_count=5/);
   assert.match(app, /loginVerification\?['"]\/api\/v1\/auth\/verify-login/);
   assert.match(app, /password:\$\('accountPassword'\)\.value/);

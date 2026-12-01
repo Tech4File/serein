@@ -19,6 +19,14 @@ public final class SereinDeviceCryptoTest extends AndroidTestCase {
                 .put("x", "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY")
                 .put("y", "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU");
         assertNotNull(SereinDeviceCrypto.publicKey(generator));
+        byte[] sec1 = SereinDeviceCrypto.signingPublicSec1(generator);
+        byte[] expected = new byte[65];
+        expected[0] = 4;
+        System.arraycopy(android.util.Base64.decode(generator.getString("x"), android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING), 0, expected, 1, 32);
+        System.arraycopy(android.util.Base64.decode(generator.getString("y"), android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING), 0, expected, 33, 32);
+        assertTrue(java.util.Arrays.equals(expected, sec1));
+        assertTrue(java.util.Arrays.equals(java.security.MessageDigest.getInstance("SHA-256").digest(sec1), SereinDeviceCrypto.signingPublicFingerprint(generator)));
+        java.util.Arrays.fill(sec1, (byte) 0); java.util.Arrays.fill(expected, (byte) 0);
     }
 
     public void testOffCurveP256PointIsRejectedBeforeAgreement() throws Exception {

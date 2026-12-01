@@ -88,7 +88,7 @@ test('each frontend has explicit main request/approval/import controls and does 
   assert.match(android, /requestHistorySync\(/);
   assert.match(android, /cancelHistorySync\(/);
   assert.match(ios, /func sendHistorySync\(/);
-  assert.match(fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinProductView.swift'), 'utf8'), /confirmationDialog\("Send local history to this child\?/);
+  assert.match(fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinProductView.swift'), 'utf8'), /sereinModal\(isPresented: Binding\(get: \{ historySyncPendingRequest != nil \}/);
   assert.match(ios, /func receiveHistorySync\(/);
   assert.match(ios, /func requestHistorySync\(/);
 });

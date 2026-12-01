@@ -9,9 +9,11 @@ description = "First-party shared Serein validation and protocol primitives"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
+serein-quic-core = { path = "../serein-quic-core" }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 hkdf = "0.13"
 hmac = "0.13"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 sha2 = "0.11"
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 zeroize = "1.8"

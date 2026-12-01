@@ -1,0 +1,166 @@
+/* Browser server-identity bootstrap and monotonic pin store. HTTPS is authenticated by the browser. */
+(() => {
+  'use strict';
+  const DB_NAME = 'serein-server-identity-v1';
+  const STORE = 'pins';
+  const encoder = new TextEncoder();
+  const b64url = bytes => {
+    let binary = '';
+    for (const value of bytes) binary += String.fromCharCode(value);
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  };
+  function decodeB64url(value, limit) {
+    if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value) || value.length > limit * 2) throw new Error('Server identity response encoding is invalid.');
+    const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+    const bytes = Uint8Array.from(atob(base64 + '='.repeat((4 - base64.length % 4) % 4)), c => c.charCodeAt(0));
+    if (bytes.length > limit || b64url(bytes) !== value) throw new Error('Server identity response encoding is not canonical.');
+    return bytes;
+  }
+  function openDb() {
+    if (!globalThis.indexedDB || !globalThis.crypto?.subtle) throw new Error('Secure browser storage is unavailable; server identity cannot be pinned.');
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open(DB_NAME, 1);
+      request.onupgradeneeded = () => { if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE); };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(new Error('Could not open protected server identity storage.'));
+      request.onblocked = () => reject(new Error('Server identity storage is busy in another tab.'));
+    });
+  }
+  async function read(db, key) {
+    return new Promise((resolve, reject) => {
+      const request = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(new Error('Could not read protected server identity storage.'));
+    });
+  }
+  async function write(db, key, value) {
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE, 'readwrite');
+      transaction.objectStore(STORE).put(value, key);
+      transaction.oncomplete = resolve;
+      transaction.onerror = transaction.onabort = () => reject(new Error('Could not update protected server identity storage.'));
+    });
+  }
+  async function getKey(db) {
+    let key = await read(db, 'nonextractable-aes-key-v1');
+    if (key) return key;
+    const generated = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    try {
+      await new Promise((resolve, reject) => {
+        const transaction = db.transaction(STORE, 'readwrite');
+        transaction.objectStore(STORE).add(generated, 'nonextractable-aes-key-v1');
+        transaction.oncomplete = resolve;
+        transaction.onerror = transaction.onabort = () => reject(new Error('Server identity key initialization raced another tab.'));
+      });
+      return generated;
+    } catch {
+      key = await read(db, 'nonextractable-aes-key-v1');
+      if (key) return key;
+      throw new Error('Could not initialize protected server identity storage.');
+    }
+  }
+  async function readPin(db, key, origin) {
+    const record = await read(db, `pin:${origin}`);
+    if (!record) return null;
+    try {
+      return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: record.iv, additionalData: encoder.encode(origin), tagLength: 128 }, key, record.ciphertext));
+    } catch { throw new Error('Stored server identity pin failed authentication; refusing to reset trust.'); }
+  }
+  async function savePin(db, key, origin, pin) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: encoder.encode(origin), tagLength: 128 }, key, pin);
+    await write(db, `pin:${origin}`, { iv, ciphertext });
+  }
+  async function pinsForServer(db, key, serverId) {
+    const names = await new Promise((resolve, reject) => {
+      const request = db.transaction(STORE, 'readonly').objectStore(STORE).getAllKeys();
+      request.onsuccess = () => resolve(request.result.filter(name => typeof name === 'string' && name.startsWith('pin:')));
+      request.onerror = () => reject(new Error('Could not enumerate protected server identity pins.'));
+    });
+    const matches = [];
+    for (const name of names) {
+      const origin = name.slice(4), pin = await readPin(db, key, origin);
+      if (pin && pin.length === 94 && pin[0] === 0x53 && pin[1] === 0x52 && pin[2] === 0x49 && pin[3] === 0x50 && pin[4] === 1 && pin.slice(5, 21).every((b, i) => b === serverId[i])) matches.push({ pin, generation: new DataView(pin.buffer, pin.byteOffset, pin.byteLength).getBigUint64(21, false) });
+    }
+    matches.sort((a, b) => a.generation > b.generation ? -1 : a.generation < b.generation ? 1 : 0);
+    return matches[0]?.pin || null;
+  }
+  async function requestJson(url, method, body) {
+    const response = await fetch(url, { method, cache: 'no-store', credentials: 'omit', redirect: 'error', headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const declared = Number(response.headers.get('Content-Length') || 0);
+    if (declared > 4096) throw new Error('Server identity response exceeds its size limit.');
+    let raw;
+    if (response.body?.getReader) {
+      const reader = response.body.getReader(), chunks = []; let size = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > 4096) { await reader.cancel(); throw new Error('Server identity response exceeds its size limit.'); }
+          chunks.push(value);
+        }
+      } finally { reader.releaseLock(); }
+      raw = new Uint8Array(size); let offset = 0;
+      for (const chunk of chunks) { raw.set(chunk, offset); offset += chunk.length; }
+    } else {
+      raw = new Uint8Array(await response.arrayBuffer());
+      if (raw.length > 4096) throw new Error('Server identity response exceeds its size limit.');
+    }
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(raw); } catch { throw new Error('Server identity response is not valid UTF-8.'); }
+    let value;
+    try { value = JSON.parse(text); } catch { throw new Error(`Server identity endpoint returned invalid JSON (HTTP ${response.status}).`); }
+    if (!response.ok || !value || typeof value !== 'object') throw new Error(`Server identity endpoint failed (HTTP ${response.status}).`);
+    return value;
+  }
+  const verifiedAt = new Map();
+  const inFlight = new Map();
+  async function verifyOrigin(origin) {
+    const cached = verifiedAt.get(origin);
+    if (cached && Date.now() - cached < 30_000) return Object.freeze({ cached: true });
+    if (inFlight.has(origin)) return inFlight.get(origin);
+    const task = verifyOriginFresh(origin);
+    inFlight.set(origin, task);
+    try { return await task; }
+    finally { if (inFlight.get(origin) === task) inFlight.delete(origin); }
+  }
+  async function verifyOriginFresh(origin) {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:' || parsed.origin !== origin) throw new Error('Server identity bootstrap requires a platform-validated HTTPS origin.');
+    await globalThis.SereinCore.ready;
+    if (!globalThis.SereinCore.wasmActive) throw new Error('Shared server identity verifier is unavailable.');
+    const endpoint = new URL('/.well-known/serein/server-identity', origin);
+    const document = await requestJson(endpoint, 'GET');
+    const certificate = decodeB64url(document.certificate, 232);
+    if (certificate.length < 160 || certificate[0] !== 0x53 || certificate[1] !== 0x52 || certificate[2] !== 0x49 || certificate[3] !== 0x44 || certificate[4] !== 1) throw new Error('Server identity certificate is malformed.');
+    const db = await openDb();
+    try {
+      const key = await getKey(db);
+      const originPin = await readPin(db, key, origin);
+      const currentPin = originPin || await pinsForServer(db, key, certificate.slice(5, 21));
+      const pin = currentPin ? await SereinCore.serverIdentityUpdate(certificate, currentPin) : await SereinCore.serverIdentityBootstrap(certificate);
+      const challenge = crypto.getRandomValues(new Uint8Array(32));
+      const proof = await requestJson(endpoint, 'POST', { challenge: b64url(challenge) });
+      if (proof.server_id !== document.server_id || proof.challenge !== b64url(challenge)) throw new Error('Server identity proof is bound to a different server or challenge.');
+      const signature = decodeB64url(proof.signature, 72);
+      await SereinCore.serverIdentityVerifyProof(certificate, challenge, signature);
+      await savePin(db, key, origin, pin);
+      verifiedAt.set(origin, Date.now());
+      return Object.freeze({
+        serverId: document.server_id,
+        generation: new DataView(pin.buffer, pin.byteOffset, pin.byteLength).getBigUint64(21, false).toString(),
+        certificateB64: b64url(certificate),
+        pinB64: b64url(pin),
+        proofChallengeB64: b64url(challenge),
+        proofSignatureB64: b64url(signature),
+      });
+    } finally { db.close(); }
+  }
+  async function createNativeCallIdentityHandoff(origin) {
+    if (typeof origin !== 'string' || new URL(origin).origin !== origin)
+      throw new Error('Native call identity handoff requires an exact server origin.');
+    return verifyOriginFresh(origin);
+  }
+  globalThis.SereinServerIdentity = Object.freeze({ verifyOrigin, createNativeCallIdentityHandoff });
+})();

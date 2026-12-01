@@ -51,11 +51,10 @@ test('full timeline rerenders preserve the first visible message anchor instead 
   assert.doesNotMatch(render, /oldHeight|Math\.max\(0,list\.scrollHeight-oldHeight\)/);
 });
 
-test('deletion-sync 503 logs sanitized SQLx cause server-side and preserves generic client response', () => {
+test('deletion-sync 503 logs useful SQL diagnostics server-side and preserves a generic client response', () => {
   const handler = backend.slice(backend.indexOf('async fn list_message_deletions('), backend.indexOf('async fn list_messages('));
   assert.match(handler, /warn!\(error=%error,"message deletion sync query failed"\)/);
   assert.match(handler, /api_error\(StatusCode::SERVICE_UNAVAILABLE,"message deletion sync unavailable"\)/);
-  const warning = handler.slice(handler.indexOf('warn!'), handler.indexOf('return api_error(StatusCode::SERVICE_UNAVAILABLE', handler.indexOf('warn!')));
-  assert.match(warning, /warn!\(error=%error,"message deletion sync query failed"\)/);
+  const warning = handler.slice(handler.indexOf('warn!'), handler.indexOf('return api_error(StatusCode::SERVICE_UNAVAILABLE'));
   assert.doesNotMatch(warning, /ctx\.user_id|after|query\.after_id/);
 });

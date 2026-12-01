@@ -51,8 +51,10 @@ test('web and native sign-in make server connection an obvious bordered control'
 test('contact-profile header aligns navigation and title, with modern SVG action buttons and restrained palette', () => {
   assert.match(html, /id="profileBack"[^>]*aria-label="Back to conversation"[\s\S]*?<svg/);
   assert.match(html, /id="profileClose"[^>]*aria-label="Close contact profile"[\s\S]*?<svg/);
-  assert.match(html, /id="profileAudio" class="profile-action"[^>]*disabled[\s\S]*?<svg/);
-  assert.match(html, /id="profileVideo" class="profile-action"[^>]*disabled[\s\S]*?<svg/);
+  assert.match(html, /id="profileAudio" class="profile-action"[^>]*aria-label="Test audio call readiness"[\s\S]*?<svg/);
+  assert.match(html, /id="profileVideo" class="profile-action"[^>]*aria-label="Test video call readiness"[\s\S]*?<svg/);
+  assert.match(html, /id="callReadinessDialog"[\s\S]*?CALL PREVIEW · NOT CONNECTED[\s\S]*?Browser audio is an opt-in test path[\s\S]*?QUIC\/MOQT/);
+  assert.match(html, /id="callPreviewAudio"[^>]*aria-pressed="true"[\s\S]*?id="callPreviewVideo"[^>]*aria-pressed="false"/);
   assert.match(css, /\.profile-screen-head\s*\{\s*display:\s*flex;\s*flex: 0 0 auto;\s*flex-direction:\s*row/);
   assert.match(css, /\.profile-quick-actions\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(3/);
   assert.match(css, /\.profile-action-icon svg\s*\{[^}]*stroke:/);
@@ -113,8 +115,8 @@ test('native profile and media surfaces use shared chips, full-screen presentati
   assert.match(androidUi, /static Button iconButton\(/);
   assert.match(androidUi, /static View lockIconButton\(/);
   assert.match(androidUi, /static Button chip\(/);
-  assert.match(androidUi, /showStyledDialog\(AlertDialog dialog,boolean destructive\)/);
-  assert.match(androidUi, /SereinTokens\.DIALOG_RADIUS_DP/);
+  assert.match(androidUi, /showStyledDialog\(SereinAlertDialog dialog, boolean destructive\)/);
+  assert.match(androidUi + read('apps/android/app/src/main/java/io/serein/chat/SereinAlertDialog.java'), /SereinTokens\.DIALOG_RADIUS_DP/);
   assert.match(androidConversation, /SereinUi\.showStyledDialog\(confirm,true\)/);
   assert.match(androidConversation, /private void showContactProfile\(\)/);
   assert.match(androidConversation, /profile\.getWindow\(\)\.setLayout\(-1,-1\)/);
@@ -123,9 +125,11 @@ test('native profile and media surfaces use shared chips, full-screen presentati
   assert.match(androidConversation, /R\.drawable\.ic_nav_close_24/);
   assert.match(androidConversation, /R\.drawable\.ic_action_message_24/);
   assert.match(androidConversation, /R\.drawable\.ic_action_phone_24/);
-  assert.match(iosProduct, /profileAction\("Audio", systemImage: "phone\.fill", enabled: false\)/);
-  assert.match(iosProduct, /profileAction\("Video", systemImage: "video\.fill", enabled: false\)/);
+  assert.match(iosProduct, /profileAction\("Audio call unavailable", systemImage: "phone\.fill", enabled: false\)/);
+  assert.match(iosProduct, /profileAction\("Video call unavailable", systemImage: "video\.fill", enabled: false\)/);
+  assert.doesNotMatch(iosProduct, /SereinCallReadinessView|CALL PREVIEW|minimizedCallPreview/);
+  assert.match(iosProduct, /authenticated QUIC\/MOQT client is not integrated on iOS/);
   assert.match(iosDesign, /struct SereinChip: View/);
   assert.match(iosProduct, /\.fullScreenCover\(isPresented: \$showProfile\)/);
-  assert.match(iosProduct, /\.confirmationDialog\("Block @\\\(contact\.username\)/);
+  assert.match(iosProduct, /\.sereinModal\(isPresented: \$showBlockConfirmation, title: "Block @\\\(contact\.username\)/);
 });

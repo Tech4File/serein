@@ -30,6 +30,7 @@ enum SereinTokens {
     static let profilePanelMinWidth: CGFloat = 320.0
     static let profilePanelMaxWidth: CGFloat = 440.0
     static let dialogRadius: CGFloat = 20.0
+    static let modalMaxWidth: CGFloat = 520.0
     static let motionDurationMs: Double = 240.0
     static let loadingCurtainDurationMs: Double = 540.0
 }

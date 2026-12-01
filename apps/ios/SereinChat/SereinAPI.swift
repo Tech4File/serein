@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 import Combine
 import UserNotifications
+import Security
 
 struct SereinUser: Decodable, Identifiable {
     let id: String
@@ -31,7 +32,13 @@ struct SereinContact: Decodable, Identifiable {
     let connected_at: String?
     let deleted: Bool?
     let deleted_at: String?
+    var blocked: Bool?
+    var history_only: Bool?
     var isDeleted: Bool { deleted == true }
+    var isReadOnly: Bool { isDeleted || blocked == true || history_only == true }
+    init(user_id:String,username:String,display_name:String,email_verified:Bool=false,online:Bool=false,presence_visible:Bool?=false,last_seen_at:String?=nil,devices:[SereinDevice]=[],connected_at:String?=nil,deleted:Bool?=nil,deleted_at:String?=nil,blocked:Bool?=nil,history_only:Bool?=nil) {
+        self.user_id=user_id;self.username=username;self.display_name=display_name;self.email_verified=email_verified;self.online=online;self.presence_visible=presence_visible;self.last_seen_at=last_seen_at;self.devices=devices;self.connected_at=connected_at;self.deleted=deleted;self.deleted_at=deleted_at;self.blocked=blocked;self.history_only=history_only
+    }
 }
 struct SereinContactRequest: Decodable, Identifiable {
     let id: String
@@ -69,6 +76,40 @@ private struct SereinRefreshResponse: Sendable { let data: Data?; let error: Str
 private final class SereinNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+}
+
+private enum SereinServerIdentityStore {
+    private static let service = "io.serein.chat.server-identity.v1"
+    static func load(origin: String) throws -> Data? {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: origin, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data, data.count == 94 else { throw NSError(domain: "SereinServerIdentity", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "Stored server identity pin is unavailable or malformed."]) }
+        return data
+    }
+    static func all() throws -> [(String, Data)] {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecReturnAttributes as String: true, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else { throw NSError(domain: "SereinServerIdentity", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "Could not enumerate protected server identity pins."]) }
+        return try items.map { item in
+            guard let origin = item[kSecAttrAccount as String] as? String, let pin = item[kSecValueData as String] as? Data, pin.count == 94 else { throw NSError(domain: "SereinServerIdentity", code: 2, userInfo: [NSLocalizedDescriptionKey: "A stored server identity pin is malformed."]) }
+            return (origin, pin)
+        }
+    }
+    static func save(origin: String, pin: Data) throws {
+        guard pin.count == 94 else { throw NSError(domain: "SereinServerIdentity", code: 3, userInfo: [NSLocalizedDescriptionKey: "Server identity pin length is invalid."]) }
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: origin]
+        let attributes: [String: Any] = [kSecValueData as String: pin]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = query; attributes.forEach { item[$0.key] = $0.value }; item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let inserted = SecItemAdd(item as CFDictionary, nil)
+            guard inserted == errSecSuccess else { throw NSError(domain: "SereinServerIdentity", code: Int(inserted), userInfo: [NSLocalizedDescriptionKey: "Could not store protected server identity pin."]) }
+        } else if status != errSecSuccess { throw NSError(domain: "SereinServerIdentity", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "Could not update protected server identity pin."]) }
     }
 }
 
@@ -114,6 +155,7 @@ private final class SereinNotificationDelegate: NSObject, UNUserNotificationCent
     }
     private let session: URLSession
     private let defaults = UserDefaults.standard
+    private var verifiedServerIdentityAt: [String: Date] = [:]
     var signedIn: Bool { user != nil }
 
     init() {
@@ -147,9 +189,60 @@ private final class SereinNotificationDelegate: NSObject, UNUserNotificationCent
         if let port = components.port { origin += ":\(port)" }
         return origin
     }
+    private func verifyServerIdentity(_ origin: String) async throws {
+        if let verified = verifiedServerIdentityAt[origin], Date().timeIntervalSince(verified) < 30 { return }
+        guard let root = URL(string: origin), root.scheme?.lowercased() == "https" else { throw NSError(domain: "SereinServerIdentity", code: 1, userInfo: [NSLocalizedDescriptionKey: "First-contact server identity requires platform-validated HTTPS."]) }
+        var configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false; configuration.urlCredentialStorage = nil
+        let identitySession = URLSession(configuration: configuration, delegate: SereinNoRedirectDelegate(), delegateQueue: nil)
+        defer { identitySession.finishTasksAndInvalidate() }
+        func exchange(_ method: String, _ body: [String: Any]? = nil) async throws -> [String: Any] {
+            let url = URL(string: "/.well-known/serein/server-identity", relativeTo: root)!
+            var request = URLRequest(url: url); request.httpMethod = method; request.timeoutInterval = 10; request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("application/json", forHTTPHeaderField: "Accept"); request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+            if let body { request.setValue("application/json", forHTTPHeaderField: "Content-Type"); request.httpBody = try JSONSerialization.data(withJSONObject: body) }
+            let (data, response) = try await identitySession.data(for: request)
+            guard data.count <= 4096, let http = response as? HTTPURLResponse, http.statusCode == 200, let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw NSError(domain: "SereinServerIdentity", code: 2, userInfo: [NSLocalizedDescriptionKey: "Server identity endpoint returned an invalid response."]) }
+            return object
+        }
+        func decodeCanonical(_ value: String, maximum: Int) throws -> Data {
+            guard !value.isEmpty, value.count <= maximum * 2, value.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else { throw NSError(domain: "SereinServerIdentity", code: 3, userInfo: [NSLocalizedDescriptionKey: "Server identity response encoding is invalid."]) }
+            let standard = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            guard let bytes = Data(base64Encoded: standard + String(repeating: "=", count: (4 - standard.count % 4) % 4)), bytes.count <= maximum,
+                  bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") == value else { throw NSError(domain: "SereinServerIdentity", code: 4, userInfo: [NSLocalizedDescriptionKey: "Server identity response encoding is not canonical."]) }
+            return bytes
+        }
+        let document = try await exchange("GET")
+        guard let certificateText = document["certificate"] as? String else { throw NSError(domain: "SereinServerIdentity", code: 5, userInfo: [NSLocalizedDescriptionKey: "Server identity certificate is missing."]) }
+        let certificate = try decodeCanonical(certificateText, maximum: 232)
+        guard (160...232).contains(certificate.count), Array(certificate.prefix(5)) == [0x53, 0x52, 0x49, 0x44, 1] else { throw NSError(domain: "SereinServerIdentity", code: 6, userInfo: [NSLocalizedDescriptionKey: "Server identity certificate is malformed."]) }
+        let idBytes = Array(certificate[5..<21])
+        let serverID = UUID(uuid: (idBytes[0],idBytes[1],idBytes[2],idBytes[3],idBytes[4],idBytes[5],idBytes[6],idBytes[7],idBytes[8],idBytes[9],idBytes[10],idBytes[11],idBytes[12],idBytes[13],idBytes[14],idBytes[15])).uuidString.lowercased()
+        guard (document["server_id"] as? String)?.lowercased() == serverID else { throw NSError(domain: "SereinServerIdentity", code: 7, userInfo: [NSLocalizedDescriptionKey: "Server ID does not match its identity certificate."]) }
+        var currentPin = try SereinServerIdentityStore.load(origin: origin)
+        if currentPin == nil {
+            var bestGeneration: UInt64 = 0
+            for (_, pin) in try SereinServerIdentityStore.all() where pin.count == 94 && Array(pin[5..<21]) == idBytes && Array(pin.prefix(5)) == [0x53,0x52,0x49,0x50,1] {
+                let generation = pin[21..<29].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                if currentPin == nil || generation > bestGeneration { currentPin = pin; bestGeneration = generation }
+            }
+        }
+        let pin = try currentPin.map { try SereinCoreBridge.updateServerIdentity(certificate: certificate, currentPin: $0) } ?? SereinCoreBridge.bootstrapServerIdentity(certificate: certificate)
+        var challenge = Data(count: 32)
+        guard challenge.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }) == errSecSuccess else { throw NSError(domain: "SereinServerIdentity", code: 8, userInfo: [NSLocalizedDescriptionKey: "Could not create a fresh server identity challenge."]) }
+        let challengeText = challenge.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let proof = try await exchange("POST", ["challenge": challengeText])
+        guard proof["server_id"] as? String == document["server_id"] as? String, proof["challenge"] as? String == challengeText,
+              let signatureText = proof["signature"] as? String else { throw NSError(domain: "SereinServerIdentity", code: 9, userInfo: [NSLocalizedDescriptionKey: "Server identity proof is bound to the wrong server or challenge."]) }
+        let signature = try decodeCanonical(signatureText, maximum: 72)
+        guard try SereinCoreBridge.verifyServerIdentityProof(certificate: certificate, challenge: challenge, signature: signature) else { throw NSError(domain: "SereinServerIdentity", code: 10, userInfo: [NSLocalizedDescriptionKey: "Server identity challenge proof is invalid."]) }
+        try SereinServerIdentityStore.save(origin: origin, pin: pin)
+        verifiedServerIdentityAt[origin] = Date()
+    }
+
     func setServerOrigin(_ value: String) throws {
         let normalized = try normalizedServerOrigin(value)
-        if apiBase != normalized { cancelVerification() }
+        if apiBase != normalized { cancelVerification(); verifiedServerIdentityAt.removeValue(forKey: normalized) }
         apiBase = normalized
     }
     func testServerConnection(_ value: String) async -> Bool {
@@ -168,20 +261,129 @@ private final class SereinNotificationDelegate: NSObject, UNUserNotificationCent
             let (data, response) = try await probeSession.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 503,
                   let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let healthStatus = object["status"] as? String, ["ready", "degraded"].contains(healthStatus),
-                  let raw = object["components"] as? [String: Any] else {
+                  let healthStatus = object["status"] as? String, let service = object["service"] as? String, service == "Serein",
+                  let raw = object["components"] as? [String: Any],
+                  let api = raw["api"] as? String, api == "ready",
+                  let database = raw["database"] as? String, ["ready", "unavailable"].contains(database),
+                  let frontend = raw["frontend"] as? String, ["available", "unavailable"].contains(frontend),
+                  let email = raw["email_delivery"] as? String, ["configured", "disabled"].contains(email) else {
                 connectionStatus = "Could not confirm server health"; connectionDetails = "The server returned an unexpected health response."; return false
             }
-            func safe(_ key: String) -> String { let value = raw[key] as? String ?? "unknown"; return ["ready", "ok", "available", "unavailable", "degraded", "disabled", "configured", "not_configured", "unknown"].contains(value) ? value : "unknown" }
-            let ready = healthStatus == "ready" && http.statusCode == 200
-                connectionTestedOrigin = origin
-            connectionStatus = ready ? "Connected · ready" : "Reachable · degraded"
-            connectionDetails = "API: \(safe("api")) · Database: \(safe("database")) · Web: \(safe("frontend")) · Email: \(safe("email_delivery"))"
+            let ready = database == "ready" && frontend == "available"
+            let consistent = ready ? healthStatus == "ready" && http.statusCode == 200 : healthStatus == "degraded" && http.statusCode == 503
+            guard consistent else { connectionStatus = "Could not confirm server health"; connectionDetails = "The server returned inconsistent readiness information."; return false }
+            try await verifyServerIdentity(origin)
+            connectionTestedOrigin = origin
+            connectionStatus = ready ? "Server ready · sign-in not tested" : "Reachable · degraded"
+            connectionDetails = "API: \(api) · Database: \(database) · Web: \(frontend) · Email: \(email)"
             return true
         } catch {
-            connectionStatus = "Not connected"; connectionDetails = "Could not reach the server over HTTPS."; return false
+            connectionStatus = "Not connected"; connectionDetails = "Server identity validation failed: \(error.localizedDescription)"; return false
         }
     }
+    /// Creates a short-lived, origin-bound QUIC/MOQT client configuration only after
+    /// the HTTPS API request and pinned Serein server-identity proof both succeed.
+    /// The caller must pass the returned bytes to SereinCallNativeTransport on a worker.
+    func quicCallClientConfig() async throws -> Data {
+        guard let device = currentDevice, UUID(uuidString: device.id) != nil else {
+            throw NSError(domain: "SereinCallTransport", code: 1, userInfo: [NSLocalizedDescriptionKey: "A signed-in device is required for QUIC calling."])
+        }
+        let ticketData = try await request("/api/v1/quic/session-ticket", method: "POST", values: [:])
+        guard let ticket = try JSONSerialization.jsonObject(with: ticketData) as? [String: Any],
+              (ticket["device_id"] as? String)?.lowercased() == device.id.lowercased(),
+              let expires = ticket["expires_in_seconds"] as? Int, (1...30).contains(expires),
+              let sessionTicket = ticket["ticket"] as? String,
+              sessionTicket.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil,
+              let port = ticket["quic_port"] as? Int, (1...65535).contains(port) else {
+            throw NSError(domain: "SereinCallTransport", code: 2, userInfo: [NSLocalizedDescriptionKey: "The QUIC session ticket is invalid or is not bound to this device."])
+        }
+        let origin = try normalizedServerOrigin(apiBase)
+        guard let root = URL(string: origin), root.scheme?.lowercased() == "https" else {
+            throw NSError(domain: "SereinCallTransport", code: 3, userInfo: [NSLocalizedDescriptionKey: "QUIC calling requires the selected HTTPS server origin."])
+        }
+        guard var pin = try SereinServerIdentityStore.load(origin: origin), pin.count == 94 else {
+            throw NSError(domain: "SereinCallTransport", code: 4, userInfo: [NSLocalizedDescriptionKey: "The server identity has not been pinned for this origin."])
+        }
+        var configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false; configuration.urlCredentialStorage = nil
+        let identitySession = URLSession(configuration: configuration, delegate: SereinNoRedirectDelegate(), delegateQueue: nil)
+        defer { identitySession.finishTasksAndInvalidate() }
+        func exchange(_ method: String, _ values: [String: Any]? = nil) async throws -> [String: Any] {
+            let url = URL(string: "/.well-known/serein/server-identity", relativeTo: root)!
+            var request = URLRequest(url: url); request.httpMethod = method; request.timeoutInterval = 10
+            request.cachePolicy = .reloadIgnoringLocalCacheData; request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+            if let values { request.setValue("application/json", forHTTPHeaderField: "Content-Type"); request.httpBody = try JSONSerialization.data(withJSONObject: values) }
+            let (data, response) = try await identitySession.data(for: request)
+            guard data.count <= 4096, let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let document = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw NSError(domain: "SereinCallTransport", code: 5, userInfo: [NSLocalizedDescriptionKey: "The QUIC server identity response is invalid."])
+            }
+            return document
+        }
+        func decodeCanonical(_ value: String, maximum: Int) throws -> Data {
+            guard !value.isEmpty, value.count <= maximum * 2,
+                  value.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else {
+                throw NSError(domain: "SereinCallTransport", code: 6, userInfo: [NSLocalizedDescriptionKey: "Server identity encoding is malformed."])
+            }
+            let standard = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            guard let bytes = Data(base64Encoded: standard + String(repeating: "=", count: (4 - standard.count % 4) % 4)),
+                  bytes.count <= maximum,
+                  bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") == value else {
+                throw NSError(domain: "SereinCallTransport", code: 7, userInfo: [NSLocalizedDescriptionKey: "Server identity encoding is not canonical."])
+            }
+            return bytes
+        }
+        let document = try await exchange("GET")
+        guard let certificateText = document["certificate"] as? String else {
+            throw NSError(domain: "SereinCallTransport", code: 8, userInfo: [NSLocalizedDescriptionKey: "The pinned server identity certificate is missing."])
+        }
+        var certificate = try decodeCanonical(certificateText, maximum: 232)
+        defer { certificate.resetBytes(in: 0..<certificate.count); pin.resetBytes(in: 0..<pin.count) }
+        guard (160...232).contains(certificate.count), Array(certificate.prefix(5)) == [0x53, 0x52, 0x49, 0x44, 1] else {
+            throw NSError(domain: "SereinCallTransport", code: 9, userInfo: [NSLocalizedDescriptionKey: "The pinned server identity certificate is malformed."])
+        }
+        let idBytes = Array(certificate[5..<21])
+        let serverID = UUID(uuid: (idBytes[0],idBytes[1],idBytes[2],idBytes[3],idBytes[4],idBytes[5],idBytes[6],idBytes[7],idBytes[8],idBytes[9],idBytes[10],idBytes[11],idBytes[12],idBytes[13],idBytes[14],idBytes[15])).uuidString.lowercased()
+        guard (document["server_id"] as? String)?.lowercased() == serverID else {
+            throw NSError(domain: "SereinCallTransport", code: 10, userInfo: [NSLocalizedDescriptionKey: "Server ID does not match its pinned identity certificate."])
+        }
+        pin = try SereinCoreBridge.updateServerIdentity(certificate: certificate, currentPin: pin)
+        var challenge = Data(count: 32)
+        guard challenge.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }) == errSecSuccess else {
+            throw NSError(domain: "SereinCallTransport", code: 11, userInfo: [NSLocalizedDescriptionKey: "Could not create a fresh server identity challenge."])
+        }
+        defer { challenge.resetBytes(in: 0..<challenge.count) }
+        let challengeText = challenge.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let proof = try await exchange("POST", ["challenge": challengeText])
+        guard proof["server_id"] as? String == document["server_id"] as? String,
+              proof["challenge"] as? String == challengeText,
+              let signatureText = proof["signature"] as? String else {
+            throw NSError(domain: "SereinCallTransport", code: 12, userInfo: [NSLocalizedDescriptionKey: "Fresh server identity proof is bound to the wrong challenge or server."])
+        }
+        var signature = try decodeCanonical(signatureText, maximum: 72)
+        defer { signature.resetBytes(in: 0..<signature.count) }
+        guard try SereinCoreBridge.verifyServerIdentityProof(certificate: certificate, challenge: challenge, signature: signature) else {
+            throw NSError(domain: "SereinCallTransport", code: 13, userInfo: [NSLocalizedDescriptionKey: "Fresh server identity proof is invalid."])
+        }
+        try SereinServerIdentityStore.save(origin: origin, pin: pin)
+        var destinationCID = Data(count: 12), localCID = Data(count: 12)
+        guard destinationCID.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 12, $0.baseAddress!) }) == errSecSuccess,
+              localCID.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 12, $0.baseAddress!) }) == errSecSuccess else {
+            throw NSError(domain: "SereinCallTransport", code: 14, userInfo: [NSLocalizedDescriptionKey: "Could not create fresh QUIC connection IDs."])
+        }
+        defer { destinationCID.resetBytes(in: 0..<destinationCID.count); localCID.resetBytes(in: 0..<localCID.count) }
+        func base64URL(_ bytes: Data) -> String { bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") }
+        let values: [String: Any] = [
+            "version": 1, "origin": origin, "quic_port": port, "device_id": device.id.lowercased(),
+            "session_token": sessionTicket, "identity_certificate_b64": certificateText,
+            "identity_pin_b64": base64URL(pin), "identity_proof_challenge_b64": challengeText,
+            "identity_proof_signature_b64": signatureText,
+            "initial_destination_cid_b64": base64URL(destinationCID), "local_cid_b64": base64URL(localCID), "timeout_ms": 10000
+        ]
+        return try JSONSerialization.data(withJSONObject: values, options: [.sortedKeys])
+    }
+
     func signIn(identity: String, password: String) async {
         let normalizedIdentity = identity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         pendingLoginIdentity = normalizedIdentity
@@ -532,12 +734,16 @@ private final class SereinNotificationDelegate: NSObject, UNUserNotificationCent
         catch { errorMessage = error.localizedDescription }
     }
     func block(_ contact: SereinContact) async {
+        if let user { do { let local=SereinLocalStore(accountID:user.id); try local.setMetadata(["user_id":contact.user_id,"username":contact.username,"display_name":contact.display_name,"blocked":true,"history_only":true],for:"blocked-chat:\(contact.user_id)") } catch { errorMessage="The local saved-chat label could not be stored: \(error.localizedDescription)";return } }
         do { _ = try await request("/api/v1/blocks/\(contact.user_id)", method: "PUT", values: [:]); await refreshAccountData() }
         catch { errorMessage = error.localizedDescription }
     }
     func unblock(_ blocked: SereinBlock) async {
-        do { _ = try await request("/api/v1/blocks/\(blocked.user_id)", method: "DELETE"); await refreshAccountData() }
-        catch { errorMessage = error.localizedDescription }
+        do {
+            _ = try await request("/api/v1/blocks/\(blocked.user_id)", method: "DELETE")
+            if let user,let local=try? SereinLocalStore(accountID:user.id),var saved=local.metadata("blocked-chat:\(blocked.user_id)"),let _ = saved["user_id"] { saved["blocked"]=false;saved["history_only"]=true;try? local.setMetadata(saved,for:"blocked-chat:\(blocked.user_id)") }
+            await refreshAccountData()
+        } catch { errorMessage = error.localizedDescription }
     }
     func removeContact(_ contact: SereinContact) async {
         do { _ = try await request("/api/v1/contacts/\(contact.user_id)", method: "DELETE"); await refreshAccountData() }
@@ -620,6 +826,7 @@ user = nil; currentDevice = nil; contacts = []; contactRequests = []; blocks = [
         guard let root = URL(string: base), root.scheme?.lowercased() == "https", root.host != nil, root.user == nil, root.password == nil, root.query == nil, root.fragment == nil, let url = URL(string: path, relativeTo: root) else {
             throw NSError(domain: "SereinAPI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Enter a valid HTTPS API URL."])
         }
+        try await verifyServerIdentity(normalizedServerOrigin(apiBase))
         var request = URLRequest(url: url); request.httpMethod = method
         request.timeoutInterval = 20; request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let values { request.setValue("application/json", forHTTPHeaderField: "Content-Type"); request.httpBody = try JSONSerialization.data(withJSONObject: values) }

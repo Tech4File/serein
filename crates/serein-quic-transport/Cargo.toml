@@ -1,0 +1,15 @@
+[package]
+name = "serein-quic-transport"
+version.workspace = true
+edition = "2021"
+rust-version = "1.94"
+
+[dependencies]
+serein-core = { path = "../serein-core" }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls-platform-verifier = "0.7.1"
+
+[dev-dependencies]
+base64 = "0.22"
+p256 = { version = "0.13", features = ["ecdsa"] }
+tokio = { version = "1", features = ["full"] }

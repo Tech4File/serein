@@ -32,8 +32,9 @@
     setPill('messaging', messagingOn ? 'Enabled · not live-validated' : 'Unavailable', messagingOn ? 'warn' : 'bad');
     const transferState = safeCapability(transfers.server_chunk_store);
     setPill('transfers', transferState === 'source_implemented_unverified' ? 'Source present · unverified' : 'Unavailable', transferState === 'source_implemented_unverified' ? 'warn' : 'bad');
+    const control = safeCapability(calls.control_plane);
     const transport = safeCapability(calls.quic_media_transport), signaling = safeCapability(calls.session_signaling);
-    if (transport === 'not_implemented' || signaling === 'not_implemented') setPill('calls', 'Not implemented', 'bad');
+    if (transport === 'not_implemented' || signaling === 'not_implemented' || control === 'not_implemented') setPill('calls', 'Not implemented · QUIC/MOQT required', 'bad');
     else if (transport === 'source_implemented_unverified' && signaling === 'source_implemented_unverified') setPill('calls', 'Source present · unverified', 'warn');
     else setPill('calls', 'Unknown');
     setPill('background', 'Not configured', 'warn');

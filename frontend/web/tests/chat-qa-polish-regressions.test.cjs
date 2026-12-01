@@ -35,11 +35,14 @@ test('visible-chat receipt polling is five seconds and coalesces overlapping req
   assert.match(app, /refreshOutgoingReceipts\(state\.selected\.id\)\.catch\(\(\)=>\{\}\);\},5000\)/);
 });
 
-test('5xx diagnostics log method, status, and a UUID-redacted path without query strings or request data', () => {
-  const diagnostics = backend.slice(backend.indexOf('fn safe_route_path('), backend.indexOf('fn api_error('));
-  assert.match(diagnostics, /Uuid::parse_str\(segment\)\.is_ok\(\)/);
-  assert.match(diagnostics, /request\.uri\(\)\.path\(\)/);
-  assert.match(diagnostics, /warn!\(method=%method, path=%path, status=%status\.as_u16\(\)/);
-  assert.doesNotMatch(diagnostics, /request\.uri\(\)\.query|request\.body\(|headers\(/);
+test('HTTP request tracing omits bodies while unrelated SQL diagnostics retain useful error detail', () => {
+  const diagnostics = backend.slice(backend.indexOf('async fn log_server_error_responses('), backend.indexOf('fn api_error('));
+  const tracingLayer = backend.slice(backend.indexOf('.layer(TraceLayer::new_for_http()'), backend.indexOf('.with_state(state)'));
+  assert.match(tracingLayer, /make_span_with\(\|request: &Request\|tracing::info_span!\("http_request",method=%request\.method\(\),version=\?request\.version\(\)\)\)/);
+  assert.match(diagnostics, /warn!\(method=%method, status=%status\.as_u16\(\)/);
+  assert.doesNotMatch(diagnostics, /request\.uri|request\.body|headers\(|path=/);
+  assert.doesNotMatch(backend, /warn!\(origin=%origin/);
+  assert.match(backend, /warn!\(error=%error,\"device session query failed\"\)/);
+  assert.doesNotMatch(backend, /safe_sql_error_class/);
   assert.match(backend, /middleware::from_fn\(log_server_error_responses\)/);
 });

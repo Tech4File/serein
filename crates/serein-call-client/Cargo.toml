@@ -1,0 +1,21 @@
+[package]
+name = "serein-call-client"
+version.workspace = true
+edition = "2021"
+rust-version = "1.94"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+serein-core = { path = "../serein-core" }
+serein-quic-transport = { path = "../serein-quic-transport" }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+zeroize = "1.8"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.4"
+rustls-platform-verifier = "0.7.1"

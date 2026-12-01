@@ -10,7 +10,7 @@ const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 test('VERSION is the sole editable product version; platform values are generated mirrors', () => {
   assert.match(read('Cargo.toml'), new RegExp(`^version = "${escapedVersion}"$`, 'm'));
-  for (const manifest of ['backend/Cargo.toml', 'crates/serein-core/Cargo.toml', 'crates/serein-moq-engine/Cargo.toml']) {
+  for (const manifest of ['backend/Cargo.toml', 'crates/serein-core/Cargo.toml', 'crates/serein-moq-engine/Cargo.toml', 'crates/serein-quic-core/Cargo.toml']) {
     assert.match(read(manifest), /^version\.workspace = true$/m);
   }
   assert.match(read('frontend/web/config.js'), new RegExp(`version: "${escapedVersion}"`));

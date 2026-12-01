@@ -51,7 +51,10 @@ final class SereinLocalStore {
             else if !(migrated["meta"] is [String: Any]) { throw StoreError.historyUnavailable }
             var meta=migrated["meta"] as? [String:Any] ?? [:];if meta["deleted_message_ids"] == nil { meta["deleted_message_ids"]=[String:Int64]() };if meta["deleted_transfer_ids"] == nil { meta["deleted_transfer_ids"]=[String:Int64]() };if meta["pending_transfer_deletions"] == nil { meta["pending_transfer_deletions"]=[String:Bool]() };guard meta["deleted_message_ids"] is [String:Int64],meta["deleted_transfer_ids"] is [String:Int64],meta["pending_transfer_deletions"] is [String:Bool] else { throw StoreError.historyUnavailable };migrated["meta"]=meta
             self.root = migrated
-        } else { self.root = ["version": 1, "messages": [[String: Any]](), "trust": [String: Any](), "ratchets": [String: String](), "meta": ["deleted_message_ids": [String:Int64](),"deleted_transfer_ids":[String:Int64](),"pending_transfer_deletions":[String:Bool]()] as [String:Any] }
+        } else {
+            let defaultMeta: [String: Any] = ["deleted_message_ids": [String: Int64](), "deleted_transfer_ids": [String: Int64](), "pending_transfer_deletions": [String: Bool]()]
+            self.root = ["version": 1, "messages": [[String: Any]](), "trust": [String: Any](), "ratchets": [String: String](), "meta": defaultMeta]
+        }
     }
 
     static func delete(accountID: String) throws {
@@ -71,6 +74,7 @@ final class SereinLocalStore {
         root["messages"]=byID.values.sorted{let left=$0["created_at"] as? String ?? "",right=$1["created_at"] as? String ?? "";if left != right{return left<right};return ($0["id"] as? String ?? "")<($1["id"] as? String ?? "")};do{try flush()}catch{root=previous;throw error};return added
     }
     func metadata(_ name: String) -> [String: Any]? { (root["meta"] as? [String: Any] ?? [:])[name] as? [String: Any] }
+    func metadataEntries(prefix:String) -> [[String:Any]] { (root["meta"] as? [String:Any] ?? [:]).filter{$0.key.hasPrefix(prefix)}.compactMap{$0.value as? [String:Any]} }
     func setMetadata(_ value: [String: Any], for name: String) throws {
         guard !name.isEmpty,name.utf8.count<=256,JSONSerialization.isValidJSONObject(value),let data=try? JSONSerialization.data(withJSONObject:value),data.count<=4096 else { throw StoreError.invalidMessage }
         let previous=root;var metadata=root["meta"] as? [String:Any] ?? [:];metadata[name]=value;root["meta"]=metadata

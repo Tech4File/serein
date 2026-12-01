@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Build the shared Rust core as native static libraries for Android/iOS adapters.
-# JNI/Swift expose generic symmetric-ratchet primitives; wiring them into app message/transfer flows remains separate.
+# Build the shared Rust core plus native QUIC/MOQT client FFI as static libraries for Android/iOS adapters.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CORE_MANIFEST="$ROOT/crates/serein-core/Cargo.toml"
+CORE_MANIFEST="$ROOT/crates/serein-call-client/Cargo.toml"
 OUTPUT="$ROOT/target/native-core"
 MODE="${1:-help}"
 
@@ -17,7 +16,7 @@ build_target() {
   local target="$1" destination="$2"
   need_target "$target"
   cargo build --manifest-path "$CORE_MANIFEST" --locked --release --target "$target"
-  local archive="$ROOT/target/$target/release/libserein_core.a"
+  local archive="$ROOT/target/$target/release/libserein_call_client.a"
   [[ -s "$archive" ]] || fail "Cargo did not produce the expected static library: $archive"
   mkdir -p "$destination"
   install -m 0644 "$archive" "$destination/libserein_core.a"
@@ -104,7 +103,7 @@ MODULEMAP
     ;;
   *)
     printf 'Usage: %s {android|ios|all}\n' "$0"
-    printf 'Outputs go under target/native-core; app message/transfer flows do not yet call the exposed ratchet primitives.\n'
+    printf 'Outputs go under target/native-core; the Rust QUIC/MOQT session client remains a transport adapter, not a complete media call.\n'
     exit 0
     ;;
 esac

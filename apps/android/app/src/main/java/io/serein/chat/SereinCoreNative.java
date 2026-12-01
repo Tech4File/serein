@@ -1,6 +1,6 @@
 package io.serein.chat;
 
-/** JNI bridge for the shared Rust symmetric ratchet. Snapshot bytes contain secrets and must be AEAD-encrypted before persistence. */
+/** JNI bridge for shared Rust ratchets and endpoint-owned, handshake-gated call media sessions. Call E2EE keys never cross this bridge. */
 final class SereinCoreNative {
     private static final boolean LOADED;
     static {
@@ -9,11 +9,32 @@ final class SereinCoreNative {
         catch (UnsatisfiedLinkError error) { loaded = false; }
         LOADED = loaded;
     }
+    private static final long MONOTONIC_ORIGIN_NANOS = System.nanoTime();
     private SereinCoreNative() { }
+    private static long monotonicMs() { return (System.nanoTime() - MONOTONIC_ORIGIN_NANOS) / 1_000_000L; }
     static boolean isLoaded() { return LOADED; }
     static String version() {
         requireLoaded();
         return nativeVersion();
+    }
+    static byte[] bootstrapServerIdentity(byte[] certificate) {
+        requireLoaded();
+        if (certificate == null || certificate.length < 160 || certificate.length > 232) throw new IllegalArgumentException("Server identity certificate length is invalid.");
+        byte[] pin = nativeBootstrapServerIdentity(certificate);
+        if (pin == null || pin.length != 94) throw new IllegalArgumentException("Server identity certificate is invalid; first pinning requires platform-validated HTTPS.");
+        return pin;
+    }
+    static byte[] updateServerIdentity(byte[] certificate, byte[] currentPin) {
+        requireLoaded();
+        if (certificate == null || certificate.length < 160 || certificate.length > 232 || currentPin == null || currentPin.length != 94) throw new IllegalArgumentException("Server identity update input is invalid.");
+        byte[] updated = nativeUpdateServerIdentity(certificate, currentPin.clone());
+        if (updated == null || updated.length != 94) throw new IllegalArgumentException("Server identity update failed recovery-key, server-ID, or generation validation.");
+        return updated;
+    }
+    static boolean verifyServerIdentityProof(byte[] certificate, byte[] challenge, byte[] signature) {
+        requireLoaded();
+        if (certificate == null || certificate.length < 160 || certificate.length > 232 || challenge == null || challenge.length < 16 || challenge.length > 64 || signature == null || signature.length < 8 || signature.length > 72) throw new IllegalArgumentException("Server identity proof input is invalid.");
+        return nativeVerifyServerIdentityProof(certificate, challenge, signature);
     }
     static byte[] deriveChains(byte[] bootstrapSecret, byte[] sessionId, int initiatorDirection) {
         requireLoaded();
@@ -33,8 +54,233 @@ final class SereinCoreNative {
         if (handle == 0) throw new IllegalArgumentException("Shared ratchet snapshot could not be restored.");
         return new RatchetHandle(handle);
     }
+
+    static final class CallSetupBody {
+        final int phase;
+        final byte[] payload;
+        CallSetupBody(int phase, byte[] payload) { this.phase = phase; this.payload = payload; }
+    }
+
+    static byte[] encodeCallSetupBody(int kind, int phase, byte[] payload) {
+        requireLoaded();
+        if ((kind != 1 && kind != 2) || phase < 1 || phase > 255 || payload == null || payload.length < 1 || payload.length > 104)
+            throw new IllegalArgumentException("Call setup body phase is malformed.");
+        byte[] result = nativeEncodeCallSetupBody(kind, phase, payload);
+        if (result == null || result.length < 3 || result.length > 106) throw new IllegalArgumentException("Shared core rejected call setup body.");
+        return result;
+    }
+
+    static CallSetupBody decodeCallSetupBody(int kind, byte[] body) {
+        requireLoaded();
+        if ((kind != 1 && kind != 2) || body == null || body.length < 3 || body.length > 110)
+            throw new IllegalArgumentException("Call setup body is malformed.");
+        byte[] packed = nativeDecodeCallSetupBody(kind, body);
+        if (packed == null || packed.length < 2 || packed.length > 105) throw new IllegalArgumentException("Shared core rejected call setup body.");
+        return new CallSetupBody(packed[0] & 255, java.util.Arrays.copyOfRange(packed, 1, packed.length));
+    }
+
+    static byte[] encodeCallPublicShares(CallEphemeralKeys ephemeral) {
+        if (ephemeral == null) throw new IllegalArgumentException("Call ephemeral keys are required.");
+        byte[] first = ephemeral.layer1Public(), second = ephemeral.layer2Public(), payload = new byte[64];
+        try {
+            System.arraycopy(first, 0, payload, 0, 32); System.arraycopy(second, 0, payload, 32, 32);
+            return encodeCallSetupBody(1, 1, payload);
+        } finally { java.util.Arrays.fill(first, (byte) 0); java.util.Arrays.fill(second, (byte) 0); java.util.Arrays.fill(payload, (byte) 0); }
+    }
+
+    static byte[] encodeCallTranscriptSignature(byte[] canonicalTranscript, byte[] signatureDer) {
+        if (canonicalTranscript == null || canonicalTranscript.length == 0 || canonicalTranscript.length > 4096
+                || signatureDer == null || signatureDer.length < 8 || signatureDer.length > 72)
+            throw new IllegalArgumentException("Call transcript signature input is malformed.");
+        byte[] hash = null, payload = null;
+        try {
+            hash = java.security.MessageDigest.getInstance("SHA-256").digest(canonicalTranscript);
+            payload = new byte[hash.length + signatureDer.length];
+            System.arraycopy(hash, 0, payload, 0, hash.length); System.arraycopy(signatureDer, 0, payload, hash.length, signatureDer.length);
+            return encodeCallSetupBody(1, 2, payload);
+        } catch (java.security.GeneralSecurityException error) { throw new IllegalStateException("SHA-256 is unavailable.", error); }
+        finally { if (hash != null) java.util.Arrays.fill(hash, (byte) 0); if (payload != null) java.util.Arrays.fill(payload, (byte) 0); }
+    }
+
+    static byte[] encodeCallKeyConfirmation(EstablishedCallHandshake handshake) {
+        if (handshake == null) throw new IllegalArgumentException("Call handshake is required.");
+        byte[] confirmation = handshake.makeKeyConfirmation();
+        try { return encodeCallSetupBody(2, 1, confirmation); }
+        finally { java.util.Arrays.fill(confirmation, (byte) 0); }
+    }
+
+    static byte[] callControlSigningBytes(int kind, byte[] callId, long epoch, byte[] sender, byte[] recipient, byte[] nonce, byte[] body) {
+        requireLoaded(); validateCallControl(kind, callId, epoch, sender, recipient, nonce, body);
+        byte[] result = nativeCallControlSigningBytes(kind, callId, epoch, sender, recipient, nonce, body);
+        if (result == null) throw new IllegalArgumentException("Shared core rejected call-control signing fields.");
+        return result;
+    }
+
+    static byte[] encodeSignedCallControl(int kind, byte[] callId, long epoch, byte[] sender, byte[] recipient,
+            byte[] nonce, byte[] body, byte[] signatureDer) {
+        requireLoaded(); validateCallControl(kind, callId, epoch, sender, recipient, nonce, body);
+        if (signatureDer == null || signatureDer.length < 8 || signatureDer.length > 72) throw new IllegalArgumentException("Call-control signature is malformed.");
+        byte[] result = nativeEncodeCallControl(kind, callId, epoch, sender, recipient, nonce, body, signatureDer);
+        if (result == null) throw new IllegalArgumentException("Shared core rejected signed call-control envelope.");
+        return result;
+    }
+
+    private static void validateCallControl(int kind, byte[] callId, long epoch, byte[] sender, byte[] recipient, byte[] nonce, byte[] body) {
+        if (kind < 1 || kind > 8 || callId == null || callId.length != 16 || epoch <= 0
+                || sender == null || sender.length != 16 || recipient == null || recipient.length != 16
+                || nonce == null || nonce.length != 32 || body == null || body.length < 1 || body.length > 65536)
+            throw new IllegalArgumentException("Call-control context or body is malformed.");
+    }
+
+    static CallControlReplayGuard createCallControlReplayGuard(byte[] callId, long epoch, byte[] localDevice, byte[] peerDevice) {
+        requireLoaded();
+        if (callId == null || callId.length != 16 || epoch <= 0 || localDevice == null || localDevice.length != 16
+                || peerDevice == null || peerDevice.length != 16) throw new IllegalArgumentException("Call-control replay context is malformed.");
+        long handle = nativeNewCallControlGuard(callId, epoch, localDevice, peerDevice);
+        if (handle == 0) throw new IllegalArgumentException("Shared core rejected call-control replay context.");
+        return new CallControlReplayGuard(handle);
+    }
+
+    static final class CallControlEnvelope {
+        final int kind; final long membershipEpoch; final byte[] callId, senderDeviceId, recipientDeviceId, nonce, body;
+        CallControlEnvelope(int kind, long epoch, byte[] callId, byte[] sender, byte[] recipient, byte[] nonce, byte[] body) {
+            this.kind=kind; membershipEpoch=epoch; this.callId=callId; senderDeviceId=sender; recipientDeviceId=recipient; this.nonce=nonce; this.body=body;
+        }
+    }
+
+    static final class CallControlReplayGuard implements AutoCloseable {
+        private long handle;
+        private CallControlReplayGuard(long value) { handle=value; }
+        synchronized CallControlEnvelope verifyAndAccept(byte[] wire, byte[] senderSigningPublicSec1, byte[] pinnedFingerprint) {
+            if (handle == 0) throw new IllegalStateException("Call-control replay guard is closed.");
+            if (wire == null || wire.length > 65536 + 256 || senderSigningPublicSec1 == null || senderSigningPublicSec1.length != 65
+                    || pinnedFingerprint == null || pinnedFingerprint.length != 32) throw new IllegalArgumentException("Signed call-control verification input is malformed.");
+            byte[] packed=nativeVerifyCallControl(handle, wire, senderSigningPublicSec1, pinnedFingerprint);
+            if(packed==null || packed.length<93) throw new IllegalArgumentException("Call-control signature, identity, context, or replay check failed.");
+            java.nio.ByteBuffer b=java.nio.ByteBuffer.wrap(packed).order(java.nio.ByteOrder.BIG_ENDIAN);
+            int kind=b.get()&255; long epoch=b.getLong(); byte[] call=new byte[16],sender=new byte[16],recipient=new byte[16],nonce=new byte[32];
+            b.get(call);b.get(sender);b.get(recipient);b.get(nonce);long length=b.getInt()&0xffffffffL;
+            if(kind<1||kind>8||epoch<=0||length<1||length>65536||length!=b.remaining()) throw new IllegalStateException("Shared core returned malformed call-control metadata.");
+            byte[] body=new byte[(int)length];b.get(body);return new CallControlEnvelope(kind,epoch,call,sender,recipient,nonce,body);
+        }
+        @Override public synchronized void close(){if(handle!=0){nativeFreeCallControlGuard(handle);handle=0;}}
+    }
+
+    static CallHandshakeTranscript createCallHandshakeTranscript(byte[] callId, long membershipEpoch, byte[] relayNonce,
+            int mediaProfile, byte[] initiatorDeviceId, byte[] initiatorLayer1Public, byte[] initiatorLayer2Public,
+            byte[] initiatorSigningPublicSec1, byte[] responderDeviceId, byte[] responderLayer1Public,
+            byte[] responderLayer2Public, byte[] responderSigningPublicSec1) {
+        requireLoaded();
+        if (callId == null || callId.length != 16 || membershipEpoch <= 0 || relayNonce == null || relayNonce.length != 32
+                || mediaProfile <= 0 || mediaProfile > 65535 || initiatorDeviceId == null || initiatorDeviceId.length != 16
+                || responderDeviceId == null || responderDeviceId.length != 16 || initiatorLayer1Public == null || initiatorLayer1Public.length != 32
+                || initiatorLayer2Public == null || initiatorLayer2Public.length != 32 || responderLayer1Public == null || responderLayer1Public.length != 32
+                || responderLayer2Public == null || responderLayer2Public.length != 32 || initiatorSigningPublicSec1 == null || initiatorSigningPublicSec1.length != 65
+                || responderSigningPublicSec1 == null || responderSigningPublicSec1.length != 65) throw new IllegalArgumentException("Call transcript inputs are malformed.");
+        long handle = nativeCreateCallTranscript(callId, membershipEpoch, relayNonce, mediaProfile,
+                initiatorDeviceId, initiatorLayer1Public, initiatorLayer2Public, initiatorSigningPublicSec1,
+                responderDeviceId, responderLayer1Public, responderLayer2Public, responderSigningPublicSec1);
+        if (handle == 0) throw new IllegalArgumentException("Shared core rejected call transcript fields.");
+        return new CallHandshakeTranscript(handle);
+    }
+
+    static CallEphemeralKeys createCallEphemeralKeys() {
+        requireLoaded();
+        byte[] layer1 = new byte[32], layer2 = new byte[32];
+        try {
+            SereinDeviceCrypto.secureRandomBytes(layer1);
+            SereinDeviceCrypto.secureRandomBytes(layer2);
+            long handle = nativeCreateCallEphemeral(layer1, layer2);
+            if (handle == 0) throw new IllegalStateException("Fresh independent call ephemeral keys were rejected.");
+            try {
+                byte[] publicKeys = nativeCallEphemeralPublic(handle);
+                if (publicKeys == null || publicKeys.length != 64) throw new IllegalStateException("Shared core returned malformed call ephemeral keys.");
+                return new CallEphemeralKeys(handle, publicKeys);
+            } catch (RuntimeException failure) { nativeFreeCallEphemeral(handle); throw failure; }
+        } finally { java.util.Arrays.fill(layer1, (byte) 0); java.util.Arrays.fill(layer2, (byte) 0); }
+    }
+
+    static final class CallHandshakeTranscript implements AutoCloseable {
+        private long handle;
+        private CallHandshakeTranscript(long value) { handle = value; }
+        synchronized long requireOpen() { if (handle == 0) throw new IllegalStateException("Call transcript is closed."); return handle; }
+        synchronized byte[] canonicalBytes() {
+            byte[] result = nativeCopyCallTranscript(requireOpen());
+            if (result == null || result.length < 200 || result.length > 4096) throw new IllegalStateException("Shared core returned malformed canonical call transcript bytes.");
+            return result;
+        }
+        @Override public synchronized void close() { if (handle != 0) { nativeFreeCallTranscript(handle); handle = 0; } }
+    }
+
+    static final class CallEphemeralKeys implements AutoCloseable {
+        private long handle;
+        private final byte[] publicKeys;
+        private CallEphemeralKeys(long value, byte[] keys) {
+            if (keys == null || keys.length != 64) throw new IllegalStateException("Shared core returned malformed call ephemeral keys.");
+            handle = value; publicKeys = keys;
+        }
+        synchronized long requireOpen() { if (handle == 0) throw new IllegalStateException("Call ephemeral keys are closed."); return handle; }
+        byte[] layer1Public() { return java.util.Arrays.copyOfRange(publicKeys, 0, 32); }
+        byte[] layer2Public() { return java.util.Arrays.copyOfRange(publicKeys, 32, 64); }
+        synchronized EstablishedCallHandshake establish(CallHandshakeTranscript transcript, int role, byte[] localDeviceId,
+                byte[] initiatorSigningPublic, byte[] initiatorSignature, byte[] responderSigningPublic, byte[] responderSignature) {
+            long established = nativeEstablishCallHandshake(requireOpen(), transcript.requireOpen(), role, localDeviceId,
+                    initiatorSigningPublic, initiatorSignature, responderSigningPublic, responderSignature);
+            if (established == 0) throw new IllegalArgumentException("Signed call transcript, endpoint identity, or ephemeral-key agreement was rejected.");
+            return new EstablishedCallHandshake(established);
+        }
+        @Override public synchronized void close() { if (handle != 0) { nativeFreeCallEphemeral(handle); handle = 0; } java.util.Arrays.fill(publicKeys, (byte) 0); }
+    }
+
+    static final class EstablishedCallHandshake implements AutoCloseable {
+        private long handle;
+        private EstablishedCallHandshake(long value) { handle = value; }
+        private synchronized long requireOpen() { if (handle == 0) throw new IllegalStateException("Call handshake is closed."); return handle; }
+        synchronized byte[] makeKeyConfirmation() {
+            byte[] result = nativeMakeCallConfirmation(requireOpen());
+            if (result == null || result.length != 64) throw new IllegalStateException("Call key confirmation could not be created.");
+            return result;
+        }
+        synchronized boolean verifyPeerKeyConfirmation(byte[] confirmation) {
+            if (confirmation == null || confirmation.length != 64) throw new IllegalArgumentException("Call confirmation must be 64 bytes.");
+            return nativeVerifyCallConfirmation(requireOpen(), confirmation);
+        }
+        synchronized CallMediaHandle createMediaSession(byte[] senderDeviceId, byte[] recipientDeviceId, int direction, int mediaKind) {
+            if (senderDeviceId == null || senderDeviceId.length != 16 || recipientDeviceId == null || recipientDeviceId.length != 16
+                    || direction < 0 || direction > 1 || (mediaKind != 1 && mediaKind != 2)) throw new IllegalArgumentException("Call media session binding is malformed.");
+            long media = nativeCreateConfirmedCallMedia(requireOpen(), senderDeviceId, recipientDeviceId, direction, mediaKind);
+            if (media == 0) throw new IllegalStateException("Confirmed call media session could not be created for this device direction.");
+            return new CallMediaHandle(media);
+        }
+        @Override public synchronized void close() { if (handle != 0) { nativeFreeCallHandshake(handle); handle = 0; } }
+    }
+
     private static void requireLoaded() {
         if (!LOADED) throw new IllegalStateException("The shared Rust core native library is unavailable.");
+    }
+
+    /** Low-level crypto only: caller must provide authenticated independent call secrets and encoded frames. */
+    static final class CallMediaHandle implements AutoCloseable {
+        private long handle;
+        private CallMediaHandle(long value) { handle = value; }
+        private void requireOpen() { if (handle == 0) throw new IllegalStateException("Call media handle is closed."); }
+        synchronized byte[] encryptEncodedFrame(byte[] encodedFrame) {
+            requireOpen();
+            if (encodedFrame == null) throw new IllegalArgumentException("Encoded frame is required.");
+            byte[] result = nativeEncryptCallMedia(handle, encodedFrame);
+            if (result == null || result.length < 69 + 32) throw new IllegalArgumentException("Two-layer frame encryption failed.");
+            return result;
+        }
+        synchronized byte[] decryptEncodedFrame(byte[] wireFrame) {
+            requireOpen();
+            if (wireFrame == null) throw new IllegalArgumentException("Encrypted frame is required.");
+            byte[] result = nativeDecryptCallMedia(handle, wireFrame);
+            if (result == null) throw new IllegalArgumentException("Call, replay, or two-layer authentication check failed.");
+            return result;
+        }
+        @Override public synchronized void close() {
+            if (handle != 0) { nativeFreeCallMedia(handle); handle = 0; }
+        }
     }
 
     static final class RatchetHandle implements AutoCloseable {
@@ -66,6 +312,9 @@ final class SereinCoreNative {
     }
 
     private static native String nativeVersion();
+    private static native byte[] nativeBootstrapServerIdentity(byte[] certificate);
+    private static native byte[] nativeUpdateServerIdentity(byte[] certificate, byte[] pin);
+    private static native boolean nativeVerifyServerIdentityProof(byte[] certificate, byte[] challenge, byte[] signature);
     private static native byte[] nativeDeriveChains(byte[] bootstrapSecret, byte[] sessionId, int initiatorDirection);
     private static native long nativeCreateRatchet(byte[] sessionId, int sendDirection, byte[] sendChainKey, byte[] receiveChainKey);
     private static native long nativeRestoreRatchet(byte[] snapshot);
@@ -73,4 +322,123 @@ final class SereinCoreNative {
     private static native byte[] nativeEncryptRatchet(long handle, byte[] nonce, byte[] plaintext, byte[] aad);
     private static native byte[] nativeDecryptRatchet(long handle, byte[] header, byte[] nonce, byte[] ciphertext, byte[] aad);
     private static native void nativeFreeRatchet(long handle);
+    private static native byte[] nativeEncodeCallSetupBody(int kind, int phase, byte[] payload);
+    private static native byte[] nativeDecodeCallSetupBody(int kind, byte[] body);
+    static CallLifecycle createCallLifecycle(byte[] callId, byte[] localDeviceId) {
+        requireLoaded();
+        if (callId == null || callId.length != 16 || localDeviceId == null || localDeviceId.length != 16)
+            throw new IllegalArgumentException("Call lifecycle identifiers must be 16 bytes.");
+        long handle = nativeNewCallLifecycle(callId, localDeviceId);
+        if (handle == 0) throw new IllegalArgumentException("Shared call lifecycle rejected its identifiers.");
+        return new CallLifecycle(handle);
+    }
+
+    static final class CallLifecycle implements AutoCloseable {
+        private long handle;
+        private CallLifecycle(long value) { handle = value; }
+        private void open() { if (handle == 0) throw new IllegalStateException("Call lifecycle is closed."); }
+        private void device(int operation, byte[] deviceId) {
+            open(); if (deviceId == null || deviceId.length != 16) throw new IllegalArgumentException("Call device ID must be 16 bytes.");
+            check(nativeCallLifecycleDevice(handle, operation, deviceId), operation == 1 ? "Invite delivery" : "Answer winner");
+        }
+        private void transition(int operation, long expectedEpoch, long peerEpoch, int endReason) {
+            open(); check((int)nativeCallLifecycleTransition(handle, operation, expectedEpoch, peerEpoch, endReason, monotonicMs()), "Call lifecycle transition");
+        }
+        private static void check(int status, String action) {
+            if (status == 1) return;
+            switch (status) {
+                case -1: throw new IllegalArgumentException(action + " received invalid input.");
+                case -2: throw new IllegalStateException(action + " is not valid in this call state.");
+                case -3: throw new SecurityException("The answer came from a device that was not invited.");
+                case -4: throw new IllegalStateException("Authenticated setup or actual media readiness is incomplete.");
+                case -5: throw new IllegalStateException("The bounded invited-device limit was reached.");
+                default: throw new IllegalStateException(action + " failed in shared core.");
+            }
+        }
+        synchronized int phase() { open(); return nativeCallLifecyclePhase(handle); }
+        synchronized Long connectedElapsedMs() { open(); long value=nativeCallLifecycleTransition(handle,0,0,0,0,monotonicMs()); return value < 0 ? null : value; }
+        synchronized void inviteDelivered(byte[] deviceId) { device(1, deviceId); }
+        synchronized void answerWon(byte[] deviceId) { device(2, deviceId); }
+        synchronized void peerIdentityVerified() { transition(1,0,0,0); }
+        synchronized void verifyMembershipEpoch(long expected, long peer) { transition(2,expected,peer,0); }
+        synchronized void confirmLayer1() { transition(3,0,0,0); }
+        synchronized void confirmLayer2() { transition(4,0,0,0); }
+        synchronized void mediaReady() { transition(5,0,0,0); }
+        synchronized void beginReconnect() { transition(6,0,0,0); }
+        synchronized void end(int reason) { transition(7,0,0,reason); }
+        @Override public synchronized void close() { if (handle != 0) { nativeFreeCallLifecycle(handle); handle=0; } }
+    }
+
+    private static native long nativeNewCallLifecycle(byte[] callId, byte[] localDeviceId);
+    private static native int nativeCallLifecyclePhase(long handle);
+    private static native int nativeCallLifecycleDevice(long handle, int operation, byte[] deviceId);
+    private static native long nativeCallLifecycleTransition(long handle, int operation, long expectedEpoch, long peerEpoch, int endReason, long monotonicMs);
+    private static native void nativeFreeCallLifecycle(long handle);
+
+    private static native byte[] nativeCallControlSigningBytes(int kind, byte[] callId, long epoch, byte[] sender, byte[] recipient, byte[] nonce, byte[] body);
+    private static native byte[] nativeEncodeCallControl(int kind, byte[] callId, long epoch, byte[] sender, byte[] recipient, byte[] nonce, byte[] body, byte[] signatureDer);
+    private static native long nativeNewCallControlGuard(byte[] callId, long epoch, byte[] localDevice, byte[] peerDevice);
+    private static native byte[] nativeVerifyCallControl(long guard, byte[] wire, byte[] senderPublicSec1, byte[] pinnedFingerprint);
+    private static native void nativeFreeCallControlGuard(long guard);
+    private static native long nativeCreateCallTranscript(byte[] callId, long epoch, byte[] relayNonce, int mediaProfile,
+            byte[] initiatorDevice, byte[] initiatorLayer1, byte[] initiatorLayer2, byte[] initiatorSigning,
+            byte[] responderDevice, byte[] responderLayer1, byte[] responderLayer2, byte[] responderSigning);
+    private static native byte[] nativeCopyCallTranscript(long handle);
+    private static native void nativeFreeCallTranscript(long handle);
+    private static native long nativeCreateCallEphemeral(byte[] layer1Private, byte[] layer2Private);
+    private static native byte[] nativeCallEphemeralPublic(long handle);
+    private static native void nativeFreeCallEphemeral(long handle);
+    private static native long nativeEstablishCallHandshake(long ephemeral, long transcript, int role, byte[] localDevice,
+            byte[] initiatorSigning, byte[] initiatorSignature, byte[] responderSigning, byte[] responderSignature);
+    private static native byte[] nativeMakeCallConfirmation(long handle);
+    private static native boolean nativeVerifyCallConfirmation(long handle, byte[] confirmation);
+    private static native long nativeCreateConfirmedCallMedia(long handshake, byte[] sender, byte[] recipient, int direction, int mediaKind);
+    private static native void nativeFreeCallHandshake(long handle);
+    private static native byte[] nativeEncryptCallMedia(long handle, byte[] encodedFrame);
+    private static native byte[] nativeDecryptCallMedia(long handle, byte[] wireFrame);
+    private static native void nativeFreeCallMedia(long handle);
+
+    static final class CallMediaObject {
+        final long objectId;
+        final byte[] payload;
+        CallMediaObject(long objectId, byte[] payload) { this.objectId = objectId; this.payload = payload; }
+    }
+
+    static CallMediaObject[] packetizeCallFrame(byte[] encryptedFrame, long firstObjectId) {
+        requireLoaded();
+        if (encryptedFrame == null || encryptedFrame.length < 101 || encryptedFrame.length > 2 * 1024 * 1024)
+            throw new IllegalArgumentException("Encrypted call frame is outside packet bounds.");
+        byte[] records = nativePacketizeCallFrame(encryptedFrame, firstObjectId);
+        if (records == null) throw new IllegalArgumentException("Call frame packetization failed.");
+        java.util.ArrayList<CallMediaObject> packets = new java.util.ArrayList<>();
+        for (int offset = 0; offset < records.length;) {
+            if (offset + 10 > records.length) throw new IllegalStateException("Truncated packet records.");
+            long objectId = 0;
+            for (int i = 0; i < 8; i++) objectId = (objectId << 8) | (records[offset + i] & 255L);
+            offset += 8;
+            int size = ((records[offset] & 255) << 8) | (records[offset + 1] & 255); offset += 2;
+            if (size < 90 || size > 900 || offset + size > records.length) throw new IllegalStateException("Malformed packet record.");
+            packets.add(new CallMediaObject(objectId, java.util.Arrays.copyOfRange(records, offset, offset + size))); offset += size;
+        }
+        return packets.toArray(new CallMediaObject[0]);
+    }
+
+    static final class CallPacketReassembler implements AutoCloseable {
+        private long handle;
+        CallPacketReassembler() { requireLoaded(); handle = nativeNewCallPacketReassembler(); if (handle == 0) throw new IllegalStateException("Call packet reassembler allocation failed."); }
+        synchronized byte[] push(CallMediaObject object) {
+            if (handle == 0) throw new IllegalStateException("Call packet reassembler is closed.");
+            if (object == null || object.payload == null || object.payload.length < 90 || object.payload.length > 900)
+                throw new IllegalArgumentException("Call object packet is invalid.");
+            byte[] frame = nativePushCallPacket(handle, object.payload, object.objectId, android.os.SystemClock.elapsedRealtime());
+            if (frame == null) throw new IllegalArgumentException("Call packet reassembly failed.");
+            return frame.length == 0 ? null : frame;
+        }
+        @Override public synchronized void close() { if (handle != 0) { nativeFreeCallPacketReassembler(handle); handle = 0; } }
+    }
+
+    private static native byte[] nativePacketizeCallFrame(byte[] encryptedFrame, long firstObjectId);
+    private static native long nativeNewCallPacketReassembler();
+    private static native byte[] nativePushCallPacket(long handle, byte[] packet, long objectId, long monotonicMs);
+    private static native void nativeFreeCallPacketReassembler(long handle);
 }

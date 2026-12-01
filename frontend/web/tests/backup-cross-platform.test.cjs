@@ -30,12 +30,12 @@ test('all platforms use the same v3 backup-key salt, payload HKDF info, AAD doma
   assert.match(backend, /"backup-key-envelope"\s*,\s*10/);
   assert.match(backend, /INSERT INTO account_backup_keys[\s\S]*ON CONFLICT\(user_id\) DO NOTHING/);
   assert.match(backend, /key_material BYTEA/);
-  assert.match(backend, /ensure_account_backup_key\(&state\.db,ctx\.user_id\)/);
-  assert.match(backend, /ensure_account_backup_key\(&state\.db,user_id\)/);
+  assert.match(backend, /ensure_account_backup_key\(&state\.db,\s*ctx\.user_id\)/);
+  assert.match(backend, /ensure_account_backup_key\(&state\.db,\s*user_id\)/);
   assert.match(backend, /serein-backup-key-envelope-kdf-v2/);
   assert.match(backend, /serein-backup-key-envelope-aad-v2/);
   assert.match(backend, /normalise_username\(&ctx\.username\)/);
-  assert.match(backend, /envelope_version=input\.envelope_version\.unwrap_or\(1\)/);
+  assert.match(backend, /envelope_version\s*=\s*input\.envelope_version\.unwrap_or\(1\)/);
   const migration = fs.readFileSync(path.join(root, 'backend/migrations/0016_per_account_backup_key_material.sql'), 'utf8');
   assert.match(migration, /key_material BYTEA/);
   assert.match(migration, /at_rest_version = 1 AND key_material IS NULL/);

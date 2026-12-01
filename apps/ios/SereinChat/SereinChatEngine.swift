@@ -108,7 +108,7 @@ final class SereinChatEngine: ObservableObject {
     private let maxCipherBytes: Int64 = 64 * 1024 * 1024
     private let maxClearBytes: Int64 = 64 * 1024 * 1024
 
-    init(api: SereinAPI, contact: SereinContact) { self.api = api; self.contact = contact; self.activeDevices = contact.devices; self.peerDisplayName = contact.display_name; self.archived = contact.isDeleted; self.deletedAt = contact.deleted_at }
+    init(api: SereinAPI, contact: SereinContact) { self.api = api; self.contact = contact; self.activeDevices = contact.devices; self.peerDisplayName = contact.display_name; self.archived = contact.isReadOnly; self.deletedAt = contact.deleted_at }
 
     func initialize() async {
         guard let user = api.user, let device = api.currentDevice else { status = "Sign in again to use encrypted chat."; return }
@@ -120,7 +120,7 @@ final class SereinChatEngine: ObservableObject {
             let localStore = try SereinLocalStore(accountID: user.id)
             crypto = deviceCrypto; layer2Crypto = deviceLayer2Crypto; local = localStore
             let expiryCursor=localStore.metadata("expiryCursor:\(contact.user_id)");expiryCursorTime=expiryCursor?["after_created_at"] as? String;expiryCursorID=expiryCursor?["after_id"] as? String;let deletionCursor=localStore.metadata("messageDeletionCursor");deletionCursorTime=deletionCursor?["after_created_at"] as? String;deletionCursorID=deletionCursor?["after_id"] as? String
-            if contact.isDeleted { loadMessages(); ready = true; status = "Archived conversation · this account was deleted · read-only"; return }
+            if contact.isReadOnly { loadMessages(); ready = true; status = contact.isDeleted ? "Archived conversation · this account was deleted · read-only" : (contact.blocked == true ? "Blocked · saved local history · read-only" : "Saved local history · reconnect before messaging"); return }
             ownFingerprint = try SereinDeviceCrypto.fingerprintBundle(layer1: deviceCrypto.publicJWK(), layer2: deviceLayer2Crypto.publicJWK())
             let ratchetVersion = SereinCoreBridge.version == "unavailable" ? 2 : 3
             let signingJWK=SereinDeviceCrypto.signingPublicJWK(signingKey),rotationTimestamp=Int(Date().timeIntervalSince1970);let proof=try SereinDeviceCrypto.signDeviceKeyRotation(signingKey,userID:user.id,deviceID:device.id,oldFingerprint:"",newFingerprint:ownFingerprint,timestamp:rotationTimestamp,epoch:1)
@@ -207,7 +207,7 @@ final class SereinChatEngine: ObservableObject {
             var continuityAccepted=false
             if !firstSeen && !sameFingerprint && signerMatches,let pinnedSigner,pinnedEpoch>0 {
                 var expectedFingerprint=old,expectedEpoch=pinnedEpoch
-                for step in (entry["rotation_chain"] as? [[String:Any]] ?? []).sorted(by:{($0["key_epoch"] as? Int ?? 0)<($1["key_epoch"] as? Int ?? 0)}) where ($0["key_epoch"] as? Int ?? 0)>pinnedEpoch {
+                for step in (entry["rotation_chain"] as? [[String:Any]] ?? []).sorted(by:{($0["key_epoch"] as? Int ?? 0)<($1["key_epoch"] as? Int ?? 0)}) where (step["key_epoch"] as? Int ?? 0)>pinnedEpoch {
                     guard let epoch=step["key_epoch"] as? Int,epoch==expectedEpoch+1,let oldValue=step["old_fingerprint"] as? String,oldValue==expectedFingerprint,let newValue=step["new_fingerprint"] as? String,let proof=step["proof"] as? String,SereinDeviceCrypto.verifyDeviceKeyRotation(signingJWK:pinnedSigner,userID:contact.user_id,deviceID:target.id,oldFingerprint:oldValue,newFingerprint:newValue,timestamp:step["timestamp"] as? Int ?? 0,epoch:epoch,proof:proof) else { continuityAccepted=false;break }
                     expectedEpoch=epoch;expectedFingerprint=newValue;continuityAccepted=expectedEpoch==keyEpoch&&expectedFingerprint==fingerprint
                 }
@@ -237,7 +237,7 @@ final class SereinChatEngine: ObservableObject {
         let signerMatches:Bool={guard let signing else{return pinnedSigner==nil};guard let pinnedSigner else{return true};return signing["x"] as? String==pinnedSigner["x"] as? String && signing["y"] as? String==pinnedSigner["y"] as? String}()
         let bootstrap:Bool={guard !first,same,pinnedSigner==nil,let signing,let proof=entry["rotation_proof"] as? String else{return true};return SereinDeviceCrypto.verifyDeviceKeyRotation(signingJWK:signing,userID:user.id,deviceID:deviceID,oldFingerprint:"",newFingerprint:fingerprint,timestamp:entry["rotation_timestamp"] as? Int ?? 0,epoch:1,proof:proof)}()
         var accepted=first||(same&&signerMatches&&bootstrap)
-        if !first && !same && signerMatches,let pinnedSigner,pinnedEpoch>0 {var expected=pin,expectedEpoch=pinnedEpoch;for step in (entry["rotation_chain"] as? [[String:Any]] ?? []).sorted(by:{($0["key_epoch"] as? Int ?? 0)<($1["key_epoch"] as? Int ?? 0)}) where ($0["key_epoch"] as? Int ?? 0)>pinnedEpoch {guard let next=step["key_epoch"] as? Int,next==expectedEpoch+1,let old=step["old_fingerprint"] as? String,old==expected,let new=step["new_fingerprint"] as? String,let proof=step["proof"] as? String,SereinDeviceCrypto.verifyDeviceKeyRotation(signingJWK:pinnedSigner,userID:user.id,deviceID:deviceID,oldFingerprint:old,newFingerprint:new,timestamp:step["timestamp"] as? Int ?? 0,epoch:next,proof:proof) else{accepted=false;break};expected=new;expectedEpoch=next;accepted=expected==fingerprint&&expectedEpoch==epoch}}
+        if !first && !same && signerMatches,let pinnedSigner,pinnedEpoch>0 {var expected=pin,expectedEpoch=pinnedEpoch;for step in (entry["rotation_chain"] as? [[String:Any]] ?? []).sorted(by:{($0["key_epoch"] as? Int ?? 0)<($1["key_epoch"] as? Int ?? 0)}) where (step["key_epoch"] as? Int ?? 0)>pinnedEpoch {guard let next=step["key_epoch"] as? Int,next==expectedEpoch+1,let old=step["old_fingerprint"] as? String,old==expected,let new=step["new_fingerprint"] as? String,let proof=step["proof"] as? String,SereinDeviceCrypto.verifyDeviceKeyRotation(signingJWK:pinnedSigner,userID:user.id,deviceID:deviceID,oldFingerprint:old,newFingerprint:new,timestamp:step["timestamp"] as? Int ?? 0,epoch:next,proof:proof) else{accepted=false;break};expected=new;expectedEpoch=next;accepted=expected==fingerprint&&expectedEpoch==epoch}}
         guard accepted else{throw ChatError.keyDirectoryMismatch};let version=entry["ratchet_version"] as? Int ?? 2;if version < (local?.previousRatchetVersion(userID:user.id,deviceID:deviceID) ?? 2){throw ChatError.keyDirectoryMismatch};try local?.trust(userID:user.id,deviceID:deviceID,fingerprint:fingerprint,ratchetVersion:version,keyEpoch:epoch,signingPublicJWK:pinnedSigner ?? signing);return entry
     }
     private func normalizedHistoryMessages()throws->[[String:Any]] {
@@ -263,7 +263,7 @@ final class SereinChatEngine: ObservableObject {
     }
 
     func sendText(_ input: String) async {
-        guard !contact.isDeleted && !archived else { status = "This archived conversation is read-only."; return }
+        guard !contact.isReadOnly && !archived else { status = "This saved conversation is read-only until a new connection is accepted."; return }
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         guard text.unicodeScalars.count <= 4000 else { status = "Messages are limited to 4,000 characters."; return }
@@ -277,7 +277,7 @@ final class SereinChatEngine: ObservableObject {
 
     private func ratchetSessionID(peer: SereinPeerKey, layer: String, user: SereinUser, device: SereinDevice) -> Data {
         let parties = ["\(user.id):\(device.id):\(ownFingerprint)", "\(contact.user_id):\(peer.id):\(peer.fingerprint)"].sorted()
-        var result = Data(SHA256.hash(data: Data("Serein/\(layer)/live-ratchet-session/v1|\(parties.joined(separator: "|"))".utf8)).prefix(16)
+        var result = Data(SHA256.hash(data: Data("Serein/\(layer)/live-ratchet-session/v1|\(parties.joined(separator: "|"))".utf8)).prefix(16))
         if result.allSatisfy({ $0 == 0 }) { result[result.count - 1] = 1 }
         return result
     }
@@ -528,7 +528,7 @@ final class SereinChatEngine: ObservableObject {
     }
 
     func sendFile(url: URL, filename: String, contentType: String) async {
-        guard !contact.isDeleted && !archived else { status = "This archived conversation is read-only."; return }
+        guard !contact.isReadOnly && !archived else { status = "This saved conversation is read-only until a new connection is accepted."; return }
         guard ready, let user = api.user, let device = api.currentDevice, let crypto, let layer2Crypto else { status = "Protected device setup is not ready."; return }
         var contentKeyData: Data
         var layer2ContentKeyData: Data

@@ -9,9 +9,9 @@ test('account deletion is authenticated, password-confirmed, and returns a clear
   const backend = read('backend/src/main.rs');
   assert.match(backend, /\.route\("\/api\/v1\/me", get\(me\)\.delete\(delete_account\)\)/);
   assert.match(backend, /struct\s+DeleteAccountInput\s*\{\s*password:\s*String\s*,?\s*\}/);
-  assert.match(backend, /verify_password\(input\.password\.as_bytes\(\),&parsed\)/);
+  assert.match(backend, /verify_password\(input\.password\.as_bytes\(\),\s*&parsed\)/);
   assert.match(backend, /DELETE FROM accounts WHERE id=\$1/);
-  assert.match(backend, /clear_session_cookie\(&mut response,state\.cookie_secure\)/);
+  assert.match(backend, /clear_session_cookie\(\s*&mut response\s*,\s*state\.cookie_secure\s*\)/);
   assert.match(backend, /SELECT to_regclass\('public\.offline_messages'\)/);
 });
 
@@ -59,14 +59,14 @@ test('native account deletion and archived chats avoid active key lookup and sen
   const android = read('apps/android/app/src/main/java/io/serein/chat/SereinChatEngine.java');
   const iosEngine = read('apps/ios/SereinChat/SereinChatEngine.swift');
   const iosUI = read('apps/ios/SereinChat/SereinProductView.swift');
-  assert.match(android, /if\(contact\.optBoolean\("deleted"\)\)/);
+  assert.match(android, /if\(contact\.optBoolean\("deleted"\)\|\|contact\.optBoolean\("blocked"\)\|\|contact\.optBoolean\("history_only"\)\)/);
   assert.match(android, /Archived conversation · this account was deleted · read-only/);
   assert.match(android, /latest\.optBoolean\("deleted"\)/);
-  assert.match(iosEngine, /if contact\.isDeleted \{ loadMessages\(\); ready = true/);
+  assert.match(iosEngine, /if contact\.isReadOnly \{ loadMessages\(\); ready = true/);
   assert.match(iosEngine, /latest\["deleted"\] as\? Bool == true/);
-  assert.match(iosEngine, /guard !contact\.isDeleted && !archived else/);
+  assert.match(iosEngine, /guard !contact\.isReadOnly && !archived else/);
   assert.match(iosUI, /Permanently delete account/);
-  assert.match(iosUI, /contact\.isDeleted \|\| engine\.archived \|\| draft/);
+  assert.match(iosUI, /contact\.isReadOnly \|\| engine\.archived \|\| draft/);
   const androidAttachments = read('apps/android/app/src/main/java/io/serein/chat/SereinAttachmentStore.java');
   const iosAttachments = read('apps/ios/SereinChat/SereinAttachmentStore.swift');
   assert.match(androidAttachments, /accountScope\(String accountId\)/);

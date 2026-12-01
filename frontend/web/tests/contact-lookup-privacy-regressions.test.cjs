@@ -17,20 +17,20 @@ const iosApi = read('apps/ios/SereinChat/SereinAPI.swift');
 test('exact account lookup is authenticated, throttled, non-enumerating, block-aware, and follows privacy settings', () => {
   assert.match(backend, /route\("\/api\/v1\/contact-lookup", get\(lookup_contact\)\)/);
   const lookup = backend.slice(backend.indexOf('async fn lookup_contact('), backend.indexOf('async fn create_contact_request('));
-  assert.match(lookup, /require_user\(&state,&headers\)/);
+  assert.match(lookup, /require_user\(\s*&state\s*,\s*&headers\s*\)/);
   assert.match(lookup, /valid_email\(&identity\)/);
   assert.match(lookup, /valid_username\(&normalise_username\(&identity\)\)/);
-  assert.match(lookup, /"contact-lookup",60/);
+  assert.match(lookup, /"contact-lookup"\s*,\s*60/);
   assert.match(lookup, /a\.email_verified=TRUE/);
   assert.match(lookup, /NOT EXISTS\(SELECT 1 FROM user_blocks/);
   assert.match(lookup, /discoverable_by_email/);
   assert.match(lookup, /allow_contact_requests/);
   assert.match(lookup, /relationship.*connected.*incoming.*pending.*request/s);
-  assert.match(lookup, /presence_visible=connected&&presence_allowed/);
+  assert.match(lookup, /presence_visible\s*=\s*connected\s*&&\s*presence_allowed/);
   assert.match(lookup, /"result":null/);
   assert.doesNotMatch(lookup, /ILIKE|LIKE\s|prefix search/);
   assert.match(backend, /LEAST\(account_action_limits\.attempt_count\+1,61\)/);
-  assert.match(backend, /private_lookup[\s\S]*CACHE_CONTROL,HeaderValue::from_static\("no-store"\)/);
+  assert.match(backend, /private_lookup[\s\S]*CACHE_CONTROL\s*,\s*HeaderValue::from_static\("no-store"\)/);
 });
 
 test('Web lookup is exact-match and debounced, previews a profile card, and gives relationship-specific actions', () => {

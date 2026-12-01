@@ -2,7 +2,10 @@
 //! global queued-byte bounds. Payload clones share an `Arc`, avoiding a full
 //! encoded-frame copy per subscriber. This remains transport-agnostic: it is
 //! NOT an MOQT wire implementation and opens no QUIC/WebTransport connection.
-use std::{collections::{HashMap, VecDeque}, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 pub const TARGET_MOQT_DRAFT: &str = "draft-ietf-moq-transport-22";
 
@@ -63,7 +66,10 @@ pub struct MediaObject {
 
 impl MediaObject {
     pub fn new(header: ObjectHeader, payload: impl Into<Arc<[u8]>>) -> Self {
-        Self { header, payload: payload.into() }
+        Self {
+            header,
+            payload: payload.into(),
+        }
     }
 }
 
@@ -144,7 +150,12 @@ fn subscription_would_exceed(sub: &Subscription, bytes: usize, limits: EngineLim
         || sub.queued_bytes.saturating_add(bytes) > limits.max_queue_bytes_per_subscription
 }
 
-fn engine_would_exceed(total_bytes: usize, total_objects: usize, bytes: usize, limits: EngineLimits) -> bool {
+fn engine_would_exceed(
+    total_bytes: usize,
+    total_objects: usize,
+    bytes: usize,
+    limits: EngineLimits,
+) -> bool {
     total_bytes.saturating_add(bytes) > limits.max_total_queue_bytes
         || total_objects.saturating_add(1) > limits.max_total_queue_objects
 }
@@ -172,7 +183,14 @@ impl MoqEngine {
         if self.tracks.len() >= self.limits.max_tracks {
             return Err(MoqError::TrackLimit);
         }
-        self.tracks.insert(key, Track { publisher, kind, subscriptions: Vec::new() });
+        self.tracks.insert(
+            key,
+            Track {
+                publisher,
+                kind,
+                subscriptions: Vec::new(),
+            },
+        );
         Ok(())
     }
 
@@ -191,7 +209,10 @@ impl MoqEngine {
         if self.subscriptions.len() >= self.limits.max_subscriptions {
             return Err(MoqError::SubscriptionLimit);
         }
-        let track = self.tracks.get_mut(track_key).ok_or(MoqError::UnknownTrack)?;
+        let track = self
+            .tracks
+            .get_mut(track_key)
+            .ok_or(MoqError::UnknownTrack)?;
         track.subscriptions.push(subscription_id);
         self.subscriptions.insert(
             subscription_id,
@@ -230,7 +251,9 @@ impl MoqEngine {
         };
 
         for id in subscription_ids {
-            let Some(sub) = self.subscriptions.get_mut(&id) else { continue };
+            let Some(sub) = self.subscriptions.get_mut(&id) else {
+                continue;
+            };
             if sub.policy == QueuePolicy::ReliableReject
                 && (subscription_would_exceed(sub, bytes, self.limits)
                     || engine_would_exceed(
@@ -285,11 +308,11 @@ impl MoqEngine {
         Ok(report)
     }
 
-    pub fn next_object(
-        &mut self,
-        subscription_id: u64,
-    ) -> Result<Option<MediaObject>, MoqError> {
-        let sub = self.subscriptions.get_mut(&subscription_id).ok_or(MoqError::UnknownSubscription)?;
+    pub fn next_object(&mut self, subscription_id: u64) -> Result<Option<MediaObject>, MoqError> {
+        let sub = self
+            .subscriptions
+            .get_mut(&subscription_id)
+            .ok_or(MoqError::UnknownSubscription)?;
         let next = sub.queue.pop_front();
         if let Some(ref object) = next {
             let bytes = object.payload.len();
@@ -301,7 +324,10 @@ impl MoqEngine {
     }
 
     pub fn unsubscribe(&mut self, subscription_id: u64) -> Result<(), MoqError> {
-        let sub = self.subscriptions.remove(&subscription_id).ok_or(MoqError::UnknownSubscription)?;
+        let sub = self
+            .subscriptions
+            .remove(&subscription_id)
+            .ok_or(MoqError::UnknownSubscription)?;
         self.queued_total_bytes = self.queued_total_bytes.saturating_sub(sub.queued_bytes);
         self.queued_total_objects = self.queued_total_objects.saturating_sub(sub.queue.len());
         if let Some(track) = self.tracks.get_mut(&sub.track) {
@@ -319,7 +345,8 @@ impl MoqEngine {
         for id in &subscriptions {
             if let Some(sub) = self.subscriptions.remove(id) {
                 self.queued_total_bytes = self.queued_total_bytes.saturating_sub(sub.queued_bytes);
-                self.queued_total_objects = self.queued_total_objects.saturating_sub(sub.queue.len());
+                self.queued_total_objects =
+                    self.queued_total_objects.saturating_sub(sub.queue.len());
             }
         }
         self.tracks.remove(key);
@@ -361,7 +388,12 @@ mod tests {
 
     fn object(sequence: u64, size: usize) -> MediaObject {
         MediaObject::new(
-            ObjectHeader { group: 0, subgroup: 0, sequence, priority: 1 },
+            ObjectHeader {
+                group: 0,
+                subgroup: 0,
+                sequence,
+                priority: 1,
+            },
             vec![7; size],
         )
     }
@@ -382,8 +414,12 @@ mod tests {
     fn publish_subscribe_routes_objects_in_order() {
         let mut engine = MoqEngine::default();
         let track = key();
-        engine.publish_track(7, track.clone(), MediaKind::Audio).unwrap();
-        engine.subscribe(9, 10, &track, QueuePolicy::RealtimeDropOldest).unwrap();
+        engine
+            .publish_track(7, track.clone(), MediaKind::Audio)
+            .unwrap();
+        engine
+            .subscribe(9, 10, &track, QueuePolicy::RealtimeDropOldest)
+            .unwrap();
         let report = engine.publish_object(7, &track, object(1, 16)).unwrap();
         assert_eq!(report.enqueued, 1);
         assert_eq!(engine.next_object(9).unwrap().unwrap().header.sequence, 1);
@@ -395,8 +431,12 @@ mod tests {
     fn realtime_queue_drops_oldest_to_respect_per_subscriber_limit() {
         let mut engine = MoqEngine::new(limits(24, 64));
         let track = key();
-        engine.publish_track(7, track.clone(), MediaKind::Video).unwrap();
-        engine.subscribe(9, 10, &track, QueuePolicy::RealtimeDropOldest).unwrap();
+        engine
+            .publish_track(7, track.clone(), MediaKind::Video)
+            .unwrap();
+        engine
+            .subscribe(9, 10, &track, QueuePolicy::RealtimeDropOldest)
+            .unwrap();
         engine.publish_object(7, &track, object(1, 16)).unwrap();
         let report = engine.publish_object(7, &track, object(2, 16)).unwrap();
         assert_eq!(report.dropped_oldest, 1);
@@ -408,9 +448,15 @@ mod tests {
     fn reliable_subscriber_rejects_without_blocking_realtime_subscriber() {
         let mut engine = MoqEngine::new(limits(16, 64));
         let track = key();
-        engine.publish_track(7, track.clone(), MediaKind::Data).unwrap();
-        engine.subscribe(9, 10, &track, QueuePolicy::ReliableReject).unwrap();
-        engine.subscribe(10, 11, &track, QueuePolicy::RealtimeDropOldest).unwrap();
+        engine
+            .publish_track(7, track.clone(), MediaKind::Data)
+            .unwrap();
+        engine
+            .subscribe(9, 10, &track, QueuePolicy::ReliableReject)
+            .unwrap();
+        engine
+            .subscribe(10, 11, &track, QueuePolicy::RealtimeDropOldest)
+            .unwrap();
         engine.publish_object(7, &track, object(1, 16)).unwrap();
         let report = engine.publish_object(7, &track, object(2, 16)).unwrap();
         assert_eq!(report.rejected_for_backpressure, 1);
@@ -422,9 +468,15 @@ mod tests {
     fn global_queue_budget_is_enforced_and_released_on_unsubscribe() {
         let mut engine = MoqEngine::new(limits(32, 16));
         let track = key();
-        engine.publish_track(7, track.clone(), MediaKind::Data).unwrap();
-        engine.subscribe(9, 10, &track, QueuePolicy::ReliableReject).unwrap();
-        engine.subscribe(10, 11, &track, QueuePolicy::ReliableReject).unwrap();
+        engine
+            .publish_track(7, track.clone(), MediaKind::Data)
+            .unwrap();
+        engine
+            .subscribe(9, 10, &track, QueuePolicy::ReliableReject)
+            .unwrap();
+        engine
+            .subscribe(10, 11, &track, QueuePolicy::ReliableReject)
+            .unwrap();
         let report = engine.publish_object(7, &track, object(1, 16)).unwrap();
         assert_eq!(report.enqueued, 1);
         assert_eq!(report.rejected_for_backpressure, 1);
@@ -441,10 +493,18 @@ mod tests {
         let mut engine = MoqEngine::new(limits(32, 32));
         let first = key();
         let second = TrackKey::new("user/alice/call-1", "video").unwrap();
-        engine.publish_track(7, first.clone(), MediaKind::Audio).unwrap();
-        engine.publish_track(7, second.clone(), MediaKind::Video).unwrap();
-        engine.subscribe(9, 10, &first, QueuePolicy::RealtimeDropOldest).unwrap();
-        engine.subscribe(10, 11, &second, QueuePolicy::ReliableReject).unwrap();
+        engine
+            .publish_track(7, first.clone(), MediaKind::Audio)
+            .unwrap();
+        engine
+            .publish_track(7, second.clone(), MediaKind::Video)
+            .unwrap();
+        engine
+            .subscribe(9, 10, &first, QueuePolicy::RealtimeDropOldest)
+            .unwrap();
+        engine
+            .subscribe(10, 11, &second, QueuePolicy::ReliableReject)
+            .unwrap();
         engine.publish_object(7, &first, object(1, 16)).unwrap();
         engine.publish_object(7, &second, object(2, 16)).unwrap();
         let report = engine.publish_object(7, &first, object(3, 16)).unwrap();
@@ -463,25 +523,53 @@ mod tests {
         };
         let mut engine = MoqEngine::new(engine_limits);
         let track = key();
-        engine.publish_track(7, track.clone(), MediaKind::Data).unwrap();
-        engine.subscribe(9, 10, &track, QueuePolicy::ReliableReject).unwrap();
-        assert_eq!(engine.publish_object(7, &track, object(1, 0)).unwrap().enqueued, 1);
-        assert_eq!(engine.publish_object(7, &track, object(2, 0)).unwrap().enqueued, 1);
+        engine
+            .publish_track(7, track.clone(), MediaKind::Data)
+            .unwrap();
+        engine
+            .subscribe(9, 10, &track, QueuePolicy::ReliableReject)
+            .unwrap();
+        assert_eq!(
+            engine
+                .publish_object(7, &track, object(1, 0))
+                .unwrap()
+                .enqueued,
+            1
+        );
+        assert_eq!(
+            engine
+                .publish_object(7, &track, object(2, 0))
+                .unwrap()
+                .enqueued,
+            1
+        );
         let report = engine.publish_object(7, &track, object(3, 0)).unwrap();
         assert_eq!(report.rejected_for_backpressure, 1);
         assert_eq!(engine.queued_total_bytes(), 0);
         assert_eq!(engine.queued_total_objects(), 2);
         engine.next_object(9).unwrap();
-        assert_eq!(engine.publish_object(7, &track, object(4, 0)).unwrap().enqueued, 1);
+        assert_eq!(
+            engine
+                .publish_object(7, &track, object(4, 0))
+                .unwrap()
+                .enqueued,
+            1
+        );
     }
 
     #[test]
     fn shared_payload_is_not_duplicated_for_subscribers() {
         let mut engine = MoqEngine::new(limits(64, 128));
         let track = key();
-        engine.publish_track(7, track.clone(), MediaKind::Video).unwrap();
-        engine.subscribe(9, 10, &track, QueuePolicy::ReliableReject).unwrap();
-        engine.subscribe(10, 11, &track, QueuePolicy::ReliableReject).unwrap();
+        engine
+            .publish_track(7, track.clone(), MediaKind::Video)
+            .unwrap();
+        engine
+            .subscribe(9, 10, &track, QueuePolicy::ReliableReject)
+            .unwrap();
+        engine
+            .subscribe(10, 11, &track, QueuePolicy::ReliableReject)
+            .unwrap();
         let media = object(4, 16);
         engine.publish_object(7, &track, media.clone()).unwrap();
         let first = engine.next_object(9).unwrap().unwrap();
@@ -495,18 +583,32 @@ mod tests {
     fn only_track_owner_can_publish_and_objects_are_bounded() {
         let mut engine = MoqEngine::new(limits(8, 16));
         let track = key();
-        engine.publish_track(7, track.clone(), MediaKind::Audio).unwrap();
-        assert_eq!(engine.publish_object(8, &track, object(1, 1)), Err(MoqError::NotPublisher));
-        assert_eq!(engine.publish_object(7, &track, object(1, 33)), Err(MoqError::ObjectTooLarge));
+        engine
+            .publish_track(7, track.clone(), MediaKind::Audio)
+            .unwrap();
+        assert_eq!(
+            engine.publish_object(8, &track, object(1, 1)),
+            Err(MoqError::NotPublisher)
+        );
+        assert_eq!(
+            engine.publish_object(7, &track, object(1, 33)),
+            Err(MoqError::ObjectTooLarge)
+        );
     }
 
     #[test]
     fn unpublishing_releases_all_subscriber_queue_accounting() {
         let mut engine = MoqEngine::new(limits(64, 128));
         let track = key();
-        engine.publish_track(7, track.clone(), MediaKind::Audio).unwrap();
-        engine.subscribe(9, 10, &track, QueuePolicy::ReliableReject).unwrap();
-        engine.subscribe(10, 11, &track, QueuePolicy::ReliableReject).unwrap();
+        engine
+            .publish_track(7, track.clone(), MediaKind::Audio)
+            .unwrap();
+        engine
+            .subscribe(9, 10, &track, QueuePolicy::ReliableReject)
+            .unwrap();
+        engine
+            .subscribe(10, 11, &track, QueuePolicy::ReliableReject)
+            .unwrap();
         engine.publish_object(7, &track, object(1, 16)).unwrap();
         assert_eq!(engine.queued_total_bytes(), 32);
         assert_eq!(engine.unpublish_track(7, &track).unwrap(), 2);
