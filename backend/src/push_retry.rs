@@ -384,6 +384,7 @@ mod tests {
         let transport = RecordingTransport::rejecting(PushDeliveryError::Unreachable);
         let mut queue = RetryQueue::new();
         let mut open = entry(Uuid::nil(), 1_000);
+        assert!(!open.is_exhausted());
         open.next_attempt_epoch_secs = 1_000;
         queue.enqueue(open, 1_000);
         for step in 0..RING_FRESHNESS_SECS {

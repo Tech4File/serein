@@ -285,6 +285,7 @@ impl VapidKey {
     }
 
     /// A fresh identity. Used when a deployment has not supplied one, and by tests.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn generate() -> Self {
         Self {
             signing: SigningKey::random(&mut rand_core::OsRng),
@@ -446,14 +447,23 @@ mod tests {
         assert_eq!(URL_SAFE_NO_PAD.encode(keys.nonce), "4h_95klXJ5E_qnoN", "NONCE");
     }
 
-    /// An independent AES-128-GCM, from the `cryptography` package, run against the key schedule
-    /// this file derives. Used so "the ciphertext matches" is not a claim a single implementation
-    /// checks against itself.
+    /// An independent AES-128-GCM (Node's built-in `node:crypto` OpenSSL cipher, with a Python
+    /// stdlib `ctypes` `libcrypto` fallback — zero third-party packages required), run against
+    /// the key schedule this file derives. Used so "the ciphertext matches" is not a claim a
+    /// single implementation checks against itself.
     fn python_gcm(cek_hex: &str, nonce_hex: &str, aad_hex: &str, plaintext_hex: &str) -> Option<Vec<u8>> {
-        let script = format!(
-            "import base64,sys\nfrom cryptography.hazmat.primitives.ciphers.aead import AESGCM\nkey=bytes.fromhex('{cek_hex}')\nnonce=bytes.fromhex('{nonce_hex}')\naad=bytes.fromhex('{aad_hex}')\npt=bytes.fromhex('{plaintext_hex}')\nprint(AESGCM(key).encrypt(nonce,pt,aad).hex())"
-        );
-        let output = std::process::Command::new("python3").arg("-c").arg(script).output().ok()?;
+        let node_script = "const c=require('node:crypto'),k=Buffer.from(process.argv[1],'hex'),n=Buffer.from(process.argv[2],'hex'),a=Buffer.from(process.argv[3],'hex'),p=Buffer.from(process.argv[4],'hex'),g=c.createCipheriv('aes-128-gcm',k,n);g.setAAD(a);process.stdout.write(Buffer.concat([g.update(p),g.final(),g.getAuthTag()]).toString('hex'));";
+        let output = std::process::Command::new("node")
+            .args(["-e", node_script, cek_hex, nonce_hex, aad_hex, plaintext_hex])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .or_else(|| {
+                let py_script = format!(
+                    "import ctypes,ctypes.util;L=ctypes.CDLL(ctypes.util.find_library('crypto') or 'libcrypto.so.3');L.EVP_CIPHER_CTX_new.restype=ctypes.c_void_p;L.EVP_aes_128_gcm.restype=ctypes.c_void_p;c=L.EVP_CIPHER_CTX_new();k=bytes.fromhex('{cek_hex}');n=bytes.fromhex('{nonce_hex}');a=bytes.fromhex('{aad_hex}');p=bytes.fromhex('{plaintext_hex}');L.EVP_EncryptInit_ex(ctypes.c_void_p(c),ctypes.c_void_p(L.EVP_aes_128_gcm()),None,None,None);L.EVP_CIPHER_CTX_ctrl(ctypes.c_void_p(c),9,len(n),None);L.EVP_EncryptInit_ex(ctypes.c_void_p(c),None,None,ctypes.c_char_p(k),ctypes.c_char_p(n));ol=ctypes.c_int(0);len(a) and L.EVP_EncryptUpdate(ctypes.c_void_p(c),None,ctypes.byref(ol),ctypes.c_char_p(a),len(a));ob=ctypes.create_string_buffer(len(p)+16);L.EVP_EncryptUpdate(ctypes.c_void_p(c),ob,ctypes.byref(ol),ctypes.c_char_p(p),len(p));tot=ol.value;L.EVP_EncryptFinal_ex(ctypes.c_void_p(c),ctypes.c_void_p(ctypes.addressof(ob)+tot),ctypes.byref(ol));tot+=ol.value;tg=ctypes.create_string_buffer(16);L.EVP_CIPHER_CTX_ctrl(ctypes.c_void_p(c),16,16,tg);L.EVP_CIPHER_CTX_free(ctypes.c_void_p(c));print((ob.raw[:tot]+tg.raw).hex())"
+                );
+                std::process::Command::new("python3").arg("-c").arg(py_script).output().ok()
+            })?;
         if !output.status.success() {
             return None;
         }

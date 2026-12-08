@@ -25,11 +25,9 @@ import json
 import sys
 from pathlib import Path
 
-try:  # pragma: no cover
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-except ImportError:  # pragma: no cover
-    sys.exit("this script needs the 'cryptography' package (pip install cryptography)")
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.generate_server_identity_fixture import public_bytes, scalar
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "apps" / "web-call-companion" / "manifest.json"
@@ -41,15 +39,12 @@ KEY_SEED = b"serein-web-call-companion-extension-identity-v1"
 DOMAIN = "serein/web-call-companion-extension-identity/v1"
 
 
+# Fixed ASN.1 DER SubjectPublicKeyInfo prefix for an uncompressed P-256 (secp256r1) point.
+P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+
+
 def spki_der() -> bytes:
-    order = int("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16)
-    digest = hashlib.sha256(b"serein-fixture/v1:" + KEY_SEED).digest()
-    scalar = int.from_bytes(digest, "big") % (order - 1) + 1
-    key = ec.derive_private_key(scalar, ec.SECP256R1())
-    return key.public_key().public_bytes(
-        serialization.Encoding.DER,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
+    return P256_SPKI_PREFIX + public_bytes(scalar(KEY_SEED))
 
 
 def extension_id(spki: bytes) -> str:

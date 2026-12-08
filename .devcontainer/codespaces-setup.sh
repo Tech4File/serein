@@ -11,6 +11,8 @@ command -v node >/dev/null || { echo "Node.js is missing from the Codespaces fea
 command -v python3 >/dev/null || { echo "Python 3 is missing from the Codespaces feature setup." >&2; exit 1; }
 command -v docker >/dev/null || { echo "Docker CLI is missing; enable the Docker-in-Docker feature." >&2; exit 1; }
 
+chmod +x start.sh backend/start.sh backend/tests/api-smoke.sh .devcontainer/codespaces-setup.sh scripts/*.sh 2>/dev/null || true
+
 # pipx 1.19.3 rejects the Python feature's group-writable shared environment.
 PIPX_VERSION=1.19.2
 PIPX_HOME="$HOME/.local/share/pipx"
@@ -33,11 +35,11 @@ if ! rustup toolchain list | grep -Fq "${RUST_TOOLCHAIN}-"; then
 fi
 rustup target add --toolchain "$RUST_TOOLCHAIN" wasm32-unknown-unknown
 
-# Serein's Cargo dependencies include native build steps (AWS-LC); install only
-# system build tools, not additional application/runtime Rust dependencies.
+# Serein's Cargo dependencies include native build steps (AWS-LC) and the Android pure-Java
+# syntax gate uses javac; install only system build tools, not additional Rust dependencies.
 if command -v apt-get >/dev/null && command -v sudo >/dev/null; then
   sudo apt-get update
-  sudo apt-get install -y --no-install-recommends build-essential cmake perl pkg-config
+  sudo apt-get install -y --no-install-recommends build-essential cmake perl pkg-config default-jdk-headless
   sudo rm -rf /var/lib/apt/lists/*
 fi
 

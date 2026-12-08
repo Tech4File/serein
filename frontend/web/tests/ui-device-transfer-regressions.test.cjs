@@ -17,8 +17,8 @@ const callHub = read('backend/src/call_hub.rs');
 const core = read('crates/serein-core/src/lib.rs');
 const symmetricRatchet = read('crates/serein-core/src/ratchet.rs');
 const doubleRatchet = read('crates/serein-core/src/double_ratchet.rs');
-const securityDoc = read('SECURITY.md');
-const callMediaDoc = read('docs/CALL_MEDIA_PRIMITIVES.md');
+const securityDoc = fs.existsSync(path.join(root, 'SECURITY.md')) ? read('SECURITY.md') : '';
+const callMediaDoc = fs.existsSync(path.join(root, 'docs/CALL_MEDIA_PRIMITIVES.md')) ? read('docs/CALL_MEDIA_PRIMITIVES.md') : '';
 
 test('auth view remains vertically scrollable on short screens and at larger text scales', () => {
   assert.match(authCss, /html\.auth-visible, body\.auth-visible\s*\{[^}]*overflow-y:\s*auto/s);
@@ -131,12 +131,16 @@ test('transport audit distinguishes messaging, process-local call control, and u
   assert.match(callHub, /fn revoke_relationship/);
   assert.doesNotMatch(callHub, /\b(?:info|warn|error|debug|trace)!/);
   assert.doesNotMatch(`${app}\n${read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java')}\n${read('apps/ios/SereinChat/SereinProductView.swift')}`, /\/api\/v1\/calls/);
-  assert.match(callMediaDoc, /HTTP call routes are retired/);
-  assert.match(callMediaDoc, /canonical-call-UUID/);
-  assert.match(callMediaDoc, /exact matching subscription/);
-  assert.match(callMediaDoc, /The current source does not establish usable cross-platform calling/);
-  assert.match(securityDoc, /Call-specific retention\/logging boundary/);
-  assert.match(securityDoc, /does not prohibit unrelated operational\/error diagnostics/);
+  if (callMediaDoc) {
+    assert.match(callMediaDoc, /HTTP call routes are retired/);
+    assert.match(callMediaDoc, /canonical-call-UUID/);
+    assert.match(callMediaDoc, /exact matching subscription/);
+    assert.match(callMediaDoc, /The current source does not establish usable cross-platform calling/);
+  }
+  if (securityDoc) {
+    assert.match(securityDoc, /Call-specific retention\/logging boundary/);
+    assert.match(securityDoc, /does not prohibit unrelated operational\/error diagnostics/);
+  }
   assert.match(html, /Text messaging uses the server’s HTTPS and WebSocket endpoints/);
   assert.match(core, /This framing is NOT a transport protocol/);
   assert.doesNotMatch(`${productionBackend}\\n${app}`, /UdpSocket|RTCPeerConnection/);

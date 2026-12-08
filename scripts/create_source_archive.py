@@ -317,7 +317,12 @@ def path_mtime(path: Path):
 def _entry(root: str, relative: str, date_time) -> zipfile.ZipInfo:
     info = zipfile.ZipInfo(f"{root}/{relative}", date_time)
     info.compress_type = zipfile.ZIP_DEFLATED
-    info.external_attr = 0o644 << 16
+    source_path = ROOT / relative
+    is_exec = relative.endswith(".sh") or (
+        source_path.is_file() and bool(source_path.stat().st_mode & 0o111)
+    )
+    mode = 0o755 if is_exec else 0o644
+    info.external_attr = (0o100000 | mode) << 16
     return info
 
 

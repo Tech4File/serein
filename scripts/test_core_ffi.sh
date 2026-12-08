@@ -63,6 +63,8 @@ int main(int argc, char **argv) {
     if (serein_core_call_lifecycle_peer_identity_verified(call) != 1) return 31;
     if (serein_core_call_lifecycle_epoch_verified(call, 1, 1) != 1) return 32;
     if (serein_core_call_lifecycle_layer1_confirmed(call) != 1 || serein_core_call_lifecycle_layer2_confirmed(call) != 1) return 33;
+    if (serein_core_call_lifecycle_media_ready(call, 10) != -4 || serein_core_call_lifecycle_mutual_media_ready(call) != 0) return 33;
+    if (serein_core_call_lifecycle_mutual_media_confirmed(call) != 1 || serein_core_call_lifecycle_mutual_media_ready(call) != 1) return 33;
     if (serein_core_call_lifecycle_media_ready(call, 10) != 1 || serein_core_call_lifecycle_phase(call) != 3) return 34;
     if (serein_core_call_lifecycle_connected_elapsed_ms(call, 15) != 5) return 35;
     if (serein_core_call_lifecycle_begin_reconnect(call, 20) != 1 || serein_core_call_lifecycle_phase(call) != 4) return 36;
@@ -80,6 +82,7 @@ int main(int argc, char **argv) {
     if (serein_core_call_lifecycle_epoch_verified(resume, 1, 1) != 1) return 43;
     if (serein_core_call_lifecycle_layer1_confirmed(resume) != 1) return 44;
     if (serein_core_call_lifecycle_layer2_confirmed(resume) != 1) return 45;
+    if (serein_core_call_lifecycle_mutual_media_confirmed(resume) != 1) return 45;
     if (serein_core_call_lifecycle_media_ready(resume, 10) != 1) return 46;
     if (serein_core_call_lifecycle_begin_reconnect(resume, 20) != 1) return 47;
     if (serein_core_call_lifecycle_resume_connected(resume, 30) != -4) return 48;
@@ -87,6 +90,8 @@ int main(int argc, char **argv) {
     if (serein_core_call_lifecycle_epoch_verified(resume, 1, 1) != 1) return 50;
     if (serein_core_call_lifecycle_layer1_confirmed(resume) != 1) return 51;
     if (serein_core_call_lifecycle_layer2_confirmed(resume) != 1) return 52;
+    if (serein_core_call_lifecycle_resume_connected(resume, 30) != -4) return 52;
+    if (serein_core_call_lifecycle_mutual_media_confirmed(resume) != 1) return 52;
     if (serein_core_call_lifecycle_resume_connected(resume, 30) != 1) return 53;
     if (serein_core_call_lifecycle_phase(resume) != 3) return 54;
     /* 10 ms of pre-reconnect media plus 10 ms after resume. */

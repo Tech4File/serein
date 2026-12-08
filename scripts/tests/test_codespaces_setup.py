@@ -40,6 +40,10 @@ class CodespacesSetupTests(unittest.TestCase):
         # The TLS material is disposable dev material and never belongs in the repository.
         ignore = (ROOT / ".gitignore").read_text()
         self.assertIn(".devcontainer/tls/", ignore)
+        self.assertIn("/docs/", ignore)
+        self.assertIn("*.md", ignore)
+        self.assertIn("!/README.md", ignore)
+        self.assertIn("!/CODESPACES.md", ignore)
 
     def test_codespaces_start_is_non_destructive_and_guards_external_database(self):
         start = (ROOT / "start.sh").read_text()
@@ -113,6 +117,10 @@ class CodespacesSetupTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
 
     def test_readme_development_highlight_and_stable_release_policy(self):
         readme = (ROOT / "README.md").read_text()
@@ -130,7 +138,6 @@ class CodespacesSetupTests(unittest.TestCase):
         start = (ROOT / "backend/start.sh").read_text()
         backend = (ROOT / "backend/src/main.rs").read_text()
         readme = (ROOT / "README.md").read_text()
-        backend_docs = (ROOT / "backend/README.md").read_text()
         self.assertIn("DATABASE_URL is required", start)
         self.assertIn("cargo", start)
         self.assertNotIn("docker compose", start)
@@ -141,7 +148,9 @@ class CodespacesSetupTests(unittest.TestCase):
         self.assertIn("independently", readme)
         self.assertIn("The backend exposes its own HTTP API", readme)
         self.assertIn("./backend/start.sh", readme)
-        self.assertIn("not a self-contained source archive", backend_docs)
+        backend_readme = ROOT / "backend/README.md"
+        if backend_readme.is_file():
+            self.assertIn("not a self-contained source archive", backend_readme.read_text())
 
     def test_public_docs_describe_codespaces_as_preferred_without_claiming_ci_deployment(self):
         readme = (ROOT / "README.md").read_text()

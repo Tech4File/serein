@@ -36,5 +36,8 @@ local.properties
 !/README.md
 !/CODESPACES.md
 
+# Archive verification stamp is a local companion to serein-source.zip.
+/ARCHIVE_STAMP.txt
+
 # Disposable TLS material for the local QUIC/call relay (scripts/dev_quic_tls.py).
 .devcontainer/tls/

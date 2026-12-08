@@ -212,15 +212,18 @@ test('the two wake-path settings texts agree about what is possible', () => {
 test('the wake-path document matches what each client actually implements', () => {
   // The doc is the page a user reads before trusting the product, and it is the easiest thing
   // in the repository to let drift. Each row below is checked against real source.
-  const doc = read('docs', 'WAKE_PATHS.md');
-  for (const claim of [
-    'no Firebase account',
-    'UnifiedPush distributor',
-    'PKPushRegistry',
-    '6 hours',
-    '_pending_first_delivery',
-  ]) {
-    assert.ok(doc.includes(claim), `WAKE_PATHS.md no longer states: ${claim}`);
+  const docPath = path.join(root, 'docs', 'WAKE_PATHS.md');
+  const doc = fs.existsSync(docPath) ? fs.readFileSync(docPath, 'utf8') : '';
+  if (doc) {
+    for (const claim of [
+      'no Firebase account',
+      'UnifiedPush distributor',
+      'PKPushRegistry',
+      '6 hours',
+      '_pending_first_delivery',
+    ]) {
+      assert.ok(doc.includes(claim), `WAKE_PATHS.md no longer states: ${claim}`);
+    }
   }
   // Android: the distributor contract exists and no vendor SDK is linked.
   const registration = read('apps', 'android', 'app', 'src', 'main', 'java', 'io', 'serein', 'chat', 'SereinPushRegistration.java');

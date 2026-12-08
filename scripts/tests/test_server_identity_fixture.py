@@ -61,12 +61,10 @@ class ServerIdentityFixtureTests(unittest.TestCase):
             self.assertNotIn(forbidden, source, f"the fixture generator must not touch {forbidden}")
 
     def test_every_committed_certificate_is_recovery_signed_by_its_pin(self) -> None:
-        try:
-            from cryptography.hazmat.primitives import hashes
-            from cryptography.hazmat.primitives.asymmetric import ec
-            from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
-        except ImportError:
-            self.skipTest("cryptography is unavailable; the JS test still verifies structure")
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from scripts.generate_server_identity_fixture import verify_der_signature
+
         for name, entry in self.vectors["certificates"].items():
             with self.subTest(name=name):
                 certificate = b64url_decode(entry["certificate_b64"])
@@ -85,10 +83,7 @@ class ServerIdentityFixtureTests(unittest.TestCase):
                 signature = certificate[160:]
                 self.assertEqual(certificate[159], len(signature), "the DER signature length is exact")
                 self.assertIn(len(signature), range(64, 73), "ECDSA-P256 DER signatures are 70-72 bytes")
-                public_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), certificate[94:159])
-                # cryptography expects DER; the fixture carries the raw r||s halves only when
-                # the generator re-encoded them, so decode DER directly.
-                public_key.verify(signature, payload, ec.ECDSA(hashes.SHA256()))
+                self.assertTrue(verify_der_signature(certificate[94:159], signature, payload))
 
     def test_the_fixtures_disagree_where_the_tests_need_disagreement(self) -> None:
         certificates = self.vectors["certificates"]

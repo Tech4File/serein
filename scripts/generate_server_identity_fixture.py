@@ -4,7 +4,7 @@
 The Web call bridge refuses to carry a session whose server identity the page cannot
 reconcile with its own pin store. Testing that refusal needs real certificates, real
 recovery signatures and real pins — not hand-written bytes — so this script issues them
-from fixed, published seeds.
+from fixed, published seeds using pure-stdlib NIST P-256 and RFC 6979 ECDSA-SHA256.
 
 **These keys are test vectors.** They are derived from public seeds below, they sign
 nothing but fixtures, and they must never be used to serve a hub. The provisioning tool
@@ -19,15 +19,10 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import json
 import sys
 from pathlib import Path
-
-try:  # pragma: no cover - exercised only when the dependency is missing
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.asymmetric import ec
-except ImportError:  # pragma: no cover
-    sys.exit("this fixture generator needs the 'cryptography' package (pip install cryptography)")
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "frontend/web/tests/fixtures/server-identity-vectors.json"
@@ -37,6 +32,15 @@ CERTIFICATE_MAGIC = b"SRID"
 PIN_MAGIC = b"SRIP"
 VERSION = 1
 PUBKEY_LEN = 65
+
+# NIST P-256 (secp256r1) domain parameters (FIPS 186-4).
+P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+P256_A = P256_P - 3
+P256_G = (
+    0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+    0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5,
+)
 
 # Published, non-secret seeds. Changing one changes every fixture and every test that
 # pins these values, which is exactly the intent: drift must be deliberate.
@@ -50,32 +54,123 @@ SEEDS = {
 }
 
 
+def p256_add(p1: tuple[int, int] | None, p2: tuple[int, int] | None) -> tuple[int, int] | None:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % P256_P == 0:
+            return None
+        lam = (3 * x1 * x1 + P256_A) * pow(2 * y1, -1, P256_P) % P256_P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, P256_P) % P256_P
+    x3 = (lam * lam - x1 - x2) % P256_P
+    y3 = (lam * (x1 - x3) - y1) % P256_P
+    return (x3, y3)
+
+
+def p256_mul(k: int, point: tuple[int, int] = P256_G) -> tuple[int, int]:
+    result: tuple[int, int] | None = None
+    addend: tuple[int, int] | None = point
+    while k:
+        if k & 1:
+            result = p256_add(result, addend)
+        addend = p256_add(addend, addend)
+        k >>= 1
+    assert result is not None
+    return result
+
+
 def scalar(seed: bytes) -> int:
     """Deterministic, range-checked private scalar (1 <= d < n)."""
-    order = ec.SECP256R1().key_size and int(
-        "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16
-    )
     digest = hashlib.sha256(b"serein-fixture/v1:" + seed).digest()
-    candidate = int.from_bytes(digest, "big") % (order - 1) + 1
-    return candidate
+    return int.from_bytes(digest, "big") % (P256_N - 1) + 1
 
 
-def key_for(seed: bytes) -> ec.EllipticCurvePrivateKey:
-    return ec.derive_private_key(scalar(seed), ec.SECP256R1())
+def key_for(seed: bytes) -> int:
+    return scalar(seed)
 
 
-def public_bytes(key: ec.EllipticCurvePrivateKey) -> bytes:
-    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
-    raw = key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+def public_bytes(private_scalar: int) -> bytes:
+    x, y = p256_mul(private_scalar)
+    raw = b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
     assert len(raw) == PUBKEY_LEN
     return raw
 
 
-def sign(key: ec.EllipticCurvePrivateKey, payload: bytes) -> bytes:
+def _rfc6979_k(private_scalar: int, digest: bytes) -> int:
+    x = private_scalar.to_bytes(32, "big")
+    h1 = (int.from_bytes(digest, "big") % P256_N).to_bytes(32, "big")
+    v = b"\x01" * 32
+    k = b"\x00" * 32
+    k = hmac.new(k, v + b"\x00" + x + h1, hashlib.sha256).digest()
+    v = hmac.new(k, v, hashlib.sha256).digest()
+    k = hmac.new(k, v + b"\x01" + x + h1, hashlib.sha256).digest()
+    v = hmac.new(k, v, hashlib.sha256).digest()
+    while True:
+        v = hmac.new(k, v, hashlib.sha256).digest()
+        candidate = int.from_bytes(v, "big")
+        if 1 <= candidate < P256_N:
+            return candidate
+        k = hmac.new(k, v + b"\x00", hashlib.sha256).digest()
+        v = hmac.new(k, v, hashlib.sha256).digest()
+
+
+def _der_int(value: int) -> bytes:
+    raw = value.to_bytes((value.bit_length() + 7) // 8 or 1, "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return b"\x02" + bytes([len(raw)]) + raw
+
+
+def sign(private_scalar: int, payload: bytes) -> bytes:
     # RFC 6979 deterministic ECDSA: the fixture bytes must be identical on every machine and
-    # every run, or `--check` would fail for reasons that have nothing to do with drift.
-    return key.sign(payload, ec.ECDSA(hashes.SHA256(), deterministic_signing=True))
+    # every run, with zero third-party packages required.
+    digest = hashlib.sha256(payload).digest()
+    z = int.from_bytes(digest, "big")
+    k = _rfc6979_k(private_scalar, digest)
+    rx, _ = p256_mul(k)
+    r = rx % P256_N
+    s = pow(k, -1, P256_N) * (z + r * private_scalar) % P256_N
+    body = _der_int(r) + _der_int(s)
+    return b"\x30" + bytes([len(body)]) + body
+
+
+def verify_der_signature(public_point: bytes, signature: bytes, payload: bytes) -> bool:
+    """Verify an ASN.1 DER ECDSA-P256-SHA256 signature against an uncompressed SEC1 point."""
+    if len(public_point) != 65 or public_point[0] != 0x04:
+        return False
+    if len(signature) < 8 or signature[0] != 0x30 or signature[1] != len(signature) - 2:
+        return False
+    idx = 2
+    if signature[idx] != 0x02:
+        return False
+    r_len = signature[idx + 1]
+    r_bytes = signature[idx + 2 : idx + 2 + r_len]
+    idx += 2 + r_len
+    if idx + 2 > len(signature) or signature[idx] != 0x02:
+        return False
+    s_len = signature[idx + 1]
+    s_bytes = signature[idx + 2 : idx + 2 + s_len]
+    if idx + 2 + s_len != len(signature):
+        return False
+    r = int.from_bytes(r_bytes, "big")
+    s = int.from_bytes(s_bytes, "big")
+    if not (1 <= r < P256_N and 1 <= s < P256_N):
+        return False
+    qx = int.from_bytes(public_point[1:33], "big")
+    qy = int.from_bytes(public_point[33:65], "big")
+    z = int.from_bytes(hashlib.sha256(payload).digest(), "big")
+    w = pow(s, -1, P256_N)
+    u1 = z * w % P256_N
+    u2 = r * w % P256_N
+    point = p256_add(p256_mul(u1, P256_G), p256_mul(u2, (qx, qy)))
+    if point is None:
+        return False
+    return point[0] % P256_N == r
 
 
 def b64u(raw: bytes) -> str:
@@ -86,7 +181,7 @@ def certificate(
     server_id: bytes,
     generation: int,
     identity_public: bytes,
-    recovery_key: ec.EllipticCurvePrivateKey,
+    recovery_key: int,
     recovery_public: bytes,
 ) -> bytes:
     payload = (
@@ -112,15 +207,7 @@ def certificate(
 
 
 def pinned_pin(certificate_wire: bytes) -> bytes:
-    """The pin the shared core derives for a certificate.
-
-    Not a cosmetic detail: `ServerIdentityPin` *is* 94 bytes of magic, version, server id,
-    generation and recovery key, and `verify_update` adopts the certificate's generation
-    into it. So the stored pin's generation follows the certificate, while rollback is
-    still refused against it. Hard-coding generation 1 for every fixture would have
-    produced vectors the real core rejects — exactly the kind of fixture that makes a
-    test look green while the shipped path fails.
-    """
+    """The pin the shared core derives for a certificate."""
     server_id = certificate_wire[5:21]
     generation = int.from_bytes(certificate_wire[21:29], "big")
     recovery_public = certificate_wire[94:159]
@@ -184,9 +271,6 @@ def build() -> dict:
             )
         },
         "malformed": {
-            # A pin for the right server and recovery key, but with a generation the page
-            # never accepted, and the wrong magic: adoption must refuse both without
-            # touching stored trust.
             "future_generation_pin_b64": b64u(pin(server_id, 9, recovery_public)),
             "wrong_magic_pin_b64": b64u(b"SRIX" + pin(server_id, 1, recovery_public)[4:]),
             "short_pin_b64": b64u(pin(server_id, 1, recovery_public)[:93]),
@@ -202,8 +286,6 @@ def main() -> int:
     args = parser.parse_args()
     rendered = json.dumps(build(), indent=2, sort_keys=True) + "\n"
     if args.check_json:
-        # Used when the JSON serializer in another interpreter differs (it must not, but a
-        # byte-level diff is a bad reason for a security-relevant fixture check to fail).
         try:
             committed = json.loads(Path(args.check_json).read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:

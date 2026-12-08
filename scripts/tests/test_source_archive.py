@@ -9,6 +9,10 @@ import json
 import time
 import zipfile
 
+import sys
+if str(Path(__file__).resolve().parents[2]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from scripts.create_source_archive import (ROOT, check, included, newest_source, path_mtime, source_digest,
                                            stamp, stamp_line, tree_digest, verify, write_stamp_file)
 
@@ -51,6 +55,16 @@ class SourceArchiveSafetyTests(unittest.TestCase):
 
 class SourceArchiveEvidenceTests(unittest.TestCase):
     """0.5.83-dev: an archive must identify itself and say when it was built."""
+
+    def test_shell_scripts_preserve_executable_mode_in_archive(self):
+        archive = ROOT / "serein-source.zip"
+        if not archive.is_file():
+            self.skipTest("no canonical archive to check")
+        with zipfile.ZipFile(archive) as opened:
+            for rel in ("start.sh", "backend/start.sh", ".devcontainer/codespaces-setup.sh", "scripts/codespaces-check.sh"):
+                info = opened.getinfo(f"{ROOT.name}/{rel}")
+                mode = (info.external_attr >> 16) & 0o777
+                self.assertEqual(mode, 0o755, f"{rel} must be executable (0o755) in ZIP, got {oct(mode)}")
 
     def test_entry_timestamps_are_real_not_1980(self):
         stamp = path_mtime(Path(__file__))
