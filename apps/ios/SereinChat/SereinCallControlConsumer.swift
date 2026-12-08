@@ -91,10 +91,13 @@ final class SereinCallControlConsumer {
         guard envelope.callID == Self.uuidBytes(callID), envelope.membershipEpoch == event.membershipEpoch,
               envelope.senderDeviceID == Self.uuidBytes(senderDeviceID),
               envelope.recipientDeviceID == localDeviceBytes,
-              envelope.kind == 1 || envelope.kind == 2 else { throw RatchetError.operationFailed }
+              envelope.kind == 1 || envelope.kind == 2 || envelope.kind == 9 else { throw RatchetError.operationFailed }
         let setup = try SereinCoreBridge.decodeCallSetupBody(kind: envelope.kind, body: envelope.body)
         guard (envelope.kind == 1 && (setup.phase == 1 || setup.phase == 2))
-                || (envelope.kind == 2 && setup.phase == 1) else { throw RatchetError.invalidInput }
+                || (envelope.kind == 2 && setup.phase == 1)
+                || (envelope.kind == 9 && setup.phase == 1
+                    && setup.payload.count == SereinCallRejoinDriver.payloadBytes
+                    && setup.payload.first == SereinCallRejoinDriver.bodyTag) else { throw RatchetError.invalidInput }
         return SereinVerifiedCallSetupControl(callID: callID, membershipEpoch: event.membershipEpoch,
             senderUserID: senderUserID, senderDeviceID: senderDeviceID, recipientDeviceID: localDeviceID,
             kind: envelope.kind, phase: setup.phase, payload: setup.payload)

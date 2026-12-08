@@ -17,6 +17,119 @@ pub const REASSEMBLY_TTL_MS: u64 = 2_000;
 const MAGIC: &[u8; 4] = b"SCMP";
 const SCMF_MAGIC: &[u8; 4] = b"SCMF";
 
+/// One unencrypted MOQT object datagram is one sealed fragment, so every object carries its
+/// own plaintext header ahead of the fragment. Without it a receiver has to *assume* which
+/// track an object belongs to: MOQT track aliases are chosen by whoever allocates them, and
+/// the relay allocates the subscriber alias, so the alias a publisher stamps on its own
+/// datagrams never reaches the far endpoint. The header names the track in terms both
+/// endpoints already hold, and is validated by the same code on both sides.
+pub const MEDIA_OBJECT_MAGIC: &[u8; 4] = b"SRMO";
+/// 4 MAGIC | 1 VERSION | 1 MEDIA_KIND | 16 call_id | 8 membership_epoch (BE)
+/// | 16 sender_device_id — exactly 46 bytes.
+pub const MEDIA_OBJECT_HEADER_BYTES: usize = 46;
+pub const MEDIA_KIND_AUDIO: u8 = 1;
+pub const MEDIA_KIND_VIDEO: u8 = 2;
+/// Largest object a receiver will accept: the header plus a maximal encrypted fragment.
+pub const MAX_MEDIA_OBJECT_BYTES: usize = MEDIA_OBJECT_HEADER_BYTES + MAX_OBJECT_BYTES;
+
+/// Public track identity carried in the clear on every media object.
+///
+/// Exactly the tuple the relay already authorizes per track; it reveals nothing the relay
+/// did not already route on, and it lets a receiver attribute an object to a track before it
+/// has seen a track response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MediaObjectTrack {
+    pub media_kind: u8,
+    pub call_id: [u8; 16],
+    pub membership_epoch: u64,
+    pub sender_device_id: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MediaObjectError {
+    InvalidObject,
+    InvalidTrack,
+}
+
+fn validate_media_track(track: &MediaObjectTrack) -> Result<(), MediaObjectError> {
+    if track.call_id.iter().all(|byte| *byte == 0)
+        || track.sender_device_id.iter().all(|byte| *byte == 0)
+        || track.membership_epoch == 0
+        || !matches!(track.media_kind, MEDIA_KIND_AUDIO | MEDIA_KIND_VIDEO)
+    {
+        return Err(MediaObjectError::InvalidTrack);
+    }
+    Ok(())
+}
+
+/// `track header || encrypted fragment`, bounded so a receiver can frame it before parsing.
+pub fn encode_media_object(
+    track: &MediaObjectTrack,
+    fragment: &[u8],
+) -> Result<Vec<u8>, MediaObjectError> {
+    validate_media_track(track)?;
+    if fragment.is_empty() || fragment.len() > MAX_OBJECT_BYTES {
+        return Err(MediaObjectError::InvalidObject);
+    }
+    let mut object = Vec::with_capacity(MEDIA_OBJECT_HEADER_BYTES + fragment.len());
+    object.extend_from_slice(MEDIA_OBJECT_MAGIC);
+    object.push(1);
+    object.push(track.media_kind);
+    object.extend_from_slice(&track.call_id);
+    object.extend_from_slice(&track.membership_epoch.to_be_bytes());
+    object.extend_from_slice(&track.sender_device_id);
+    object.extend_from_slice(fragment);
+    Ok(object)
+}
+
+/// Parse a media object into its declared track and its still-encrypted fragment.
+///
+/// Rejects anything that is not exactly one canonical header plus a bounded fragment, so a
+/// truncated, padded or unsupported object is refused rather than guessed at.
+pub fn decode_media_object(
+    object: &[u8],
+) -> Result<(MediaObjectTrack, &[u8]), MediaObjectError> {
+    if object.len() <= MEDIA_OBJECT_HEADER_BYTES
+        || object.len() > MAX_MEDIA_OBJECT_BYTES
+        || object.get(..4) != Some(MEDIA_OBJECT_MAGIC)
+        || object[4] != 1
+    {
+        return Err(MediaObjectError::InvalidObject);
+    }
+    let mut call_id = [0u8; 16];
+    call_id.copy_from_slice(&object[6..22]);
+    let mut epoch_bytes = [0u8; 8];
+    epoch_bytes.copy_from_slice(&object[22..30]);
+    let mut sender_device_id = [0u8; 16];
+    sender_device_id.copy_from_slice(&object[30..46]);
+    let track = MediaObjectTrack {
+        media_kind: object[5],
+        call_id,
+        membership_epoch: u64::from_be_bytes(epoch_bytes),
+        sender_device_id,
+    };
+    validate_media_track(&track).map_err(|_| MediaObjectError::InvalidObject)?;
+    let fragment = &object[MEDIA_OBJECT_HEADER_BYTES..];
+    if fragment.len() > MAX_OBJECT_BYTES {
+        return Err(MediaObjectError::InvalidObject);
+    }
+    // A declared header must agree with the fragment's own authenticated route header.
+    let parsed = parse_fragment(fragment).map_err(|_| MediaObjectError::InvalidObject)?;
+    let route = &parsed.frame_header;
+    // SCMF layout: 4 MAGIC | 1 VERSION @4 | 1 media kind @5 | 1 flags @6 | 2 reserved @7
+    // | 16 call_id @9 | 16 sender @25 | 16 recipient @41 | 8 sequence @57 | 4 plaintext len @65.
+    // The epoch is not in the frame header; the relay binds it through the MOQT group id.
+    if route.len() != SCMF_HEADER_BYTES
+        || route.get(..4) != Some(SCMF_MAGIC)
+        || route[5] != track.media_kind
+        || route[9..25] != track.call_id
+        || route[25..41] != track.sender_device_id
+    {
+        return Err(MediaObjectError::InvalidObject);
+    }
+    Ok((track, fragment))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketError {
     InvalidFrame,
@@ -395,6 +508,108 @@ pub unsafe extern "C" fn serein_core_call_packetize(
     cursor as isize
 }
 
+/// Rewrite already-packetized fragments into wire objects for one track.
+///
+/// # Why this exists
+/// A publisher builds `SCMP` fragments without knowing which MOQT objects will carry them, and
+/// the far endpoint needs the public track header *inside* every object it receives: the MOQT
+/// track alias is allocated by whoever publishes the subscription, so the alias a publisher
+/// stamps never reaches the subscriber. This call takes the packetization output verbatim
+/// (`u64_be object_id || u16_be length || packet`) and emits
+/// `u64_be object_id || u16_be object_length || SRMO header || packet` records, applying the
+/// track header once, in the shared core, instead of in each host. `object_length` counts the
+/// header plus the fragment, because that is the wire object a host publishes.
+///
+/// Returns bytes written or a negative error (`-1` invalid input, `-3` size, `-5` output too
+/// small). An empty `records` input writes nothing and returns 0.
+///
+/// # Safety
+/// Non-null pointers must reference valid buffers of the supplied lengths; the record and
+/// output regions must not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_media_objects_encode(
+    records: *const u8,
+    records_len: usize,
+    media_kind: u8,
+    call_id: *const u8,
+    membership_epoch: u64,
+    sender_device_id: *const u8,
+    output: *mut u8,
+    output_capacity: usize,
+) -> isize {
+    if records.is_null() || call_id.is_null() || sender_device_id.is_null() || output.is_null() {
+        return -1;
+    }
+    if records_len == 0 {
+        return 0;
+    }
+    let records = unsafe { std::slice::from_raw_parts(records, records_len) };
+    let mut call_bytes = [0u8; 16];
+    call_bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(call_id, 16) });
+    let mut sender_bytes = [0u8; 16];
+    sender_bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(sender_device_id, 16) });
+    let track = MediaObjectTrack {
+        media_kind,
+        call_id: call_bytes,
+        membership_epoch,
+        sender_device_id: sender_bytes,
+    };
+    if validate_media_track(&track).is_err() {
+        return -1;
+    }
+    let mut required = 0usize;
+    let mut cursor = 0usize;
+    while cursor < records_len {
+        if cursor + 10 > records_len {
+            return -1;
+        }
+        let length =
+            usize::from(u16::from_be_bytes([records[cursor + 8], records[cursor + 9]]));
+        cursor += 10;
+        if length < PACKET_HEADER_BYTES + SCMF_HEADER_BYTES + 1
+            || length > MAX_OBJECT_BYTES
+            || cursor + length > records_len
+        {
+            return -1;
+        }
+        let Some(total) = required.checked_add(10 + MEDIA_OBJECT_HEADER_BYTES + length) else {
+            return -3;
+        };
+        required = total;
+        cursor += length;
+    }
+    if output_capacity < required {
+        return -5;
+    }
+    let output = unsafe { std::slice::from_raw_parts_mut(output, required) };
+    let header = match encode_media_object(&track, &[0u8; 1]) {
+        Ok(object) => object[..MEDIA_OBJECT_HEADER_BYTES].to_vec(),
+        Err(_) => return -1,
+    };
+    let mut source = 0usize;
+    let mut write = 0usize;
+    while source < records_len {
+        let length =
+            usize::from(u16::from_be_bytes([records[source + 8], records[source + 9]]));
+        output[write..write + 8].copy_from_slice(&records[source..source + 8]);
+        // The record length covers the object the companion will publish: the public track
+        // header plus the fragment, not the bare fragment.
+        let object_len = match u16::try_from(MEDIA_OBJECT_HEADER_BYTES + length) {
+            Ok(value) => value,
+            Err(_) => return -3,
+        };
+        output[write + 8..write + 10].copy_from_slice(&object_len.to_be_bytes());
+        write += 10;
+        output[write..write + MEDIA_OBJECT_HEADER_BYTES].copy_from_slice(&header);
+        write += MEDIA_OBJECT_HEADER_BYTES;
+        output[write..write + length]
+            .copy_from_slice(&records[source + 10..source + 10 + length]);
+        write += length;
+        source += 10 + length;
+    }
+    write as isize
+}
+
 #[no_mangle]
 pub extern "C" fn serein_core_call_packet_reassembler_new() -> *mut SereinCallPacketReassembler {
     Box::into_raw(Box::new(SereinCallPacketReassembler(Mutex::new(
@@ -491,6 +706,152 @@ mod tests {
         bytes[57..65].copy_from_slice(&sequence.to_be_bytes());
         bytes[65..69].copy_from_slice(&((length - 101) as u32).to_be_bytes());
         bytes
+    }
+
+    /// The call id and sender the test frame itself carries (see `frame`).
+    fn object_header() -> ([u8; 16], [u8; 16]) {
+        ([1u8; 16], [2u8; 16])
+    }
+
+    #[test]
+    fn c_abi_object_encoding_adds_the_public_track_header_to_every_fragment() {
+        let original = frame(5_000, 12);
+        let body_len = original.len() - SCMF_HEADER_BYTES;
+        let count = body_len.div_ceil(MAX_PACKET_PAYLOAD_BYTES);
+        let mut records =
+            vec![0u8; body_len + count * (PACKET_HEADER_BYTES + SCMF_HEADER_BYTES + 10)];
+        let written = unsafe {
+            serein_core_call_packetize(
+                original.as_ptr(),
+                original.len(),
+                400,
+                records.as_mut_ptr(),
+                records.len(),
+            )
+        };
+        assert!(written > 0);
+        let records = &records[..written as usize];
+        let (call_id, sender) = object_header();
+        let mut output = vec![0u8; MAX_MEDIA_OBJECT_BYTES * 8];
+        let encoded = unsafe {
+            serein_core_call_media_objects_encode(
+                records.as_ptr(),
+                records.len(),
+                MEDIA_KIND_VIDEO,
+                call_id.as_ptr(),
+                5,
+                sender.as_ptr(),
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        };
+        assert!(encoded > 0);
+        let encoded = &output[..encoded as usize];
+        // Every record keeps its object id, gains the 46-byte header, and decodes back to the
+        // exact relay geometry the media plane authorizes.
+        let mut cursor = 0usize;
+        let mut objects = 0usize;
+        while cursor < encoded.len() {
+            let object_id = u64::from_be_bytes(encoded[cursor..cursor + 8].try_into().unwrap());
+            let length =
+                usize::from(u16::from_be_bytes([encoded[cursor + 8], encoded[cursor + 9]]));
+            cursor += 10;
+            let object = &encoded[cursor..cursor + length];
+            let (track, fragment) = decode_media_object(object).unwrap();
+            assert_eq!(track.media_kind, MEDIA_KIND_VIDEO);
+            assert_eq!(track.call_id, call_id);
+            assert_eq!(track.membership_epoch, 5);
+            assert_eq!(track.sender_device_id, sender);
+            assert_eq!(parse_fragment(fragment).unwrap().object_id(), Some(object_id));
+            objects += 1;
+            cursor += length;
+        }
+        assert_eq!(objects, count);
+        assert!(objects > 1);
+    }
+
+    #[test]
+    fn c_abi_object_encoding_refuses_too_small_output_and_bad_track_headers() {
+        let original = frame(2_000, 4);
+        let packets = packetize_encrypted_frame(&original, 10).unwrap();
+        let mut records = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            records.extend_from_slice(&(10 + index as u64).to_be_bytes());
+            records.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+            records.extend_from_slice(packet);
+        }
+        let (call_id, sender) = object_header();
+        let mut small = vec![0u8; 8];
+        assert_eq!(
+            unsafe {
+                serein_core_call_media_objects_encode(
+                    records.as_ptr(),
+                    records.len(),
+                    MEDIA_KIND_AUDIO,
+                    call_id.as_ptr(),
+                    1,
+                    sender.as_ptr(),
+                    small.as_mut_ptr(),
+                    small.len(),
+                )
+            },
+            -5
+        );
+        let mut output = vec![0u8; MAX_MEDIA_OBJECT_BYTES * 8];
+        // A header that disagrees with the fragments is accepted by the encoder but is then
+        // refused by decode, which is what stops a publisher labelling one track as another.
+        let mut wrong_sender = sender;
+        wrong_sender[0] ^= 0xff;
+        let mismatched = unsafe {
+            serein_core_call_media_objects_encode(
+                records.as_ptr(),
+                records.len(),
+                MEDIA_KIND_VIDEO,
+                call_id.as_ptr(),
+                1,
+                wrong_sender.as_ptr(),
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        };
+        assert!(mismatched > 0);
+        let object_start = 10;
+        let object_len = usize::from(u16::from_be_bytes([
+            output[object_start - 2],
+            output[object_start - 1],
+        ]));
+        assert!(decode_media_object(&output[object_start..object_start + object_len]).is_err());
+        assert_eq!(
+            unsafe {
+                serein_core_call_media_objects_encode(
+                    records.as_ptr(),
+                    records.len(),
+                    MEDIA_KIND_VIDEO + 9,
+                    call_id.as_ptr(),
+                    1,
+                    sender.as_ptr(),
+                    output.as_mut_ptr(),
+                    output.len(),
+                )
+            },
+            -1
+        );
+        // A truncated record list is refused rather than half-encoded.
+        assert_eq!(
+            unsafe {
+                serein_core_call_media_objects_encode(
+                    records.as_ptr(),
+                    records.len() - 1,
+                    MEDIA_KIND_VIDEO,
+                    call_id.as_ptr(),
+                    1,
+                    sender.as_ptr(),
+                    output.as_mut_ptr(),
+                    output.len(),
+                )
+            },
+            -1
+        );
     }
 
     #[test]
@@ -629,5 +990,104 @@ mod tests {
             Err(PacketError::InvalidPacket)
         );
         assert_eq!(reassembler.pending_frames(), 0);
+    }
+}
+
+#[cfg(test)]
+mod media_object_tests {
+    use super::*;
+
+    fn ciphertext(media_kind: u8, call: [u8; 16], sender: [u8; 16]) -> Vec<u8> {
+        let mut frame = vec![0u8; 101];
+        frame[..4].copy_from_slice(b"SCMF");
+        frame[4] = 1;
+        frame[5] = media_kind;
+        frame[7..9].copy_from_slice(&1u16.to_be_bytes());
+        frame[9..25].copy_from_slice(&call);
+        frame[25..41].copy_from_slice(&sender);
+        frame[41..57].copy_from_slice(&[0x77u8; 16]);
+        frame[57..65].copy_from_slice(&17u64.to_be_bytes());
+        frame[65..69].copy_from_slice(&0u32.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn a_media_object_round_trips_and_is_bound_to_its_declared_track() {
+        let track = MediaObjectTrack {
+            media_kind: MEDIA_KIND_AUDIO,
+            call_id: [0x11; 16],
+            membership_epoch: 9,
+            sender_device_id: [0x22; 16],
+        };
+        let fragment = packetize_encrypted_frame(&ciphertext(1, [0x11; 16], [0x22; 16]), 40)
+            .unwrap()
+            .remove(0);
+        let object = encode_media_object(&track, &fragment).unwrap();
+        assert_eq!(object.len(), MEDIA_OBJECT_HEADER_BYTES + fragment.len());
+        assert_eq!(object.get(..4), Some(MEDIA_OBJECT_MAGIC.as_slice()));
+        let (declared, body) = decode_media_object(&object).unwrap();
+        assert_eq!(declared, track);
+        assert_eq!(body, fragment.as_slice());
+
+        // A declared track that disagrees with the fragment's own authenticated header is
+        // refused, in either direction, rather than decoded into the wrong pipeline.
+        let mut wrong_kind = track;
+        wrong_kind.media_kind = MEDIA_KIND_VIDEO;
+        assert_eq!(
+            encode_media_object(&wrong_kind, &fragment).map(|object| decode_media_object(&object).is_ok()),
+            Ok(false)
+        );
+        let mut wrong_sender = track;
+        wrong_sender.sender_device_id = [0x33; 16];
+        assert_eq!(decode_media_object(&encode_media_object(&wrong_sender, &fragment).unwrap()), Err(MediaObjectError::InvalidObject));
+        let mut wrong_call = track;
+        wrong_call.call_id = [0x44; 16];
+        assert!(decode_media_object(&encode_media_object(&wrong_call, &fragment).unwrap()).is_err());
+    }
+
+    #[test]
+    fn malformed_media_objects_are_refused_rather_than_guessed() {
+        let track = MediaObjectTrack {
+            media_kind: MEDIA_KIND_VIDEO,
+            call_id: [0x55; 16],
+            membership_epoch: 3,
+            sender_device_id: [0x66; 16],
+        };
+        let fragment = packetize_encrypted_frame(&ciphertext(2, [0x55; 16], [0x66; 16]), 1)
+            .unwrap()
+            .remove(0);
+        let good = encode_media_object(&track, &fragment).unwrap();
+
+        assert_eq!(decode_media_object(&[]), Err(MediaObjectError::InvalidObject));
+        assert_eq!(decode_media_object(&good[..MEDIA_OBJECT_HEADER_BYTES]), Err(MediaObjectError::InvalidObject));
+        let mut bad_magic = good.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(decode_media_object(&bad_magic), Err(MediaObjectError::InvalidObject));
+        let mut bad_version = good.clone();
+        bad_version[4] = 2;
+        assert_eq!(decode_media_object(&bad_version), Err(MediaObjectError::InvalidObject));
+        let mut bad_kind = good.clone();
+        bad_kind[5] = 3;
+        assert_eq!(decode_media_object(&bad_kind), Err(MediaObjectError::InvalidObject));
+        let mut zero_call = good.clone();
+        zero_call[6..22].fill(0);
+        assert_eq!(decode_media_object(&zero_call), Err(MediaObjectError::InvalidObject));
+        let mut zero_epoch = good.clone();
+        zero_epoch[22..30].fill(0);
+        assert_eq!(decode_media_object(&zero_epoch), Err(MediaObjectError::InvalidObject));
+        // A trailing byte changes nothing about the declared track but must still be refused,
+        // because the fragment length is part of the object's canonical geometry.
+        let mut padded = good.clone();
+        padded.push(0);
+        assert_eq!(decode_media_object(&padded), Err(MediaObjectError::InvalidObject));
+        assert_eq!(
+            encode_media_object(&track, &[]),
+            Err(MediaObjectError::InvalidObject),
+            "an empty object is not a media object"
+        );
+        assert_eq!(
+            encode_media_object(&track, &vec![0u8; MAX_OBJECT_BYTES + 1]),
+            Err(MediaObjectError::InvalidObject)
+        );
     }
 }

@@ -36,6 +36,13 @@ pub struct AckOutcome {
     pub lost: Vec<u64>,
     pub bytes_acked: usize,
     pub bytes_lost: usize,
+    /// Send time of the largest newly acknowledged packet, when one was in
+    /// flight. RFC 9002 §7.3 needs it so acknowledgements from the current
+    /// recovery period cannot grow the congestion window.
+    pub largest_acked_sent_at_micros: Option<u64>,
+    /// Send time of the newest packet declared lost in this outcome. RFC 9002 §7.6
+    /// needs it so one recovery period halves the window only once.
+    pub largest_lost_sent_at_micros: Option<u64>,
     /// Earliest time at which another packet may be declared lost, if any.
     pub loss_time_micros: Option<u64>,
     pub smoothed_rtt_micros: u64,
@@ -101,6 +108,24 @@ impl RecoveryState {
 
     pub fn bytes_in_flight(&self) -> usize {
         self.bytes_in_flight
+    }
+
+    /// Forget a whole packet number space (RFC 9002 §6.4).
+    ///
+    /// When the Initial or Handshake keys are discarded, every packet in that space stops
+    /// being "in flight": nothing in it can be acknowledged or retransmitted any more, and
+    /// leaving it counted would keep the congestion controller blocked on bytes that will
+    /// never be acknowledged.
+    pub fn discard_space(&mut self) {
+        self.in_flight.clear();
+        self.bytes_in_flight = 0;
+        self.pto_count = 0;
+        self.last_ack_eliciting_sent_at_micros = None;
+    }
+
+    /// Whether anything in this space is still awaiting acknowledgement.
+    pub fn in_flight_packets(&self) -> usize {
+        self.in_flight.len()
     }
 
     pub fn largest_acked(&self) -> Option<u64> {
@@ -241,12 +266,16 @@ impl RecoveryState {
             self.pto_count = 0;
         }
 
-        let (lost, bytes_lost, loss_time) = self.detect_lost(largest, now_micros);
+        let (lost, bytes_lost, loss_time, largest_lost_sent_at) =
+            self.detect_lost(largest, now_micros);
         Ok(AckOutcome {
             acknowledged: acked,
             lost,
             bytes_acked,
             bytes_lost,
+            largest_acked_sent_at_micros: largest_acked_in_flight
+                .map(|packet| packet.sent_at_micros),
+            largest_lost_sent_at_micros: largest_lost_sent_at,
             loss_time_micros: loss_time,
             smoothed_rtt_micros: self.smoothed_rtt_micros,
             rtt_variance_micros: self.rtt_variance_micros,
@@ -318,12 +347,15 @@ impl RecoveryState {
         if loss_time > now_micros {
             return None;
         }
-        let (lost, bytes_lost, next_loss_time) = self.detect_lost(largest_acked, now_micros);
+        let (lost, bytes_lost, next_loss_time, largest_lost_sent_at) =
+            self.detect_lost(largest_acked, now_micros);
         Some(AckOutcome {
             acknowledged: Vec::new(),
             lost,
             bytes_acked: 0,
             bytes_lost,
+            largest_acked_sent_at_micros: None,
+            largest_lost_sent_at_micros: largest_lost_sent_at,
             loss_time_micros: next_loss_time,
             smoothed_rtt_micros: self.smoothed_rtt_micros,
             rtt_variance_micros: self.rtt_variance_micros,
@@ -370,11 +402,12 @@ impl RecoveryState {
         &mut self,
         largest_acked: u64,
         now_micros: u64,
-    ) -> (Vec<u64>, usize, Option<u64>) {
+    ) -> (Vec<u64>, usize, Option<u64>, Option<u64>) {
         let time_threshold = self.loss_delay_micros();
         let mut lost = Vec::new();
         let mut bytes_lost = 0usize;
         let mut loss_time = None;
+        let mut newest_lost_sent_at: Option<u64> = None;
         for (&number, packet) in &self.in_flight {
             if number >= largest_acked {
                 continue;
@@ -383,6 +416,11 @@ impl RecoveryState {
             if largest_acked.saturating_sub(number) >= PACKET_THRESHOLD || deadline <= now_micros {
                 lost.push(number);
                 bytes_lost = bytes_lost.saturating_add(packet.bytes);
+                newest_lost_sent_at = Some(
+                    newest_lost_sent_at.map_or(packet.sent_at_micros, |old: u64| {
+                        old.max(packet.sent_at_micros)
+                    }),
+                );
             } else {
                 loss_time = Some(loss_time.map_or(deadline, |old: u64| old.min(deadline)));
             }
@@ -392,7 +430,7 @@ impl RecoveryState {
                 self.bytes_in_flight -= packet.bytes;
             }
         }
-        (lost, bytes_lost, loss_time)
+        (lost, bytes_lost, loss_time, newest_lost_sent_at)
     }
 }
 

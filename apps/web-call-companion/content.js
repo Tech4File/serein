@@ -15,16 +15,27 @@
   let port;
   try { port = chrome.runtime.connect({ name: PAGE_PORT }); } catch { return; }
 
+  // The page-facing envelope type always wins: the page adapter filters on
+  // `type === RESPONSE_TYPE` before it reads `id`/`ok`/`result`, so spreading the
+  // extension's own `type` after it (the previous `{ type: RESPONSE_TYPE, ...message }`)
+  // renamed every reply to `"response"` and the page silently dropped every one of
+  // them. The whole bridge then only ever produced timeouts. Nothing can run "live"
+  // through that, so the envelope is built last and the payload cannot override it.
+  function toPage(payload) {
+    return Object.freeze({ ...payload, type: RESPONSE_TYPE });
+  }
+
   port.onMessage.addListener(message => {
     if (!message || typeof message !== 'object') return;
     if (message.type === 'response' && typeof message.id === 'string' && pending.has(message.id)) {
       pending.delete(message.id);
-      window.postMessage({ type: RESPONSE_TYPE, ...message }, pageOrigin);
+      const { type: _type, ...envelope } = message;
+      window.postMessage(toPage(envelope), pageOrigin);
     } else if (message.type === 'ready') {
       extensionReady = true;
-      if (pageRequestedReady) window.postMessage({ type: RESPONSE_TYPE, event: 'ready', protocol: 1 }, pageOrigin);
+      if (pageRequestedReady) window.postMessage(toPage({ event: 'ready', protocol: 1 }), pageOrigin);
     } else if (message.type === 'error') {
-      window.postMessage({ type: RESPONSE_TYPE, event: 'error', reason: message.reason || 'bridge_unavailable' }, pageOrigin);
+      window.postMessage(toPage({ event: 'error', reason: message.reason || 'bridge_unavailable' }), pageOrigin);
     }
   });
 
@@ -33,14 +44,14 @@
       || event.data.type !== REQUEST_TYPE) return;
     if (event.data.action === 'bridge_ready') {
       pageRequestedReady = true;
-      if (extensionReady) window.postMessage({ type: RESPONSE_TYPE, event: 'ready', protocol: 1 }, pageOrigin);
+      if (extensionReady) window.postMessage(toPage({ event: 'ready', protocol: 1 }), pageOrigin);
       return;
     }
     if (typeof event.data.id !== 'string'
       || !/^[A-Za-z0-9_-]{12,64}$/.test(event.data.id) || !METHODS.has(event.data.method)
       || pending.has(event.data.id)) return;
     if (pending.size >= MAX_PENDING) {
-      window.postMessage({ type: RESPONSE_TYPE, id: event.data.id, ok: false, error: 'bridge_capacity' }, pageOrigin);
+      window.postMessage(toPage({ id: event.data.id, ok: false, error: 'bridge_capacity' }), pageOrigin);
       return;
     }
     pending.add(event.data.id);
@@ -48,8 +59,8 @@
   });
 
   port.onDisconnect.addListener(() => {
-    for (const id of pending) window.postMessage({ type: RESPONSE_TYPE, id, ok: false, error: 'bridge_disconnected' }, pageOrigin);
+    for (const id of pending) window.postMessage(toPage({ id, ok: false, error: 'bridge_disconnected' }), pageOrigin);
     pending.clear();
-    window.postMessage({ type: RESPONSE_TYPE, event: 'error', reason: 'bridge_disconnected' }, pageOrigin);
+    window.postMessage(toPage({ event: 'error', reason: 'bridge_disconnected' }), pageOrigin);
   });
 })();

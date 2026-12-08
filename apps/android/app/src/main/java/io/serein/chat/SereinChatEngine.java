@@ -30,12 +30,12 @@ import java.util.concurrent.TimeUnit;
 final class SereinChatEngine {
     interface Listener { void changed(); }
     static final class Peer {
-        final String userId, deviceId, name, fingerprint;
+        final String userId, deviceId, name, fingerprint, platform;
         final JSONObject publicJwk, layer2PublicJwk, signingPublicJwk;
         final byte[] conversationKey, layer2Key;
         final int ratchetVersion;
         final boolean trusted;
-        Peer(String userId,String deviceId,String name,String fingerprint,JSONObject publicJwk,JSONObject layer2PublicJwk,JSONObject signingPublicJwk,byte[] key,byte[] layer2Key,int ratchetVersion,boolean trusted){this.userId=userId;this.deviceId=deviceId;this.name=name;this.fingerprint=fingerprint;this.publicJwk=publicJwk;this.layer2PublicJwk=layer2PublicJwk;this.signingPublicJwk=signingPublicJwk;this.conversationKey=key;this.layer2Key=layer2Key;this.ratchetVersion=ratchetVersion;this.trusted=trusted;}
+        Peer(String userId,String deviceId,String name,String fingerprint,JSONObject publicJwk,JSONObject layer2PublicJwk,JSONObject signingPublicJwk,byte[] key,byte[] layer2Key,int ratchetVersion,boolean trusted,String platform){this.userId=userId;this.deviceId=deviceId;this.name=name;this.fingerprint=fingerprint;this.platform=platform==null?"":platform.toLowerCase(java.util.Locale.ROOT);this.publicJwk=publicJwk;this.layer2PublicJwk=layer2PublicJwk;this.signingPublicJwk=signingPublicJwk;this.conversationKey=key;this.layer2Key=layer2Key;this.ratchetVersion=ratchetVersion;this.trusted=trusted;}
     }
     private final Context context;
     private final SereinApi api;
@@ -81,6 +81,14 @@ final class SereinChatEngine {
                 ||!contactId.equals(targetUserId))return null;
         Peer peer=peers.get(targetDeviceId);
         return peer!=null&&peer.trusted&&peer.signingPublicJwk!=null?peer:null;
+    }
+    /** Published platform of a pinned peer device, used only for call audio profile selection. */
+    synchronized String peerPlatform(String deviceId){
+        Peer peer=peers.get(deviceId);
+        return peer==null?"":peer.platform;
+    }
+    String localPlatform(){
+        return device==null?"android":device.optString("platform","android").toLowerCase(java.util.Locale.ROOT);
     }
     SereinCallControlConsumer.PinnedIdentityResolver callIdentityResolver(){
         return (targetUserId,targetDeviceId)->resolvePinnedCallIdentity(targetUserId,targetDeviceId);
@@ -146,7 +154,7 @@ final class SereinChatEngine {
                     String fingerprint=SereinDeviceCrypto.fingerprintBundle(jwk,layer2Jwk);if(!fingerprint.equals(entry.optString("fingerprint")))throw new IllegalStateException("A contact device key-bundle fingerprint is inconsistent.");
                     int ratchetVersion=entry.optInt("ratchet_version",2);if(ratchetVersion!=2&&ratchetVersion!=3)throw new IllegalStateException("A contact device advertises an unsupported ratchet capability.");String trustedFingerprint=local.trustedFingerprint(contactId,id);int pinnedVersion=local.trustedRatchetVersion(contactId,id);JSONObject pin=local.trustedDeviceIdentity(contactId,id),signingJwk=entry.optJSONObject("signing_public_key");long keyEpoch=entry.optLong("key_epoch",1),pinnedEpoch=pin==null?0:pin.optLong("key_epoch",0);JSONObject pinnedSigner=pin==null?null:pin.optJSONObject("signing_public_key");boolean firstSeen=trustedFingerprint.isEmpty();boolean sameFingerprint=fingerprint.equals(trustedFingerprint);boolean signerMatches=signingJwk==null?pinnedSigner==null:pinnedSigner==null|| (signingJwk.optString("x").equals(pinnedSigner.optString("x"))&&signingJwk.optString("y").equals(pinnedSigner.optString("y")));boolean legacyBootstrapAccepted=firstSeen||signingJwk==null||pinnedSigner!=null||!sameFingerprint||SereinDeviceCrypto.verifyDeviceKeyRotation(signingJwk,contactId,id,"",fingerprint,entry.optLong("rotation_timestamp"),1,entry.optString("rotation_proof"));boolean chainVerified=false;if(!firstSeen&&!sameFingerprint&&signerMatches&&pinnedSigner!=null&&pinnedEpoch>0){String expectedFingerprint=trustedFingerprint;long expectedEpoch=pinnedEpoch;JSONArray chain=entry.optJSONArray("rotation_chain");for(int c=0;chain!=null&&c<chain.length();c++){JSONObject step=chain.optJSONObject(c);if(step==null||step.optLong("key_epoch")<=pinnedEpoch)continue;long stepEpoch=step.optLong("key_epoch");if(stepEpoch!=expectedEpoch+1||!expectedFingerprint.equals(step.optString("old_fingerprint"))||!SereinDeviceCrypto.verifyDeviceKeyRotation(pinnedSigner,contactId,id,expectedFingerprint,step.optString("new_fingerprint"),step.optLong("timestamp"),stepEpoch,step.optString("proof"))){chainVerified=false;break;}expectedEpoch=stepEpoch;expectedFingerprint=step.optString("new_fingerprint");chainVerified=expectedEpoch==keyEpoch&&expectedFingerprint.equals(fingerprint);}}boolean capabilityAccepted=(pinnedVersion==2||pinnedVersion==3)&&ratchetVersion>=pinnedVersion;boolean trustedBundle=firstSeen||(sameFingerprint&&capabilityAccepted&&signerMatches&&legacyBootstrapAccepted)||(chainVerified&&capabilityAccepted);if(firstSeen){local.trustDeviceIdentity(contactId,id,fingerprint,ratchetVersion,keyEpoch,signingJwk);trustedFingerprint=fingerprint;pinnedVersion=ratchetVersion;}else if(trustedBundle){local.trustDeviceIdentity(contactId,id,fingerprint,ratchetVersion,keyEpoch,pinnedSigner==null?signingJwk:pinnedSigner);trustedFingerprint=fingerprint;pinnedVersion=ratchetVersion;}byte[] key=SereinDeviceCrypto.conversationKey(pair.getPrivate(),userId,deviceId,contactId,id,jwk);byte[] layer2Key=SereinDeviceCrypto.layer2ConversationKey(layer2Pair.getPrivate(),userId,deviceId,contactId,id,layer2Jwk);
                     JSONObject callSigner=trustedBundle?(pinnedSigner==null?signingJwk:pinnedSigner):null;
-                    next.put(id,new Peer(contactId,id,d.optString("name","Device"),fingerprint,jwk,layer2Jwk,callSigner,key,layer2Key,ratchetVersion,trustedBundle));
+                    next.put(id,new Peer(contactId,id,d.optString("name","Device"),fingerprint,jwk,layer2Jwk,callSigner,key,layer2Key,ratchetVersion,trustedBundle,entry.optString("platform","")));
                 }
                 if(publishedById.keySet().stream().anyMatch(id->{for(int i=0;i<active.length();i++)if(id.equals(active.optJSONObject(i)==null?"":active.optJSONObject(i).optString("id")))return false;return true;}))throw new IllegalStateException("The contact device list is still changing. Retry shortly; changed pinned keys remain blocked.");
                 synchronized(this){peers.clear();peers.putAll(next);}status=peerStatus();notifyUi();

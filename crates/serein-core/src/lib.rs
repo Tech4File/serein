@@ -6,13 +6,21 @@
 //! identity authentication or post-compromise recovery without those layers.
 
 pub mod call_control;
+pub mod call_endpoint;
+pub mod call_group_rekey;
 pub mod call_handshake;
 pub mod call_key_schedule;
 pub mod call_lifecycle;
 pub mod call_media;
 pub mod call_packet;
+pub mod call_profile;
 pub mod call_track;
 pub mod double_ratchet;
+pub mod media_negotiation;
+pub mod media_readiness;
+pub mod push_auth;
+pub mod push_webpush;
+pub mod push_ringing;
 pub mod quic_crypto;
 
 /// First-party QUIC protocol primitives. This is scaffolding only; it does not
@@ -20,6 +28,7 @@ pub mod quic_crypto;
 pub use serein_quic_core as quic;
 pub mod ratchet;
 pub mod server_identity;
+pub mod video_plane;
 
 use std::{slice, str};
 

@@ -138,12 +138,80 @@ int32_t serein_core_call_lifecycle_epoch_verified(SereinCallLifecycle *handle, u
 int32_t serein_core_call_lifecycle_layer1_confirmed(SereinCallLifecycle *handle);
 int32_t serein_core_call_lifecycle_layer2_confirmed(SereinCallLifecycle *handle);
 int32_t serein_core_call_lifecycle_media_ready(SereinCallLifecycle *handle, uint64_t monotonic_ms);
+/* Record the peer's signed mutual media-readiness proof for this session. Local
+ * readiness alone can never reach Connected: this gate fails with -4 until both
+ * key layers are confirmed, and `media_ready` fails with -4 until it is set. */
+int32_t serein_core_call_lifecycle_mutual_media_confirmed(SereinCallLifecycle *handle);
+/* 1 when the mutual media proof is held, 0 otherwise (including a null handle). */
+int32_t serein_core_call_lifecycle_mutual_media_ready(const SereinCallLifecycle *handle);
 int32_t serein_core_call_lifecycle_begin_reconnect(SereinCallLifecycle *handle, uint64_t monotonic_ms);
+/* Resume a reconnecting call. Every setup gate must be re-armed from fresh
+ * verified evidence first, otherwise this fails with -4 (NotReady). */
+int32_t serein_core_call_lifecycle_resume_connected(SereinCallLifecycle *handle, uint64_t monotonic_ms);
 int32_t serein_core_call_lifecycle_end(SereinCallLifecycle *handle, uint8_t reason, uint64_t monotonic_ms);
 int64_t serein_core_call_lifecycle_connected_elapsed_ms(const SereinCallLifecycle *handle, uint64_t monotonic_ms);
+/* Mutual media readiness (kind 11). Both endpoints declare the profile they run,
+ * then each proves it decoded the other's audio. Bodies are ordinary versioned
+ * setup bodies, so they travel inside the signed call-control envelope. */
+typedef struct SereinMediaReadiness SereinMediaReadiness;
+#define SEREIN_CALL_CONTROL_MEDIA_READY 11
+#define SEREIN_MEDIA_READY_DECLARE_PHASE 1
+#define SEREIN_MEDIA_READY_PROOF_PHASE 2
+#define SEREIN_MEDIA_READY_STATUS_LOCAL 1
+#define SEREIN_MEDIA_READY_STATUS_PEER_PROVEN 2
+#define SEREIN_MEDIA_READY_STATUS_MUTUAL 4
+SereinMediaReadiness *serein_core_media_readiness_new(uint8_t profile, uint32_t sample_rate,
+    uint16_t frame_bytes, const uint8_t nonce[32]);
+void serein_core_media_readiness_free(SereinMediaReadiness *handle);
+intptr_t serein_core_media_readiness_declare_body(const SereinMediaReadiness *handle,
+    uint8_t *output, size_t capacity);
+intptr_t serein_core_media_readiness_proof_body(SereinMediaReadiness *handle, uint32_t decoded_frames,
+    uint8_t *output, size_t capacity);
+int32_t serein_core_media_readiness_local_ready(SereinMediaReadiness *handle, uint8_t encoder_started,
+    uint8_t decoder_ready);
+int32_t serein_core_media_readiness_accept(SereinMediaReadiness *handle, uint8_t phase,
+    const uint8_t *payload, size_t payload_len);
+int32_t serein_core_media_readiness_status(const SereinMediaReadiness *handle);
+intptr_t serein_core_media_readiness_nonce(const SereinMediaReadiness *handle, uint8_t *output,
+    size_t capacity);
+/* Video frame plane. A frame is version(1) || profile(1) || flags(1) || payload, and
+ * the header travels inside the encrypted media object so a relay can neither flip the
+ * keyframe bit nor relabel the profile. The receiver refuses delta frames until a
+ * keyframe arrives, so a decoder can never start mid-GOP. */
+#define SEREIN_VIDEO_FRAME_VERSION 1
+#define SEREIN_VIDEO_FRAME_HEADER_BYTES 3
+#define SEREIN_VIDEO_PROFILE_VP8_640X480_15 1
+#define SEREIN_VIDEO_FLAG_KEYFRAME 1
+#define SEREIN_VIDEO_STATUS_SYNCHRONIZED 1
+#define SEREIN_VIDEO_STATUS_WANTS_KEYFRAME 2
+#define SEREIN_VIDEO_MAX_FRAME_BYTES (96u * 1024u)
+typedef struct SereinVideoReceive SereinVideoReceive;
+SereinVideoReceive *serein_core_video_receive_new(uint8_t profile);
+void serein_core_video_receive_free(SereinVideoReceive *handle);
+intptr_t serein_core_video_frame_encode(uint8_t profile, uint8_t keyframe,
+    const uint8_t *payload, size_t payload_len, uint8_t *output, size_t capacity);
+int32_t serein_core_video_receive_accept(SereinVideoReceive *handle, const uint8_t *frame,
+    size_t frame_len, size_t *payload_len_out, uint8_t *keyframe_out, uint8_t *output,
+    size_t capacity);
+int32_t serein_core_video_receive_note_failure(SereinVideoReceive *handle);
+int32_t serein_core_video_receive_status(const SereinVideoReceive *handle);
+/* 0 = none, 1 = first keyframe, 2 = after decode failure, 3 = periodic refresh, -1 = null. */
+int32_t serein_core_video_receive_demand(const SereinVideoReceive *handle);
+int32_t serein_core_video_receive_counters(const SereinVideoReceive *handle, uint64_t *out);
+
+/* Complete call-control kind space. Every binding re-declares these numbers, so a
+ * platform that narrows them silently drops whole features (rejoin, membership,
+ * mutual media readiness); test/call-control-kind-parity.test.cjs pins them. */
 #define SEREIN_CALL_CONTROL_KEY_SHARE 1
 #define SEREIN_CALL_CONTROL_KEY_CONFIRMATION 2
 #define SEREIN_CALL_CONTROL_REKEY_SHARE 3
+#define SEREIN_CALL_CONTROL_CREATE_CALL 4
+#define SEREIN_CALL_CONTROL_ACCEPT_CALL 5
+#define SEREIN_CALL_CONTROL_DECLINE_CALL 6
+#define SEREIN_CALL_CONTROL_LEAVE_CALL 7
+#define SEREIN_CALL_CONTROL_END_CALL 8
+#define SEREIN_CALL_CONTROL_REJOIN_PROOF 9
+#define SEREIN_CALL_CONTROL_ADD_MEMBER 10
 #define SEREIN_CALL_CONTROL_MAX_BODY_BYTES (64u * 1024u)
 /* Versioned call-setup bodies: kind 1 phase 1=two public shares, kind 1 phase
  * 2=transcript hash + DER signature, kind 2 phase 1=two-layer confirmation. */
@@ -241,6 +309,38 @@ intptr_t serein_core_call_media_decrypt(SereinCallMediaSession *handle,
     const uint8_t *wire_frame, size_t wire_frame_len,
     uint8_t *encoded_frame_out, size_t output_capacity);
 void serein_core_call_media_free(SereinCallMediaSession *handle);
+/* Reconnect ("rejoin") proof for this direction/track. Derives a 32-byte tag from
+ * both endpoint media keys, bound to the full media context and to a fresh
+ * 32-byte nonce. Peer tags are compared with the matching session on the other
+ * side; a matching tag proves the peer still holds the same call keys.
+ * Returns 1 on success, -1 for a null argument, -2 on a poisoned lock, -3 for an
+ * all-zero nonce. */
+int32_t serein_core_call_media_rejoin_tag(SereinCallMediaSession *handle,
+                                          const uint8_t nonce[32],
+                                          uint8_t output[32]);
+/* Verify a peer reconnect proof with the shared-core derived key. Constant-time
+ * compare lives in the bundle, so no client binding compares tags itself.
+ * Returns 1 match, 0 mismatch, -1 null argument, -2 poisoned lock, -3 zero nonce. */
+int32_t serein_core_call_media_verify_rejoin(SereinCallMediaSession *handle,
+                                             const uint8_t nonce[32],
+                                             const uint8_t peer_tag[32]);
+
+/* Negotiated call audio profiles (shared by every client build). */
+#define SEREIN_CALL_AUDIO_PROFILE_OPUS  1
+#define SEREIN_CALL_AUDIO_PROFILE_PCM16 2
+#define SEREIN_CALL_PLATFORM_UNKNOWN 0
+#define SEREIN_CALL_PLATFORM_WEB     1
+#define SEREIN_CALL_PLATFORM_ANDROID 2
+#define SEREIN_CALL_PLATFORM_IOS     3
+#define SEREIN_CALL_PCM16_SAMPLE_RATE    16000
+#define SEREIN_CALL_PCM16_FRAME_SAMPLES  320
+#define SEREIN_CALL_PCM16_FRAME_BYTES    640
+
+/* Deterministic, symmetric profile selection: any iOS endpoint forces PCM16,
+ * everything else keeps Opus. Out-of-range platform bytes are treated as unknown. */
+int32_t serein_core_call_audio_profile(uint8_t local_platform, uint8_t peer_platform);
+/* PCM16 frame size in bytes for the profile, or 0 when the profile is Opus. */
+uint32_t serein_core_call_audio_frame_bytes(uint16_t profile);
 
 /* Ciphertext-only packetization for relay objects capped at 900 bytes. The
  * packetizer writes repeated u64_be object_id + u16_be packet_length + packet

@@ -244,6 +244,14 @@ impl QuicMoqClient {
         Err(QuicMoqClientError::HandshakeTimeout)
     }
 
+    /// Whether the QUIC/MOQT session is still usable.
+    ///
+    /// A call is only "Connected" while this keeps being true; the companion polls this to
+    /// distinguish a live call from one whose transport has failed closed.
+    pub fn is_session_healthy(&self) -> bool {
+        self.session.is_transport_ready()
+    }
+
     pub fn authenticated_device_id(&self) -> [u8; 16] {
         self.authenticated_device_id
     }

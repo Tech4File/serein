@@ -3,7 +3,7 @@ import SereinCore
 
 /// Small Swift owner for the shared Rust QUIC/MOQT socket client. Call protocol,
 /// crypto, and transport remain in Rust; Swift must call on a worker task.
-final class SereinCallNativeTransport {
+final class SereinCallNativeTransport: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let lock = NSLock()
 

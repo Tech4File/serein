@@ -61,9 +61,19 @@ struct SereinProductRootView: View {
         .sereinModal(isPresented: $showingError, title: "Serein", message: api.errorMessage ?? "", actions: [
             SereinModalAction("OK", style: .primary) { api.errorMessage = nil }
         ])
-        .onAppear { if api.startupReady { if lastWhatsNewVersion != displayedAppVersion { showingWhatsNew = true } else { scheduleRestorePrompt() } } }
+        .onAppear {
+            // PushKit is registered before the first VoIP push can arrive; the router holds the
+            // one API instance so a claim is made as this device, not as a second session.
+            SereinWakeUpRouter.shared.start(api: api)
+            if api.startupReady { if lastWhatsNewVersion != displayedAppVersion { showingWhatsNew = true } else { scheduleRestorePrompt() } }
+        }
         .onChange(of: api.startupReady) { ready in if ready { if lastWhatsNewVersion != displayedAppVersion { showingWhatsNew = true } else { scheduleRestorePrompt() } } }
-        .onChange(of: api.user?.id) { userID in if userID != nil && api.startupReady { scheduleRestorePrompt() } }
+        .onChange(of: api.user?.id) { userID in
+            if userID != nil && api.startupReady { scheduleRestorePrompt() }
+            // Signing in is the moment a device becomes ringable: post the token PushKit issued
+            // before there was a session, and redeem any nonce that arrived while signed out.
+            if userID != nil { SereinWakeUpRouter.shared.signedIn(api: api) }
+        }
         .sheet(isPresented: $showingWhatsNew) { SereinWhatsNewView(version: displayedAppVersion, isFirstInstall: lastWhatsNewVersion.isEmpty) { lastWhatsNewVersion = displayedAppVersion; showingWhatsNew = false; scheduleRestorePrompt() } }
         .sheet(isPresented: $showingRestoreOnboarding) { SereinBackupRestoreOnboarding(api: api) { restorePromptDone = true; showingRestoreOnboarding = false } }
     }
@@ -768,6 +778,7 @@ private struct SereinNativeConversation: View {
     let contact: SereinContact
     @ObservedObject private var api: SereinAPI
     @StateObject private var engine: SereinChatEngine
+    @StateObject private var calls = SereinCallCoordinator()
     @State private var showProfile = false
     @State private var showGIFPicker = false
     @State private var draft = ""
@@ -936,8 +947,11 @@ private struct SereinNativeConversation: View {
                 }.accessibilityElement(children: .combine)
             }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button {} label: { Image(systemName: "phone.fill") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Audio calling unavailable · authenticated QUIC/MOQT client is not integrated on iOS").disabled(true)
-                Button {} label: { Image(systemName: "video.fill") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Video calling unavailable · authenticated QUIC/MOQT client is not integrated on iOS").disabled(true)
+                Button { Task { await calls.startCall(mediaMode: 1) } } label: { Image(systemName: "phone.fill") }
+                    .buttonStyle(SereinIconButtonStyle())
+                    .accessibilityLabel("Start an audio call over the authenticated QUIC/MOQT session")
+                    .disabled(!engine.ready || contact.isReadOnly || engine.archived || calls.phase.isBusy || engine.callEligiblePeerDeviceIDs.isEmpty)
+                Button {} label: { Image(systemName: "video.fill") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Video calling unavailable · no camera media pipeline exists on iOS yet").disabled(true)
                 Button { Task { await engine.refreshHistorySync();showHistorySync = true } } label: { Image(systemName: "arrow.triangle.2.circlepath") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Main-device history sync")
                 Button { showProfile = true } label: { Image(systemName: "info.circle") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Contact profile and shared media")
             }
@@ -979,10 +993,18 @@ private struct SereinNativeConversation: View {
             ])
             .sereinModal(isPresented: Binding(get: { historySyncError != nil }, set: { if !$0 { historySyncError = nil } }), title: "History or key operation", message: historySyncError ?? "Operation did not complete.", actions: [SereinModalAction("OK") { historySyncError = nil }])
         }
+        .onDisappear { SereinWakeUpRouter.shared.detach(conversation: calls) }
         .fullScreenCover(isPresented: $showProfile) { SereinContactProfile(api: api, engine: engine, contact: contact, messages: engine.messages) }
         .sheet(isPresented: $showGIFPicker) { SereinNativeGIFPicker { url in Task { defer { try? FileManager.default.removeItem(at: url) }; await engine.sendFile(url: url, filename: url.lastPathComponent, contentType: "image/gif") } } }
+        .sheet(isPresented: Binding(get: { calls.phase != .idle }, set: { shown in if !shown && !calls.phase.isBusy { calls.dismissTerminal() } })) {
+            SereinCallOverlay(calls: calls).interactiveDismissDisabled(calls.phase.isBusy)
+        }
         .task {
             if !engine.ready { await engine.initialize() }
+            calls.attach(engine: engine, api: api)
+            // A wake-up that arrived before this conversation opened is offered here.
+            SereinWakeUpRouter.shared.attach(conversation: calls, api: api)
+            await calls.listenForInvites()
             if contact.isReadOnly || engine.archived { while !Task.isCancelled { await engine.syncMessageDeletions();try? await Task.sleep(nanoseconds:5_000_000_000) };return }
             var cycles = 0
             while !Task.isCancelled && !engine.archived {

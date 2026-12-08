@@ -18,6 +18,8 @@ struct SereinDevice: Decodable, Identifiable {
     var last_seen_at: String?
     var current: Bool?
     var online: Bool?
+    /// Published platform ("ios", "android", "web"); drives the call audio profile rule.
+    var platform: String?
 }
 struct SereinContact: Decodable, Identifiable {
     var id: String { user_id }
@@ -269,7 +271,7 @@ private final class SereinNotificationDelegate: NSObject, UNUserNotificationCent
                   let email = raw["email_delivery"] as? String, ["configured", "disabled"].contains(email) else {
                 connectionStatus = "Could not confirm server health"; connectionDetails = "The server returned an unexpected health response."; return false
             }
-            let ready = database == "ready" && frontend == "available"
+            let ready = database == "ready"
             let consistent = ready ? healthStatus == "ready" && http.statusCode == 200 : healthStatus == "degraded" && http.statusCode == 503
             guard consistent else { connectionStatus = "Could not confirm server health"; connectionDetails = "The server returned inconsistent readiness information."; return false }
             try await verifyServerIdentity(origin)
@@ -296,6 +298,24 @@ private final class SereinNotificationDelegate: NSObject, UNUserNotificationCent
               sessionTicket.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil,
               let port = ticket["quic_port"] as? Int, (1...65535).contains(port) else {
             throw NSError(domain: "SereinCallTransport", code: 2, userInfo: [NSLocalizedDescriptionKey: "The QUIC session ticket is invalid or is not bound to this device."])
+        }
+        // A tunnelled relay is published at a host of the server's choosing. It is a destination
+        // only: `origin` remains the TLS server name and the identity pin is verified against the
+        // origin's HTTPS document, so moving the transport cannot move trust. A malformed value
+        // is refused, not repaired - a silently corrected host is a wrong destination.
+        var quicHost: String?
+        if let raw = ticket["quic_host"] {
+            guard let text = raw as? String else {
+                throw NSError(domain: "SereinCallTransport", code: 15, userInfo: [NSLocalizedDescriptionKey: "The QUIC relay host is malformed."])
+            }
+            let candidate = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty {
+                guard candidate.count <= 253,
+                      candidate.range(of: "^[A-Za-z0-9._:\\-]+$", options: .regularExpression) != nil else {
+                    throw NSError(domain: "SereinCallTransport", code: 15, userInfo: [NSLocalizedDescriptionKey: "The QUIC relay host is malformed."])
+                }
+                quicHost = candidate
+            }
         }
         let origin = try normalizedServerOrigin(apiBase)
         guard let root = URL(string: origin), root.scheme?.lowercased() == "https" else {
@@ -374,13 +394,14 @@ private final class SereinNotificationDelegate: NSObject, UNUserNotificationCent
         }
         defer { destinationCID.resetBytes(in: 0..<destinationCID.count); localCID.resetBytes(in: 0..<localCID.count) }
         func base64URL(_ bytes: Data) -> String { bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") }
-        let values: [String: Any] = [
+        var values: [String: Any] = [
             "version": 1, "origin": origin, "quic_port": port, "device_id": device.id.lowercased(),
             "session_token": sessionTicket, "identity_certificate_b64": certificateText,
             "identity_pin_b64": base64URL(pin), "identity_proof_challenge_b64": challengeText,
             "identity_proof_signature_b64": signatureText,
             "initial_destination_cid_b64": base64URL(destinationCID), "local_cid_b64": base64URL(localCID), "timeout_ms": 10000
         ]
+        if let quicHost = quicHost { values["quic_host"] = quicHost }
         return try JSONSerialization.data(withJSONObject: values, options: [.sortedKeys])
     }
 
@@ -846,5 +867,63 @@ user = nil; currentDevice = nil; contacts = []; contactRequests = []; blocks = [
             throw NSError(domain: "SereinAPI", code: http.statusCode, userInfo: info)
         }
         return data
+    }
+
+    // MARK: - Call wake-ups
+
+    /// Tell the server which VoIP token rings this phone.
+    ///
+    /// The body is the same one every client posts to `/api/v1/devices/push`: a platform name and
+    /// the address it can be reached at. iOS sends a token, Android and a browser send a Web Push
+    /// subscription — the server validates both shapes and the phone is rung the same way.
+    @discardableResult
+    func registerVoipPushToken(_ token: String) async throws -> Bool {
+        guard token.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil else {
+            throw NSError(domain: "SereinAPI", code: 2, userInfo: [NSLocalizedDescriptionKey: "A VoIP token is 32 bytes of hexadecimal."])
+        }
+        _ = try await request("/api/v1/devices/push", method: "POST", values: ["platform": "ios", "token": token])
+        return true
+    }
+
+    /// Forget this device's push address. Called when PushKit invalidates a token, so a call
+    /// never tries an address that can no longer ring.
+    @discardableResult
+    func clearPushEndpoint() async -> Bool {
+        (try? await request("/api/v1/devices/push", method: "DELETE")) != nil
+    }
+
+    /// Redeem a wake-up nonce for the call that is ringing for this account.
+    ///
+    /// Returns the call id *and* the invitation: a phone that was woken was asleep when the hub
+    /// queued `invite`, so the claim response is the only copy of it that device will ever get.
+    ///
+    /// The server burns the nonce in the same statement that reads it, so a second claim — a
+    /// replay, or another device racing the same payload — is a 404 by design. That 404 is
+    /// surfaced as `noInvitation`, which the ringer treats as "end the reported call".
+    func claimRing(nonce: String) async throws -> (callID: UUID, invitation: SereinCallHubEvent?) {
+        guard nonce.range(of: #"^[A-Za-z0-9_-]{22}$"#, options: .regularExpression) != nil else {
+            throw SereinRingClaimError.noInvitation
+        }
+        let data: Data
+        do {
+            data = try await request("/api/v1/push/ring/claim", method: "POST", values: ["nonce": nonce])
+        } catch let error as NSError where error.domain == "SereinAPI" {
+            if error.code == 401 { throw SereinRingClaimError.notSignedIn }
+            if error.code == 404 || error.code == 410 { throw SereinRingClaimError.noInvitation }
+            throw error
+        }
+        guard let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let text = reply["call_id"] as? String,
+              let callID = UUID(uuidString: text) else {
+            // A 200 without a call id is a wake-up that arrived after the call ended. Silence is
+            // the correct presentation; showing anything would be a phantom ring.
+            throw SereinRingClaimError.noInvitation
+        }
+        // The invitation is validated by the same parser the live hub path uses, so a woken
+        // device cannot be fed a shape a connected device would have rejected.
+        let invitation = (reply["invitation"] as? [String: Any]).flatMap {
+            try? SereinCallSessionControl.validateInvitation($0)
+        }
+        return (callID, invitation)
     }
 }

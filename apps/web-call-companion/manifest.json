@@ -3,9 +3,19 @@
   "name": "Serein Native Call Companion",
   "version": "0.1.0",
   "description": "First-party local bridge for Serein QUIC/MOQT calling.",
-  "permissions": ["nativeMessaging", "storage", "scripting", "activeTab"],
-  "optional_host_permissions": ["https://*/*"],
-  "background": { "service_worker": "background.js" },
+  "key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXAf+6OOHllQSJVom3XaOpHbo5zUcoxnr6GUsvUgBQQIqFhiUqjOCmf7rxy4K82KjStQvIabUllfvA+wJQeNgcA",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "scripting",
+    "activeTab"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "action": {
     "default_title": "Serein Call Companion",
     "default_popup": "popup.html"

@@ -2,6 +2,14 @@
 (() => {
   'use strict';
   const encoder = new TextEncoder();
+  // Every media object the relay delivers is `track header || sealed fragment`. The core owns
+  // both the format and its validation; this mirror exists only so the page can read the
+  // declared track before handing the fragment to the WASM reassembler.
+  const MEDIA_OBJECT_HEADER_BYTES = 46;
+  const MEDIA_OBJECT_MAGIC = [0x53, 0x52, 0x4d, 0x4f]; // "SRMO"
+  const MEDIA_OBJECT_VERSION = 1;
+  const MEDIA_KIND_AUDIO = 1;
+  const MEDIA_KIND_VIDEO = 2;
   const MAX_RATCHET_PLAINTEXT_BYTES = 32768;
   const MAX_RATCHET_AAD_BYTES = 4096;
   const fallbackUsername = value => /^[a-z0-9_.-]{3,32}$/.test(String(value || ''));
@@ -20,6 +28,7 @@
     } finally { exports.serein_core_dealloc(ptr, bytes.length); }
   }
 
+  let readyResolved = false;
   const ready = (async () => {
     try {
       const script = document.currentScript;
@@ -60,6 +69,17 @@
         'serein_core_call_lifecycle_peer_identity_verified', 'serein_core_call_lifecycle_epoch_verified',
         'serein_core_call_lifecycle_layer1_confirmed', 'serein_core_call_lifecycle_layer2_confirmed',
         'serein_core_call_lifecycle_media_ready', 'serein_core_call_lifecycle_begin_reconnect',
+        'serein_core_call_lifecycle_resume_connected',
+        'serein_core_call_lifecycle_mutual_media_confirmed',
+        'serein_core_call_lifecycle_mutual_media_ready',
+        'serein_core_media_readiness_new', 'serein_core_media_readiness_free',
+        'serein_core_media_readiness_declare_body', 'serein_core_media_readiness_proof_body',
+        'serein_core_media_readiness_local_ready', 'serein_core_media_readiness_accept',
+        'serein_core_media_readiness_status', 'serein_core_media_readiness_nonce',
+        'serein_core_call_media_rejoin_tag',
+        'serein_core_call_media_verify_rejoin',
+        'serein_core_call_audio_profile', 'serein_core_call_audio_frame_bytes',
+        'serein_core_call_packetize', 'serein_core_call_media_objects_encode',
         'serein_core_call_lifecycle_end', 'serein_core_call_lifecycle_connected_elapsed_ms',
         'serein_server_identity_bootstrap', 'serein_server_identity_update', 'serein_server_identity_verify_proof',
       ];
@@ -94,6 +114,11 @@
     if (expectedLength !== undefined && value.length !== expectedLength) throw new RangeError(`${name} must be ${expectedLength} bytes.`);
     return value;
   }
+  // Media callbacks (an encoder's output handler, a packet handler) cannot await. This
+  // flag lets a hot path frame a payload synchronously once the module is live, and fall
+  // back to the async wrapper before that.
+  ready.then(() => { readyResolved = true; }, () => { readyResolved = false; });
+
   function ffiError(code) {
     const messages = {
       '-2': 'Ratchet state or cryptographic input was invalid.', '-3': 'Ratchet header or message size was invalid.',
@@ -106,6 +131,111 @@
   function checkedLength(value, label) {
     if (value < 0) throw ffiError(value);
     return value;
+  }
+
+  /**
+   * Packetize one already-sealed frame and attach the public track header to every fragment.
+   *
+   * Kept beside `wrapCallMedia` rather than on the published core surface: it composes exactly the
+   * two shared-core steps a ratchet session owns, and a host should reach it through that session
+   * rather than be able to stamp a track header on an arbitrary frame.
+   */
+  /** The raw `u64 id || u16 length || fragment` record stream the shared encoder consumes. */
+  function packetizeFrameRecords(wireValue, firstObjectId) {
+    requireWasmRatchet();
+    if (typeof exports.serein_core_call_packetize !== 'function') throw new Error('Updated shared WASM core is required for call-frame packetization.');
+    const wire = bytes(wireValue, 'encrypted call frame');
+    // A sealed frame is a 20-byte packet header, a 69-byte SCMF header and a non-empty body.
+    if (wire.length < 90 || wire.length > 2 * 1024 * 1024) throw new RangeError('Encrypted call frame exceeds its packetization bound.');
+    if (typeof firstObjectId !== 'bigint' || firstObjectId < 0n || firstObjectId > 0xffffffffffffffffn)
+      throw new RangeError('First call media object ID must be an unsigned 64-bit BigInt.');
+    const objectId = firstObjectId;
+    // Worst case is one packet per smallest chunk: each fragment carries its own packet and
+    // SCMF headers.
+    const bodyLength = Math.max(1, wire.length - 69);
+    const count = Math.ceil(bodyLength / 811);
+    const capacity = wire.length + count * 89 + 46;
+    const inputPtr = alloc(wire.length), outputPtr = alloc(capacity);
+    try {
+      write(inputPtr, wire);
+      const written = exports.serein_core_call_packetize(inputPtr, wire.length, objectId, outputPtr, capacity);
+      if (written < 0) throw new Error(`Call frame packetization failed (${written}).`);
+      const records = copy(outputPtr, written);
+      // The core's record framing is validated here, once, so neither consumer can misread it.
+      if (records.length < 10) throw new Error('Shared core returned a truncated packet record.');
+      return records;
+    } finally { wipe(inputPtr, wire.length); release(inputPtr, wire.length); release(outputPtr, capacity); }
+  }
+
+  /** The same packetization, parsed into the objects a host publishes. */
+  function packetizeEncryptedFrame(wireValue, firstObjectId) {
+    const records = packetizeFrameRecords(wireValue, firstObjectId);
+    const view = new DataView(records.buffer, records.byteOffset, records.byteLength);
+    const packets = [];
+    let offset = 0;
+    while (offset < records.length) {
+      if (offset + 10 > records.length) throw new Error('Shared core returned a truncated packet record.');
+      const objectId = view.getBigUint64(offset, false); offset += 8;
+      const length = (records[offset] << 8) | records[offset + 1]; offset += 2;
+      if (length < 90 || length > 900 || offset + length > records.length)
+        throw new Error('Shared core returned an invalid packet record.');
+      packets.push(Object.freeze({ objectId, payload: records.slice(offset, offset + length) }));
+      offset += length;
+    }
+    return packets;
+  }
+
+  async function encodeCallMediaObjects({ records, mediaKind, callId: callValue, membershipEpoch, senderDeviceId: senderValue }) {
+  await ready;
+  if (!exports) throw new Error('The shared ratchet core is unavailable; call media framing is disabled.');
+  if (typeof exports.serein_core_call_media_objects_encode !== 'function')
+    throw new Error('Updated shared WASM core is required for call media-object encoding.');
+  const packetRecords = bytes(records, 'call packet records');
+  if (!packetRecords.length || packetRecords.length > 1 << 20) throw new RangeError('Call packet records exceed their bound.');
+  if (mediaKind !== MEDIA_KIND_AUDIO && mediaKind !== MEDIA_KIND_VIDEO) throw new RangeError('Call media kind is invalid.');
+  const callId = bytes(callValue, 'call ID', 16), sender = bytes(senderValue, 'sender device ID', 16);
+  if (!Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1 || membershipEpoch > Number.MAX_SAFE_INTEGER)
+    throw new RangeError('Call membership epoch must be a positive safe integer.');
+  // Header plus fragment per record: 46 bytes of header, never more than the 900-byte
+  // object bound in total.
+  const capacity = packetRecords.length + Math.ceil(packetRecords.length / 100) * 46 + 46 * 4096;
+  const inputPtr = alloc(packetRecords.length), callPtr = alloc(16), senderPtr = alloc(16), outputPtr = alloc(capacity);
+  try {
+    write(inputPtr, packetRecords); write(callPtr, callId); write(senderPtr, sender);
+    const written = exports.serein_core_call_media_objects_encode(
+      inputPtr, packetRecords.length, mediaKind, callPtr, BigInt(membershipEpoch), senderPtr, outputPtr, capacity);
+    if (written < 0) throw new Error(`Call media-object encoding failed (${written}).`);
+    const encoded = copy(outputPtr, written), objects = [];
+    const recordView = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+    let offset = 0;
+    while (offset < encoded.length) {
+      if (offset + 10 > encoded.length) throw new Error('Shared core returned a truncated object record.');
+      const objectId = recordView.getBigUint64(offset, false); offset += 8;
+      const length = (encoded[offset] << 8) | encoded[offset + 1]; offset += 2;
+      if (length < 46 + 90 || length > 46 + 900 || offset + length > encoded.length)
+        throw new Error('Shared core returned an invalid call media object.');
+      objects.push(Object.freeze({ objectId, payload: encoded.slice(offset, offset + length) })); offset += length;
+    }
+    return objects;
+  } finally {
+    wipe(inputPtr, packetRecords.length); wipe(callPtr, 16); wipe(senderPtr, 16);
+    release(inputPtr, packetRecords.length); release(callPtr, 16); release(senderPtr, 16); release(outputPtr, capacity);
+  }
+    }
+
+  async function frameCallMediaObjects(wireValue, firstObjectId, metadata) {
+    await ready;
+    if (!exports) throw new Error('The shared ratchet core is unavailable; call media framing is disabled.');
+    if (typeof exports.serein_core_call_packetize !== 'function'
+      || typeof exports.serein_core_call_media_objects_encode !== 'function')
+      throw new Error('Updated shared WASM core is required for call media framing.');
+    return encodeCallMediaObjects({
+      // The shared encoder takes the raw record stream, so packetization is asked for the bytes
+      // it produced rather than for a parsed object list.
+      records: packetizeFrameRecords(wireValue, firstObjectId),
+      mediaKind: metadata.mediaKind, callId: metadata.callId,
+      membershipEpoch: metadata.membershipEpoch, senderDeviceId: metadata.senderDeviceId,
+    });
   }
 
   function wrapCallMedia(rawHandle, mediaKind) {
@@ -128,34 +258,57 @@
           wipe(inputPtr, frame.length); release(inputPtr, frame.length); release(outputPtr, outputCapacity);
         }
       },
-      packetizeEncryptedFrame(wireValue, firstObjectId) {
+      rejoinTag(nonceValue) {
         open();
-        if (typeof exports.serein_core_call_packetize !== 'function') throw new Error('Updated shared WASM core is required for call-frame packetization.');
-        const wire = bytes(wireValue, 'encrypted call frame');
-        if (wire.length < 101 || wire.length > 2 * 1024 * 1024) throw new RangeError('Encrypted call frame exceeds its packetization bound.');
-        if (typeof firstObjectId !== 'bigint' || firstObjectId < 0n || firstObjectId > 0xffffffffffffffffn)
-          throw new RangeError('First call media object ID must be an unsigned 64-bit BigInt.');
-        const objectId = firstObjectId;
-        const bodyLength = wire.length - 69;
-        const count = Math.ceil(bodyLength / 811);
-        const capacity = bodyLength + count * 99;
-        const inputPtr = alloc(wire.length), outputPtr = alloc(capacity);
+        const nonce = bytes(nonceValue, 'rejoin nonce', 32);
+        if (nonce.every(byte => byte === 0)) throw new RangeError('Rejoin nonce cannot be zero.');
+        const noncePtr = alloc(32), outputPtr = alloc(32);
         try {
-          write(inputPtr, wire);
-          const written = exports.serein_core_call_packetize(inputPtr, wire.length, objectId, outputPtr, capacity);
-          if (written < 0) throw new Error(`Call frame packetization failed (${written}).`);
-          const records = copy(outputPtr, written), packets = [];
-          const recordView = new DataView(records.buffer, records.byteOffset, records.byteLength);
-          let offset = 0;
-          while (offset < records.length) {
-            if (offset + 10 > records.length) throw new Error('Shared core returned a truncated packet record.');
-            const objectId = recordView.getBigUint64(offset, false); offset += 8;
-            const length = (records[offset] << 8) | records[offset + 1]; offset += 2;
-            if (length < 90 || length > 900 || offset + length > records.length) throw new Error('Shared core returned an invalid packet record.');
-            packets.push(Object.freeze({ objectId, payload: records.slice(offset, offset + length) })); offset += length;
-          }
-          return packets;
-        } finally { wipe(inputPtr, wire.length); release(inputPtr, wire.length); release(outputPtr, capacity); }
+          write(noncePtr, nonce);
+          const status = exports.serein_core_call_media_rejoin_tag(handle, noncePtr, outputPtr);
+          if (status !== 1) throw new Error(`Call media rejoin proof failed (${status}).`);
+          return copy(outputPtr, 32);
+        } finally {
+          wipe(noncePtr, 32); release(noncePtr, 32); wipe(outputPtr, 32); release(outputPtr, 32);
+        }
+      },
+      verifyRejoin(nonceValue, peerTagValue) {
+        open();
+        if (typeof exports.serein_core_call_media_verify_rejoin !== 'function')
+          throw new Error('Updated shared WASM core is required for reconnect proof verification.');
+        const nonce = bytes(nonceValue, 'rejoin nonce', 32);
+        if (nonce.every(byte => byte === 0)) throw new RangeError('Rejoin nonce cannot be zero.');
+        const peerTag = bytes(peerTagValue, 'peer rejoin tag', 32);
+        const noncePtr = alloc(32), tagPtr = alloc(32);
+        try {
+          write(noncePtr, nonce); write(tagPtr, peerTag);
+          const status = exports.serein_core_call_media_verify_rejoin(handle, noncePtr, tagPtr);
+          if (status === 1) return true;
+          if (status === 0) return false;
+          throw new Error(`Reconnect proof verification failed (${status}).`);
+        } finally {
+          wipe(noncePtr, 32); release(noncePtr, 32);
+          wipe(tagPtr, 32); release(tagPtr, 32);
+        }
+      },
+      /**
+       * Split one sealed frame into the MOQT objects to publish.
+       *
+       * The object ids continue from `firstObjectId`, one per fragment, and each payload is the
+       * exact fragment the relay reassembles — the public track header is attached separately by
+       * `encodeCallMediaObjects`, so framing is one call (`frameEncodedObjects`).
+       */
+      packetizeEncodedFrame(wireValue, firstObjectId) { return packetizeEncryptedFrame(wireValue, firstObjectId); },
+      /**
+       * Packetize one sealed frame and stamp the relay's public track header on every fragment.
+       *
+       * This is the single way a host turns an encrypted frame into publishable objects: the
+       * header is validated by the shared core against the exact track the relay authorized.
+       */
+      frameEncodedObjects(wireValue, firstObjectId, metadata) {
+        return frameCallMediaObjects(wireValue, firstObjectId, {
+          mediaKind, ...(metadata || {}),
+        });
       },
       decryptEncodedFrame(wireValue) {
         open();
@@ -421,6 +574,22 @@
 
   window.SereinCore = {
     ready,
+    /**
+     * Packetize one sealed frame and stamp the public track header on every fragment.
+     *
+     * Exposed for hosts and tests that already hold sealed bytes; a live call reaches the same
+     * function through its media session's `frameEncodedObjects`, which supplies the media kind
+     * of the session that produced the frame. Both paths run the same shared-core validation.
+     */
+    frameCallMediaObjects,
+    /**
+     * Add the public call-track header to each already-framed MOQT object.
+     *
+     * The relay refuses an object whose payload does not carry the track header it
+     * authorized, and the subscriber can only attribute an object by that header — the
+     * MOQT alias is allocated by whoever publishes the subscription. The shared core owns
+     * both the header layout and its validation, so this is the only place it is applied.
+     */
     get wasmActive() { return exports !== null; },
     get maxMessageCharacters() { return exports ? exports.serein_core_max_message_characters() : 4000; },
     get messageWarningCharacters() { return exports ? exports.serein_core_message_warning_characters() : 3600; },
@@ -438,6 +607,39 @@
       } finally { exports.serein_core_dealloc(ptr, input.length); }
     },
     validUsername(value) { return callString('serein_core_validate_username', String(value || '').trim().toLowerCase()); },
+    /**
+     * Read the public track header the relay stamped on one delivered media object.
+     *
+     * Returns `{ mediaKind, callId, membershipEpoch, senderDeviceId, fragment }` — the four
+     * values a receiver already holds (call id, epoch, peer device id, media kind) plus the
+     * sealed fragment with the header removed. Anything that is not exactly one canonical
+     * header plus a bounded fragment throws instead of being guessed at, so a receiver can
+     * attribute an object to a track before any track response has arrived (the relay picks
+     * the subscriber alias, so the publisher's own alias is never what the peer sees).
+     */
+    async decodeCallMediaObject(objectValue) {
+      await ready; requireWasmRatchet();
+      const object = bytes(objectValue, 'call media object');
+      if (object.length <= MEDIA_OBJECT_HEADER_BYTES || object.length > 900 + MEDIA_OBJECT_HEADER_BYTES)
+        throw new RangeError('Call media object size is invalid.');
+      for (let index = 0; index < 4; index += 1)
+        if (object[index] !== MEDIA_OBJECT_MAGIC[index]) throw new Error('Call media object header is missing.');
+      if (object[4] !== MEDIA_OBJECT_VERSION) throw new Error('Call media object version is not supported.');
+      const mediaKind = object[5];
+      if (mediaKind !== MEDIA_KIND_AUDIO && mediaKind !== MEDIA_KIND_VIDEO) throw new Error('Call media object declares an unknown media kind.');
+      const view = new DataView(object.buffer, object.byteOffset, object.byteLength);
+      const epoch = view.getBigUint64(22, false);
+      if (epoch === 0n) throw new Error('Call media object declares an invalid membership epoch.');
+      const callId = object.slice(6, 22), senderDeviceId = object.slice(30, 46);
+      if (callId.every(byte => byte === 0) || senderDeviceId.every(byte => byte === 0)) throw new Error('Call media object declares an invalid track identity.');
+      const fragment = object.slice(MEDIA_OBJECT_HEADER_BYTES);
+      // A header with nothing behind it is a lie. The fragment's own canonical shape is the
+      // WASM reassembler's business (it validates SCMF magic, version and length), so it is not
+      // re-implemented here — this reader must not accept a fragment the reassembler would then
+      // quietly drop, and it must not reject one the reassembler would accept.
+      if (!fragment.length) throw new Error('Call media object carries no fragment.');
+      return Object.freeze({ mediaKind, callId, membershipEpoch: epoch, senderDeviceId, fragment });
+    },
     async createCallPacketReassembler() {
       await ready; requireWasmRatchet();
       if (typeof exports.serein_core_call_packet_reassembler_new !== 'function') throw new Error('Updated shared WASM core is required for call-packet reassembly.');
@@ -596,12 +798,29 @@
       try { return await window.SereinCore.encodeCallSetupBody({ kind: 'key_confirmation', phase: 1, payload: confirmation }); }
       finally { confirmation.fill(0); }
     },
+    /** Build the canonical rejoin-proof body the shared core expects: kind 9,
+     *  phase 1, payload `[0x52, nonce32, tag32]`. The core validates and
+     *  canonicalises it, so no client can invent a different layout. */
+    async encodeRejoinProofBody({ nonce: nonceValue, tag: tagValue }) {
+      const nonce = bytes(nonceValue, 'rejoin nonce', 32);
+      const tag = bytes(tagValue, 'rejoin proof tag', 32);
+      if (nonce.every(byte => byte === 0)) throw new RangeError('Rejoin nonce cannot be zero.');
+      if (tag.every(byte => byte === 0)) throw new RangeError('Rejoin proof tag cannot be zero.');
+      const payload = new Uint8Array(65);
+      payload[0] = 0x52;
+      payload.set(nonce, 1);
+      payload.set(tag, 33);
+      try { return await window.SereinCore.encodeCallSetupBody({ kind: 'rejoin_proof', phase: 1, payload }); }
+      finally { payload.fill(0); }
+    },
     async encodeCallSetupBody({ kind, phase, payload: payloadValue }) {
       await ready; requireWasmRatchet();
-      const kindValue = ({ key_share: 1, key_confirmation: 2 })[kind] || kind;
-      if (![1, 2].includes(kindValue) || !Number.isInteger(phase) || phase < 1 || phase > 255) throw new RangeError('Call setup kind or phase is invalid.');
+      const kindValue = ({ key_share: 1, key_confirmation: 2, rejoin_proof: 9, media_ready: 11, keyframe_request: 12 })[kind] || kind;
+      if (![1, 2, 9, 11].includes(kindValue) || !Number.isInteger(phase) || phase < 1 || phase > 255) throw new RangeError('Call setup kind or phase is invalid.');
       const payload = bytes(payloadValue, 'call setup phase payload');
       if (!payload.length || payload.length > 104) throw new RangeError('Call setup phase payload exceeds protocol bounds.');
+      if (kindValue === 9 && (phase !== 1 || payload.length !== 65 || payload[0] !== 0x52))
+        throw new RangeError('Rejoin proof body must be phase 1 with a 0x52-tagged 65-byte payload.');
       const inputPtr = alloc(payload.length), outputPtr = alloc(payload.length + 2);
       try {
         write(inputPtr, payload);
@@ -612,8 +831,8 @@
     },
     async decodeCallSetupBody({ kind, body: bodyValue }) {
       await ready; requireWasmRatchet();
-      const kindValue = ({ key_share: 1, key_confirmation: 2 })[kind] || kind;
-      if (![1, 2].includes(kindValue)) throw new RangeError('Call setup kind is invalid.');
+      const kindValue = ({ key_share: 1, key_confirmation: 2, rejoin_proof: 9, media_ready: 11, keyframe_request: 12 })[kind] || kind;
+      if (![1, 2, 9, 11].includes(kindValue)) throw new RangeError('Call setup kind is invalid.');
       const body = bytes(bodyValue, 'versioned call setup body');
       if (body.length < 3 || body.length > 110) throw new RangeError('Call setup body size is invalid.');
       const bodyPtr = alloc(body.length), phasePtr = alloc(1), payloadPtr = alloc(104);
@@ -623,6 +842,18 @@
         if (n <= 0) throw new Error(`Shared call setup body decoding failed (${n}).`);
         return Object.freeze({ phase: new Uint8Array(exports.memory.buffer, phasePtr, 1)[0], payload: copy(payloadPtr, n) });
       } finally { wipe(bodyPtr, body.length); release(bodyPtr, body.length); wipe(phasePtr, 1); release(phasePtr, 1); wipe(payloadPtr, 104); release(payloadPtr, 104); }
+    },
+    /** Shared-core call audio profile selection (1 = Opus, 2 = PCM16). */
+    async callAudioProfile({ localPlatform = 0, peerPlatform = 0 } = {}) {
+      await ready;
+      const clamp = value => (Number.isInteger(value) && value >= 0 && value <= 3 ? value : 0);
+      return exports.serein_core_call_audio_profile(clamp(localPlatform), clamp(peerPlatform));
+    },
+    /** PCM16 frame size for the profile (0 for Opus). */
+    async callAudioFrameBytes(profile) {
+      await ready;
+      if (!Number.isInteger(profile) || profile < 0 || profile > 0xffff) throw new RangeError('Call audio profile is out of range.');
+      return exports.serein_core_call_audio_frame_bytes(profile);
     },
     async createCallLifecycle({ callId: callValue, localDeviceId: localValue }) {
       await ready; requireWasmRatchet();
@@ -659,17 +890,199 @@
         },
         confirmLayer1() { ensureOpen(); status(exports.serein_core_call_lifecycle_layer1_confirmed(handle), 'Layer 1 confirmation'); },
         confirmLayer2() { ensureOpen(); status(exports.serein_core_call_lifecycle_layer2_confirmed(handle), 'Layer 2 confirmation'); },
+        confirmMutualMedia() { ensureOpen(); status(exports.serein_core_call_lifecycle_mutual_media_confirmed(handle), 'Mutual media readiness'); },
+        get mutualMediaReady() { ensureOpen(); return exports.serein_core_call_lifecycle_mutual_media_ready(handle) === 1; },
         mediaReady() { ensureOpen(); status(exports.serein_core_call_lifecycle_media_ready(handle, monotonicMilliseconds()), 'Media readiness'); },
         beginReconnect() { ensureOpen(); status(exports.serein_core_call_lifecycle_begin_reconnect(handle, monotonicMilliseconds()), 'Reconnect'); },
+        resumeConnected() { ensureOpen(); status(exports.serein_core_call_lifecycle_resume_connected(handle, monotonicMilliseconds()), 'Reconnect resume'); },
         end(reason = 'local_end') { ensureOpen(); const code = reasonCodes[reason]; if (!code) throw new RangeError('Call end reason is invalid.'); status(exports.serein_core_call_lifecycle_end(handle, code, monotonicMilliseconds()), 'End call'); },
         close() { if (open) { exports.serein_core_call_lifecycle_free(handle); handle = 0; open = false; } },
       });
     },
+    /** One mutual media-readiness attempt (see `media_readiness` in the shared core).
+     *  Both endpoints must declare the profile they run and then prove they decoded
+     *  at least one of the peer's frames before either side may report Connected. */
+    async createMediaReadiness({ profile, sampleRate, frameBytes, nonce: nonceValue }) {
+      await ready; requireWasmRatchet();
+      if (!Number.isInteger(profile) || profile < 1 || profile > 2) throw new RangeError('Call audio profile must be 1 (Opus) or 2 (PCM16).');
+      if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 192_000) throw new RangeError('Sample rate is out of range.');
+      if (!Number.isInteger(frameBytes) || frameBytes <= 0 || frameBytes > 4096) throw new RangeError('Frame size is out of range.');
+      const nonce = bytes(nonceValue, 'media readiness nonce', 32);
+      if (nonce.every(byte => byte === 0)) throw new RangeError('Media readiness nonce cannot be zero.');
+      const noncePtr = alloc(32);
+      let handle;
+      try { write(noncePtr, nonce); handle = exports.serein_core_media_readiness_new(profile, sampleRate, frameBytes, noncePtr) >>> 0; }
+      finally { wipe(noncePtr, 32); release(noncePtr, 32); }
+      if (!handle) throw new Error('Shared media readiness rejected its profile or nonce.');
+      let open = true;
+      function ensureOpen() { if (!open) throw new Error('Media readiness attempt is closed.'); }
+      const failureLabels = {
+        '-1': 'invalid media-readiness input', '-2': 'the endpoints are running different audio profiles',
+        '-3': 'a media-readiness message arrived out of order', '-4': 'duplicate media-readiness message',
+        '-5': 'a media-readiness proof echoed the wrong nonce', '-6': 'media readiness is not ready yet',
+        '-7': 'media readiness already failed for this call',
+      };
+      function status(code) {
+        if (code > 0) return code;
+        throw new Error(`Media readiness: ${failureLabels[String(code)] || `shared core error ${code}`}.`);
+      }
+      function body(operation, ...args) {
+        ensureOpen();
+        const capacity = 128, ptr = alloc(capacity);
+        try {
+          const n = exports[operation](handle, ...args, ptr, capacity);
+          if (n === 0) throw new Error('Media readiness body exceeded its fixed buffer.');
+          if (n < 0) status(Number(n));
+          return copy(ptr, n);
+        } finally { wipe(ptr, capacity); release(ptr, capacity); }
+      }
+      return Object.freeze({
+        get status() { ensureOpen(); return exports.serein_core_media_readiness_status(handle); },
+        get localReady() { ensureOpen(); return (exports.serein_core_media_readiness_status(handle) & 1) !== 0; },
+        get peerProven() { ensureOpen(); return (exports.serein_core_media_readiness_status(handle) & 2) !== 0; },
+        get mutual() { ensureOpen(); return (exports.serein_core_media_readiness_status(handle) & 4) !== 0; },
+        declareBody() { return body('serein_core_media_readiness_declare_body'); },
+        proofBody(decodedFrames) {
+          if (!Number.isInteger(decodedFrames) || decodedFrames < 1 || decodedFrames > 0xffffffff) throw new RangeError('A readiness proof needs at least one decoded frame.');
+          return body('serein_core_media_readiness_proof_body', decodedFrames);
+        },
+        noteLocalReady(encoderStarted, decoderReady) {
+          ensureOpen();
+          status(exports.serein_core_media_readiness_local_ready(handle, encoderStarted ? 1 : 0, decoderReady ? 1 : 0));
+          return true;
+        },
+        /** Accept the peer's declare (phase 1) or proof (phase 2) phase payload. */
+        accept(phase, payload) {
+          ensureOpen();
+          if (!Number.isInteger(phase) || (phase !== 1 && phase !== 2)) throw new RangeError('Media readiness phase must be 1 or 2.');
+          const data = bytes(payload, 'media readiness payload');
+          if (!data.length || data.length > 200) throw new RangeError('Media readiness payload is out of bounds.');
+          const ptr = alloc(data.length);
+          try { write(ptr, data); status(exports.serein_core_media_readiness_accept(handle, phase, ptr, data.length)); return true; }
+          finally { wipe(ptr, data.length); release(ptr, data.length); }
+        },
+        nonce() { ensureOpen(); const ptr = alloc(32); try { const n = exports.serein_core_media_readiness_nonce(handle, ptr, 32); if (n !== 32) throw new Error('Media readiness nonce copy failed.'); return copy(ptr, 32); } finally { wipe(ptr, 32); release(ptr, 32); } },
+        close() { if (open) { exports.serein_core_media_readiness_free(handle); handle = 0; open = false; } },
+      });
+    },
+    /**
+     * Receiver-side gate for the video plane. It refuses delta frames until a keyframe
+     * has been accepted, so a decoder can never be fed a mid-GOP stream, and it asks
+     * for a keyframe after a decode failure or a long delta run. No pixels, keys or
+     * codec state live here: the shared core owns the rule.
+     */
+    async createVideoReceiver({ profile = 1 } = {}) {
+      await ready; requireWasmRatchet();
+      if (!Number.isInteger(profile) || profile !== 1) throw new RangeError('This build carries only the VP8 640x480@15 video profile.');
+      let handle = exports.serein_core_video_receive_new(profile) >>> 0;
+      if (!handle) throw new Error('Shared video plane rejected its profile.');
+      let open = true;
+      function ensureOpen() { if (!open) throw new Error('Video receiver is closed.'); }
+      const failureLabels = {
+        '-1': 'video frame header or length is not canonical', '-2': 'video profile is not supported',
+        '-3': 'video frame arrived before the first keyframe', '-4': 'the video decoder needs a fresh keyframe',
+        '-5': 'the video delta run requires a keyframe now',
+      };
+      function abort(code) {
+        throw new Error(`Video plane: ${failureLabels[String(code)] || `shared core error ${code}`}.`);
+      }
+      return Object.freeze({
+        get synchronized() { ensureOpen(); return (exports.serein_core_video_receive_status(handle) & 1) !== 0; },
+        get wantsKeyframe() { ensureOpen(); return (exports.serein_core_video_receive_status(handle) & 2) !== 0; },
+        /**
+         * Why a keyframe is needed, or `null`: `first_keyframe` at call start,
+         * `after_failure` when the decoder lost its reference frames, `periodic_refresh`
+         * when the delta run got long. A sender treats the middle one as urgent.
+         */
+        get demand() {
+          ensureOpen();
+          return ({ 0: null, 1: 'first_keyframe', 2: 'after_failure', 3: 'periodic_refresh' })[
+            Number(exports.serein_core_video_receive_demand(handle))] ?? null;
+        },
+        get counters() {
+          ensureOpen();
+          const ptr = alloc(24);
+          try {
+            if (exports.serein_core_video_receive_counters(handle, ptr) !== 1) throw new Error('Video counters are unavailable.');
+            const view = new DataView(exports.memory.buffer);
+            const read = offset => Number(view.getBigUint64(ptr + offset, true));
+            return Object.freeze({ accepted: read(0), refused: read(8), keyframes: read(16) });
+          } finally { release(ptr, 24); }
+        },
+        /**
+         * Decode one frame and gate it. Returns `{ accepted, keyframe, payload }`:
+         * `accepted === false` means the frame was a delta frame that arrived before a
+         * keyframe and must be dropped rather than decoded.
+         */
+        accept(frameValue) {
+          ensureOpen();
+          const frame = bytes(frameValue, 'video frame');
+          if (!frame.length || frame.length > 96 * 1024 + 3) throw new RangeError('Video frame is out of bounds.');
+          const framePtr = alloc(frame.length), outPtr = alloc(frame.length);
+          const lengthPtr = alloc(8), keyframePtr = alloc(1);
+          try {
+            write(framePtr, frame);
+            const code = exports.serein_core_video_receive_accept(handle, framePtr, frame.length,
+              lengthPtr, keyframePtr, outPtr, frame.length);
+            if (code < 0) abort(code);
+            const payloadLength = Number(new DataView(exports.memory.buffer).getUint32(lengthPtr, true));
+            const keyframe = new Uint8Array(exports.memory.buffer, keyframePtr, 1)[0] === 1;
+            const payload = payloadLength ? copy(outPtr, payloadLength) : new Uint8Array(0);
+            return Object.freeze({ accepted: code === 1, keyframe, payload });
+          } finally {
+            wipe(framePtr, frame.length); release(framePtr, frame.length);
+            wipe(outPtr, frame.length); release(outPtr, frame.length);
+            release(lengthPtr, 8); release(keyframePtr, 1);
+          }
+        },
+        noteDecodeFailure() {
+          ensureOpen();
+          if (exports.serein_core_video_receive_note_failure(handle) !== 1) throw new Error('Video receiver rejected the failure report.');
+          return true;
+        },
+        close() { if (open) { exports.serein_core_video_receive_free(handle); handle = 0; open = false; } },
+      });
+    },
+    /**
+     * Wrap an already-encoded payload in the canonical video frame header. This frames
+     * a buffer; it does not encode pixels. Together with `createVideoReceiver` it is the
+     * only video surface this build has — no encoder, no transport, no rendering.
+     */
+    /**
+     * Synchronous framing for hot paths that cannot await (an encoder output callback).
+     * Throws until the WASM core is live; `encodeVideoFrame` is the async wrapper for
+     * startup code.
+     */
+    frameVideoPayload(payloadValue, { keyframe = false, profile = 1 } = {}) {
+      if (!readyResolved) throw new Error('The shared core is still loading; frame video payloads after ready.');
+      requireWasmRatchet();
+      if (!Number.isInteger(profile) || profile !== 1) throw new RangeError('This build carries only the VP8 640x480@15 video profile.');
+      const payload = bytes(payloadValue, 'video payload');
+      if (!payload.length) throw new RangeError('A video frame needs a payload.');
+      if (payload.length + 3 > 96 * 1024 + 3) throw new RangeError('Video frame is out of bounds.');
+      const capacity = payload.length + 3;
+      const payloadPtr = alloc(payload.length), outPtr = alloc(capacity);
+      try {
+        write(payloadPtr, payload);
+        const written = Number(exports.serein_core_video_frame_encode(profile, keyframe ? 1 : 0,
+          payloadPtr, payload.length, outPtr, capacity));
+        if (written < 0) throw new Error(`Video plane: cannot frame this payload (shared core error ${written}).`);
+        return copy(outPtr, written);
+      } finally {
+        wipe(payloadPtr, payload.length); release(payloadPtr, payload.length);
+        release(outPtr, capacity);
+      }
+    },
+
+    async encodeVideoFrame(payloadValue, { keyframe = false, profile = 1 } = {}) {
+      await ready; requireWasmRatchet();
+      return this.frameVideoPayload(payloadValue, { keyframe, profile });
+    },
     async callControlSigningBytes({ kind, callId: callValue, membershipEpoch, senderDeviceId: senderValue,
       recipientDeviceId: recipientValue, nonce: nonceValue, body: bodyValue }) {
       await ready; requireWasmRatchet();
-      const kindValue = ({ key_share: 1, key_confirmation: 2, rekey_share: 3, create_call: 4, accept_call: 5, decline_call: 6, leave_call: 7, end_call: 8 })[kind] || kind;
-      if (![1, 2, 3, 4, 5, 6, 7, 8].includes(kindValue)) throw new RangeError('Call-control kind is not supported by this protocol version.');
+      const kindValue = ({ key_share: 1, key_confirmation: 2, rekey_share: 3, create_call: 4, accept_call: 5, decline_call: 6, leave_call: 7, end_call: 8, rejoin_proof: 9, add_member: 10, media_ready: 11, keyframe_request: 12 })[kind] || kind;
+      if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].includes(kindValue)) throw new RangeError('Call-control kind is not supported by this protocol version.');
       if (!Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1) throw new RangeError('Membership epoch must be a positive safe integer.');
       const callId = bytes(callValue, 'call ID', 16), sender = bytes(senderValue, 'sender device ID', 16);
       const recipient = bytes(recipientValue, 'recipient device ID', 16), nonce = bytes(nonceValue, 'control nonce', 32);
@@ -688,8 +1101,8 @@
     async encodeSignedCallControl({ kind, callId: callValue, membershipEpoch, senderDeviceId: senderValue,
       recipientDeviceId: recipientValue, nonce: nonceValue, body: bodyValue, signatureDer: signatureValue }) {
       await ready; requireWasmRatchet();
-      const kindValue = ({ key_share: 1, key_confirmation: 2, rekey_share: 3, create_call: 4, accept_call: 5, decline_call: 6, leave_call: 7, end_call: 8 })[kind] || kind;
-      if (![1, 2, 3, 4, 5, 6, 7, 8].includes(kindValue) || !Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1) throw new RangeError('Call-control type or membership epoch is invalid.');
+      const kindValue = ({ key_share: 1, key_confirmation: 2, rekey_share: 3, create_call: 4, accept_call: 5, decline_call: 6, leave_call: 7, end_call: 8, rejoin_proof: 9, add_member: 10, media_ready: 11, keyframe_request: 12 })[kind] || kind;
+      if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].includes(kindValue) || !Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1) throw new RangeError('Call-control type or membership epoch is invalid.');
       const callId = bytes(callValue, 'call ID', 16), sender = bytes(senderValue, 'sender device ID', 16);
       const recipient = bytes(recipientValue, 'recipient device ID', 16), nonce = bytes(nonceValue, 'control nonce', 32);
       const body = bytes(bodyValue, 'call-control body'), signature = bytes(signatureValue, 'P-256 DER signature');
@@ -739,7 +1152,7 @@
                   const bodyPtr = alloc(bodyLength);
                   try {
                     if (exports.serein_core_call_control_body_copy(envelope, bodyPtr, bodyLength) !== bodyLength) throw new Error('Verified call-control body could not be copied.');
-                    return Object.freeze({ kind: ({ 1: 'key_share', 2: 'key_confirmation', 3: 'rekey_share' })[new Uint8Array(exports.memory.buffer, kindPtr, 1)[0]],
+                    return Object.freeze({ kind: ({ 1: 'key_share', 2: 'key_confirmation', 3: 'rekey_share', 4: 'create_call', 5: 'accept_call', 6: 'decline_call', 7: 'leave_call', 8: 'end_call', 9: 'rejoin_proof', 10: 'add_member', 11: 'media_ready', 12: 'keyframe_request' })[new Uint8Array(exports.memory.buffer, kindPtr, 1)[0]],
                       callId: copy(callPtr, 16), membershipEpoch: epoch, senderDeviceId: copy(senderPtr, 16),
                       recipientDeviceId: copy(recipientPtr, 16), nonce: copy(noncePtr, 32), body: copy(bodyPtr, bodyLength) });
                   } finally { wipe(bodyPtr, bodyLength); release(bodyPtr, bodyLength); }

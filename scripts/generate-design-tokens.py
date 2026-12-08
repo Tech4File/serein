@@ -22,6 +22,17 @@ def css():
         unit='ms' if key.endswith('_ms') else 'px'
         name=key.removesuffix('_dp').removesuffix('_ms').replace('_','-')
         lines[1]=lines[1][:-1]+f'--component-{name}:{value}{unit};'+'}'
+    # The call stage. Emitted per theme as well as into the root block, because a call screen
+    # that ignores the theme is exactly the kind of hard-coded surface this file exists to stop.
+    call=DATA.get('call',{})
+    def call_block(selector,theme):
+        values=call.get(theme,{})
+        return selector+'{'+''.join(f'--call-{k.lower()}:{v};' for k,v in values.items())+'}'
+    if call:
+        lines.append(call_block(':root','light'))
+        lines.append(call_block(':root[data-theme="light"]','light'))
+        lines.append(call_block(':root[data-theme="dark"]','dark'))
+        lines.append('@media(prefers-color-scheme:dark){'+call_block(':root[data-theme="system"]','dark')+'}')
     typography=DATA['typography']
     for key,value in typography['scale'].items(): lines[1]=lines[1][:-1]+f'--type-scale-{key.replace("_", "-")}:{value};'+'}'
     lines[1]=lines[1][:-1]+f'--type-size-floor:{typography["minimum_web_rem"]}rem;'+'}'

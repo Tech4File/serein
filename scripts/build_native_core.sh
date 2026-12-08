@@ -50,13 +50,24 @@ PY
     esac
     TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
     [[ -d "$TOOLCHAIN" ]] || fail "NDK toolchain directory is missing: $TOOLCHAIN"
-    API=26
+    API=28
     build_android() {
       local target="$1" abi="$2" compiler="$3" linker_var="$4"
       local cc="$TOOLCHAIN/$compiler"
       [[ -x "$cc" ]] || fail "Android compiler is missing: $cc"
+      # NDK r27 no longer ships per-target `<triple>-ar` wrappers, so cc-rs would fail
+      # to guess an archiver. Point every variable it consults at the LLVM tools.
+      local ar="$TOOLCHAIN/llvm-ar" ranlib="$TOOLCHAIN/llvm-ranlib" strip="$TOOLCHAIN/llvm-strip"
+      [[ -x "$ar" ]] || fail "Android archiver is missing: $ar"
+      local underscored="${target//-/_}" upper="${target^^}"
+      upper="${upper//-/_}"
       export "$linker_var=$cc"
-      export "CC_${target//-/_}=$cc"
+      export "CC_${underscored}=$cc"
+      export "AR_${underscored}=$ar"
+      export "RANLIB_${underscored}=$ranlib"
+      export "CARGO_TARGET_${upper}_LINKER=$cc"
+      export "CARGO_TARGET_${upper}_AR=$ar"
+      [[ -x "$strip" ]] && export "CARGO_TARGET_${upper}_STRIP=$strip"
       build_target "$target" "$OUTPUT/android/$abi"
     }
     build_android aarch64-linux-android arm64-v8a "aarch64-linux-android${API}-clang" CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER

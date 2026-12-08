@@ -125,6 +125,20 @@
     try { return await task; }
     finally { if (inFlight.get(origin) === task) inFlight.delete(origin); }
   }
+  // The one canonical pin evaluation. `currentPin` is what this browser already trusts
+  // for the origin, or the highest generation it holds for the same server id (an origin
+  // move must not re-bootstrap trust). The shared WASM core applies the monotonic rules;
+  // a rollback or wrong-server certificate throws instead of resetting trust.
+  async function trustedPin(db, key, origin, certificate) {
+    const originPin = await readPin(db, key, origin);
+    const currentPin = originPin || await pinsForServer(db, key, certificate.slice(5, 21));
+    const pin = currentPin
+      ? await SereinCore.serverIdentityUpdate(certificate, currentPin)
+      : await SereinCore.serverIdentityBootstrap(certificate);
+    if (!(pin instanceof Uint8Array) || pin.length !== 94) throw new Error('Shared server identity verifier returned a malformed pin.');
+    return { currentPin, pin };
+  }
+
   async function verifyOriginFresh(origin) {
     const parsed = new URL(origin);
     if (parsed.protocol !== 'https:' || parsed.origin !== origin) throw new Error('Server identity bootstrap requires a platform-validated HTTPS origin.');
@@ -137,9 +151,7 @@
     const db = await openDb();
     try {
       const key = await getKey(db);
-      const originPin = await readPin(db, key, origin);
-      const currentPin = originPin || await pinsForServer(db, key, certificate.slice(5, 21));
-      const pin = currentPin ? await SereinCore.serverIdentityUpdate(certificate, currentPin) : await SereinCore.serverIdentityBootstrap(certificate);
+      const { currentPin, pin } = await trustedPin(db, key, origin, certificate);
       const challenge = crypto.getRandomValues(new Uint8Array(32));
       const proof = await requestJson(endpoint, 'POST', { challenge: b64url(challenge) });
       if (proof.server_id !== document.server_id || proof.challenge !== b64url(challenge)) throw new Error('Server identity proof is bound to a different server or challenge.');
@@ -162,5 +174,36 @@
       throw new Error('Native call identity handoff requires an exact server origin.');
     return verifyOriginFresh(origin);
   }
-  globalThis.SereinServerIdentity = Object.freeze({ verifyOrigin, createNativeCallIdentityHandoff });
+  // Single owner of origin trust. The native companion evaluates the pin too (it must: it
+  // is the process that speaks QUIC), so the page adopts the companion's *verified* pin
+  // rather than keeping a second, independently-evolved copy. The companion's answer is
+  // never trusted: it must be byte-identical to the pin this browser derives through the
+  // same shared WASM core, otherwise the hand-off is refused and trust is not touched.
+  async function adoptVerifiedPin(origin, { certificateB64, pinB64 } = {}) {
+    if (typeof origin !== 'string' || new URL(origin).origin !== origin)
+      throw new Error('Server identity adoption requires an exact server origin.');
+    // Trust may only be recorded for an origin the browser itself authenticated over TLS.
+    if (new URL(origin).protocol !== 'https:')
+      throw new Error('Server identity adoption requires a platform-validated HTTPS origin.');
+    const certificate = decodeB64url(certificateB64, 232);
+    if (certificate.length < 160 || certificate[0] !== 0x53 || certificate[1] !== 0x52 || certificate[2] !== 0x49 || certificate[3] !== 0x44 || certificate[4] !== 1)
+      throw new Error('Server identity certificate is malformed.');
+    const companionPin = decodeB64url(pinB64, 94);
+    if (companionPin.length !== 94 || companionPin[0] !== 0x53 || companionPin[1] !== 0x52 || companionPin[2] !== 0x49 || companionPin[3] !== 0x50 || companionPin[4] !== 1)
+      throw new Error('The native companion reported a malformed server identity pin.');
+    await globalThis.SereinCore.ready;
+    if (!globalThis.SereinCore.wasmActive) throw new Error('Shared server identity verifier is unavailable.');
+    const db = await openDb();
+    try {
+      const key = await getKey(db);
+      const { currentPin, pin } = await trustedPin(db, key, origin, certificate);
+      if (pin.length !== companionPin.length || pin.some((byte, index) => byte !== companionPin[index]))
+        throw new Error('The native companion pinned a different server identity than this page; refusing to split origin trust.');
+      if (!currentPin || currentPin.length !== pin.length || currentPin.some((byte, index) => byte !== pin[index]))
+        await savePin(db, key, origin, pin);
+      verifiedAt.set(origin, Date.now());
+      return Object.freeze({ serverId: b64url(certificate.slice(5, 21)), generation: new DataView(pin.buffer, pin.byteOffset, pin.byteLength).getBigUint64(21, false).toString(), adopted: true });
+    } finally { db.close(); }
+  }
+  globalThis.SereinServerIdentity = Object.freeze({ verifyOrigin, createNativeCallIdentityHandoff, adoptVerifiedPin });
 })();

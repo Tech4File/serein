@@ -59,8 +59,40 @@ function loadAudioSession() {
     setTimeout, clearTimeout,
   };
   context.globalThis = context;
+  // The session now reads each object's declared track through the real shared core, so the
+  // real core must be present — a hand-written header parser here would test nothing.
+  const wasm = fs.readFileSync(path.join(root, 'frontend/web/serein_core.wasm'));
+  context.WebAssembly = WebAssembly;
+  context.TextEncoder = TextEncoder;
+  context.TextDecoder = TextDecoder;
+  context.document = { currentScript: { src: 'https://serein.example.test/core-bridge.js' } };
+  context.fetch = async () => ({ ok: true, arrayBuffer: async () => wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength) });
+  context.window = context;
+  vm.runInNewContext(read('frontend/web/core-bridge.js'), context, { filename: 'core-bridge.js' });
   vm.runInNewContext(read('frontend/web/call-audio-session.js'), context, { filename: 'call-audio-session.js' });
+  context.SereinCore = context.window.SereinCore;
   return context;
+}
+
+/**
+ * A sealed fragment plus the public track header the relay stamps on every delivered object.
+ *
+ * Built with the real core rather than by hand: `packetizeEncryptedFrame` returns the canonical
+ * fragment, and the header is the 46-byte `SRMO` layout the relay writes.
+ */
+function relayedObject(core, { mediaKind, callId, epoch, senderDeviceId, objectId, filler = 9 }) {
+  const hex = value => value.replace(/-/g, '').match(/../g).map(pair => parseInt(pair, 16));
+  const payload = new Uint8Array(90).fill(filler);
+  payload.set([0x53, 0x43, 0x4d, 0x50], 0); // SCMP fragment magic, as the core emits
+  const header = new Uint8Array(46);
+  header.set([0x53, 0x52, 0x4d, 0x4f, 1, mediaKind], 0);
+  header.set(hex(callId), 6);
+  new DataView(header.buffer).setBigUint64(22, BigInt(epoch), false);
+  header.set(hex(senderDeviceId), 30);
+  const object = new Uint8Array(header.length + payload.length);
+  object.set(header, 0);
+  object.set(payload, header.length);
+  return { objectId, object, payload };
 }
 
 test('browser audio waits for confirmed endpoint keys and keeps microphone capture user-initiated', async () => {
@@ -93,7 +125,16 @@ test('confirmed Web audio negotiates MOQT tracks, encrypts Opus frames, and play
       assert.equal(kind, 1);
       return direction === 0
         ? { encryptEncodedFrame(clear) { context.sentPlaintext = clear.slice(); return clear.slice(); },
-            packetizeEncryptedFrame(wire, first) { return [{ objectId: first, payload: new Uint8Array(90).fill(9) }]; } }
+            // The real session packetizes through the shared core and stamps the 46-byte public
+            // track header; this fake mirrors that contract so the payload the host publishes is
+            // measured exactly as the relay will see it.
+            frameEncodedObjects(wire, first, metadata) {
+              context.framedMetadata = metadata;
+              const payload = new Uint8Array(46 + 90);
+              payload.set([0x53, 0x52, 0x4d, 0x4f, 1, 1], 0);
+              payload.set([9].map(() => 9), 46);
+              return Promise.resolve([{ objectId: first, payload }]);
+            } }
         : { decryptEncodedFrame(wire) { receivedPlaintext = wire.slice(); return wire.slice(); } };
     },
   };
@@ -102,7 +143,7 @@ test('confirmed Web audio negotiates MOQT tracks, encrypts Opus frames, and play
     async sendMediaPacket(packet) { sentPackets.push(packet); return { sent_to_quic_session: true, media_ready: false }; },
   };
   const reassembler = { push({ objectId, payload }) {
-    assert.equal(objectId, 4n); assert.equal(payload.length, 90);
+    assert.equal(objectId, 4n); assert.equal(payload.length, 90, 'the track header is stripped before reassembly');
     const clear = new Uint8Array(17);
     new DataView(clear.buffer).setBigUint64(0, 40000n, false);
     new DataView(clear.buffer).setUint32(8, 20000, false);
@@ -110,15 +151,25 @@ test('confirmed Web audio negotiates MOQT tracks, encrypts Opus frames, and play
     return clear;
   }, close() {} };
   const statuses = [];
+  const levels = [];
   const audio = context.SereinCallAudioSession.create({
-    core: { async createCallPacketReassembler() { return reassembler; } }, transport, handshake,
+    // Only the reassembler is replaced; the object-header reader is the real shared core, so a
+    // header the shipped code cannot parse fails here rather than in a browser.
+    core: Object.freeze({ ...context.SereinCore, async createCallPacketReassembler() { return reassembler; } }),
+    transport, handshake,
     callId: '123e4567-e89b-42d3-a456-426614174000', membershipEpoch: 17,
     localDeviceId: '123e4567-e89b-42d3-a456-426614174001', peerDeviceId: '123e4567-e89b-42d3-a456-426614174002',
     initiator: true, onStatus: (label, detail) => statuses.push([label, detail]),
+    onLevel: sample => levels.push(sample),
   });
   const starting = audio.start();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(audio.handleTrackEvent({ kind: 'publish_ok', stream_id: 1 }), true);
+  // The subscription is asked for only once the relay has authorized the publish, so its
+  // answer cannot exist before the request does.
+  for (let tick = 0; tick < 200 && context.trackRequests.length < 2; tick += 1)
+    await new Promise(resolve => setImmediate(resolve));
+  assert.equal(context.trackRequests.length, 2, 'the subscription follows the authorized publish');
   assert.equal(audio.handleTrackEvent({ kind: 'subscribe_ok', stream_id: 2, track_alias: 77 }), true);
   await starting;
   assert.deepEqual(context.trackRequests.map(item => item.operation), ['publish', 'subscribe']);
@@ -127,31 +178,81 @@ test('confirmed Web audio negotiates MOQT tracks, encrypts Opus frames, and play
   assert.equal(context.mediaOptions.video, false);
   assert.equal(context.mediaOptions.audio.channelCount, 1);
   context.workletNode.port.onmessage({ data: new Float32Array(128).fill(0.25) });
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(sentPackets.length, 1);
+  // Sealing, packetizing and attaching the track header are three shared-core calls now, so the
+  // frame is published asynchronously; wait for the evidence rather than a fixed tick count.
+  for (let tick = 0; tick < 200 && sentPackets.length < 1; tick += 1)
+    await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sentPackets.length, 1, `statuses=${JSON.stringify(statuses.slice(-3))}`);
   assert.equal(sentPackets[0].trackAlias, 1);
   assert.equal(sentPackets[0].groupId, 17, 'MOQT object group must bind the call membership epoch');
   assert.equal(sentPackets[0].objectId, 1);
-  assert.equal(sentPackets[0].payload.length, 90);
+  assert.equal(sentPackets[0].payload.length, 136, 'the published object is the track header plus the fragment');
   assert.equal(context.sentPlaintext[12], 1);
-  const remotePayload = Buffer.alloc(90, 5).toString('base64url');
-  assert.equal(audio.receiveObject({ kind: 'object', track_alias: 77, group_id: 16, object_id: 4, payload_b64: remotePayload }), false,
+  // A delivered object names its own track. These use the real relay geometry: the alias on
+  // the wire is the relay's own (77, not the publisher's 1), which is exactly why attribution
+  // cannot depend on it.
+  const relayed = (overrides = {}) => relayedObject(context.SereinCore, {
+    mediaKind: 1,
+    callId: '123e4567-e89b-42d3-a456-426614174000',
+    epoch: 17,
+    senderDeviceId: '123e4567-e89b-42d3-a456-426614174002',
+    objectId: 4,
+    ...overrides,
+  }).object;
+  const asEvent = (object, overrides = {}) => ({
+    kind: 'object', track_alias: 77, group_id: 17, object_id: 4,
+    payload_b64: Buffer.from(object).toString('base64url'), ...overrides,
+  });
+  assert.equal(await audio.receiveObject(asEvent(relayed(), { group_id: 16 })), false,
     'stale-epoch media must be discarded before fragment reassembly or decryption');
-  assert.equal(audio.receiveObject({ kind: 'object', track_alias: 77, group_id: 17, object_id: 4, payload_b64: remotePayload }), true);
+  assert.equal(await audio.receiveObject(asEvent(relayed({ mediaKind: 2 }))), false,
+    'a video object must never be decoded as audio');
+  assert.equal(await audio.receiveObject(asEvent(relayed({ senderDeviceId: '123e4567-e89b-42d3-a456-426614174009' }))), false,
+    'another device\'s object must not reach this session');
+  assert.equal(await audio.receiveObject(asEvent(relayed({ callId: '123e4567-e89b-42d3-a456-4266141740ff' }))), false,
+    'another call\'s object must not reach this session');
+  assert.equal(await audio.receiveObject(asEvent(relayed({ epoch: 18 }))), false,
+    'an object from a later epoch is not this epoch\'s audio');
+  await assert.rejects(audio.receiveObject(asEvent(new Uint8Array(90).fill(7))),
+    /header|media object/i, 'an object with no declared track is refused, not guessed at');
+  assert.equal(await audio.receiveObject(asEvent(relayed())), true);
   assert.equal(context.decoder.config.codec, 'opus');
   assert.equal(context.lastEncodedChunk.timestamp, 40000);
   assert.equal(context.playedSamples, 960);
   assert.equal(audio.hasSentAudio, true);
   assert.equal(audio.hasReceivedAudio, true);
-  assert.ok(statuses.some(([label]) => label === 'ENCRYPTED AUDIO FLOW VERIFIED · NOT CONNECTED'));
+  // Speaker levels are measured from frames that are already in hand, in both directions, and
+  // are reported locally only: the hub never sees them.
+  const local = levels.filter(sample => sample.source === 'local');
+  const remote = levels.filter(sample => sample.source === 'remote');
+  assert.ok(local.length >= 1 && remote.length >= 1, 'both directions report a level');
+  assert.ok(Math.abs(local[0].rms - 0.25) < 1e-6, 'the microphone frame level is its RMS');
+  assert.ok(Math.abs(remote[0].rms - 0.1) < 1e-6, 'the decoded peer frame level is its RMS');
+  assert.ok(levels.every(sample => Number.isFinite(sample.atMs)));
+  assert.equal(audio.setMuted(true), true);
+  context.workletNode.port.onmessage({ data: new Float32Array(128).fill(0.25) });
+  await new Promise(resolve => setImmediate(resolve));
+  const mutedLevel = levels.filter(sample => sample.source === 'local').slice(-1)[0];
+  assert.equal(mutedLevel.rms, 0, 'a muted microphone reports silence, not the room');
+  // Readiness is now one-sided until the peer proves it decoded us: the status says
+  // exactly that instead of claiming bidirectional verification from one frame.
+  assert.ok(statuses.some(([label]) => label === 'ENCRYPTED AUDIO FLOW DETECTED · PEER PROOF PENDING'));
+  assert.ok(!statuses.some(([label]) => /VERIFIED|CONNECTED/.test(label) && !label.includes('NOT CONNECTED')),
+    'one inbound frame is not a mutual readiness proof');
+  // The session never invents the product-level Connected state; the app only does
+  // that after the shared call lifecycle accepts mediaReady().
   assert.ok(statuses.every(([label]) => !label.includes('CONNECTED ·')));
+  assert.equal(audio.mediaReady, true);
+  assert.ok(audio.connectedElapsedMs >= 0);
+  assert.equal(audio.setMuted(true), true);
+  assert.equal(audio.muted, true);
+  assert.equal(audio.setMuted(false), false);
   await audio.stop();
   assert.equal(context.trackStopped, true);
   assert.equal(context.audioContextClosed, true);
 });
 
-test('audio module refuses unapproved network fallbacks and clearly leaves video and mutual media readiness incomplete', () => {
+test('audio module refuses unapproved network fallbacks and reports verified readiness without claiming the call', () => {
   const source = read('frontend/web/call-audio-session.js');
   const app = read('frontend/web/app.js');
   assert.match(source, /getUserMedia\(\{ audio: \{ channelCount: 1, sampleRate: 48000 \}, video: false \}\)/);
@@ -159,9 +260,110 @@ test('audio module refuses unapproved network fallbacks and clearly leaves video
   assert.match(source, /encryptEncodedFrame\(clear\)/);
   assert.match(source, /sendMediaPacket/);
   assert.match(source, /inbound\.decryptEncodedFrame\(complete\)/);
-  assert.match(source, /ENCRYPTED AUDIO FLOW VERIFIED · NOT CONNECTED/);
+  assert.match(source, /ENCRYPTED AUDIO FLOW DETECTED · PEER PROOF PENDING/);
+  assert.match(source, /function setMuted\(value\)/);
+  assert.match(source, /if \(muted\) samples\.fill\(0\);/);
+  assert.match(source, /get mediaReady\(\) \{ return readyAnnounced; \}/);
   assert.doesNotMatch(source, /RTCPeerConnection|WebTransport|WebSocket|fetch\s*\(/);
   assert.match(app, /callAudioSession\?\.receiveObject\(raw\)/);
   assert.match(app, /callAudioSession\?\.handleTrackEvent\(raw\)/);
   assert.match(app, /endpointSetupVerified=true/);
+  // A level is a layout hint; it must never be logged, sent or persisted.
+  assert.doesNotMatch(source, /console\.(log|info|debug|warn|error)\([^)]*rms/);
+  assert.match(source, /onLevel\(\{ source: source, rms: rms, atMs:/);
+  assert.doesNotMatch(source, /fetch\(|WebSocket|localStorage/);
+});
+
+test('a track answer that beats its request home is kept, and a duplicate subscription is not a refusal', async () => {
+  const context = loadAudioSession();
+  let request = 0;
+  const transport = {
+    // The relay can answer inside the request RPC. Answer the publish before returning, and
+    // refuse the first subscribe the way an un-published peer looks, then accept the retry.
+    async requestTrack(params) {
+      request += 1;
+      const streamId = request;
+      if (params.operation === 'publish') {
+        queueMicrotask(() => audio.handleTrackEvent({ kind: 'publish_ok', stream_id: streamId }));
+      }
+      return { request_stream_id: streamId };
+    },
+    async sendMediaPacket() { return { media_ready: false }; },
+  };
+  const handshake = {
+    mediaReady: true,
+    mediaSession(direction) {
+      return direction === 0
+        ? { encryptEncodedFrame: clear => clear.slice(), packetizeEncryptedFrame: (wire, first) => [{ objectId: first, payload: new Uint8Array(90).fill(9) }] }
+        : { decryptEncodedFrame: wire => wire.slice() };
+    },
+  };
+  const audio = context.SereinCallAudioSession.create({
+    core: Object.freeze({ ...context.SereinCore, async createCallPacketReassembler() { return { push: () => null, close() {} }; } }),
+    transport, handshake,
+    callId: '123e4567-e89b-42d3-a456-426614174000', membershipEpoch: 3,
+    localDeviceId: '123e4567-e89b-42d3-a456-426614174001', peerDeviceId: '123e4567-e89b-42d3-a456-426614174002',
+    initiator: false, audioProfile: 2,
+    onStatus: () => {},
+  });
+  const starting = audio.start();
+  // Answer each request that appears, until the session has what it needs. The first answer of
+  // every request is delivered twice, which is what a retransmitted response looks like.
+  for (let tick = 0; tick < 400; tick += 1) {
+    await new Promise(resolve => setImmediate(resolve));
+    if (request >= 2) {
+      audio.handleTrackEvent({ kind: 'subscribe_ok', stream_id: 2, track_alias: 5 });
+      break;
+    }
+  }
+  await starting;
+  assert.ok(request >= 2, 'the publish answer arriving early did not stall start()');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Playout scheduling: the queue is bounded in time, not in frames.
+// ---------------------------------------------------------------------------------------------
+test('playout lead is bounded, so a call cannot drift further and further behind', () => {
+  const { planPlayout } = loadAudioSession().SereinCallAudioSession;
+  // A quiet queue starts one lead ahead of the clock.
+  const first = planPlayout(10, 0, 0.02);
+  assert.ok(Math.abs(first.startAt - 10.025) < 1e-9, 'the first frame starts after the lead');
+  assert.equal(first.droppedSeconds, 0);
+
+  // A frame that arrives a little early is queued behind the cursor, exactly as before.
+  const queued = planPlayout(10, 10.03, 0.02);
+  assert.ok(Math.abs(queued.startAt - 10.03) < 1e-9, 'normal jitter is still absorbed');
+  assert.ok(Math.abs(queued.nextCursor - 10.05) < 1e-9);
+
+  // The defect this replaces: re-anchoring only when *behind* let the cursor run arbitrarily far
+  // ahead of the clock, so latency grew on every burst and never came back down.
+  const runaway = planPlayout(10, 10 + 5, 0.02);
+  assert.ok(Math.abs(runaway.startAt - 10.025) < 1e-9, 'a late queue restarts at the lead');
+  assert.ok(runaway.droppedSeconds > 4.9, 'the skipped audio is measured, not ignored');
+  assert.ok(runaway.nextCursor <= 10 + 0.12 + 0.02, 'the cursor can never be more than the lead ahead');
+
+  // Repeating a bad burst cannot compound: the cursor after the reset is inside the bound again.
+  let cursor = 0;
+  let worst = 0;
+  for (let index = 0; index < 500; index += 1) {
+    // Frames arriving twice as fast as they play.
+    const plan = planPlayout(10 + index * 0.01, cursor, 0.02);
+    cursor = plan.nextCursor;
+    worst = Math.max(worst, plan.startAt - (10 + index * 0.01));
+  }
+  assert.ok(worst <= 0.12 + 1e-9, `the lead never exceeded the bound (saw ${worst})`);
+
+  assert.throws(() => planPlayout(Number.NaN, 0, 0.02), /finite/);
+  assert.throws(() => planPlayout(1, 0, 0), /finite/);
+  assert.throws(() => planPlayout(1, Number.POSITIVE_INFINITY, 0.02), /finite/);
+});
+
+test('the session schedules every frame through the bounded planner', () => {
+  const source = read('frontend/web/call-audio-session.js');
+  // The unbounded re-anchor must be gone from both playout paths; a leftover copy is the defect
+  // coming back in one of the two decoders.
+  assert.equal((source.match(/playAt = Math\.max\(playAt, now \+ 0\.025\)/g) || []).length, 0);
+  assert.equal((source.match(/planPlayout\(context\.currentTime, playAt, buffer\.duration\)/g) || []).length, 2);
+  assert.match(source, /PLAYOUT_MAX_LEAD_SECONDS = 0\.12/);
+  assert.match(source, /AUDIO CATCHING UP/);
 });

@@ -61,10 +61,16 @@ final class SereinCoreNative {
         CallSetupBody(int phase, byte[] payload) { this.phase = phase; this.payload = payload; }
     }
 
+    /** Setup kinds this build may encode/decode: 1 key_share, 2 key_confirmation, 9 rejoin_proof,
+     *  11 mutual media readiness. The shared core still validates every body canonically. */
+    private static boolean isSetupKind(int kind) { return kind == 1 || kind == 2 || kind == 9 || kind == 11; }
+
     static byte[] encodeCallSetupBody(int kind, int phase, byte[] payload) {
         requireLoaded();
-        if ((kind != 1 && kind != 2) || phase < 1 || phase > 255 || payload == null || payload.length < 1 || payload.length > 104)
+        if (!isSetupKind(kind) || phase < 1 || phase > 255 || payload == null || payload.length < 1 || payload.length > 104)
             throw new IllegalArgumentException("Call setup body phase is malformed.");
+        if (kind == 9 && (phase != 1 || payload.length != 65 || (payload[0] & 0xff) != 0x52))
+            throw new IllegalArgumentException("Reconnect proof body must be phase 1 with a 0x52-tagged 65-byte payload.");
         byte[] result = nativeEncodeCallSetupBody(kind, phase, payload);
         if (result == null || result.length < 3 || result.length > 106) throw new IllegalArgumentException("Shared core rejected call setup body.");
         return result;
@@ -72,7 +78,7 @@ final class SereinCoreNative {
 
     static CallSetupBody decodeCallSetupBody(int kind, byte[] body) {
         requireLoaded();
-        if ((kind != 1 && kind != 2) || body == null || body.length < 3 || body.length > 110)
+        if (!isSetupKind(kind) || body == null || body.length < 3 || body.length > 110)
             throw new IllegalArgumentException("Call setup body is malformed.");
         byte[] packed = nativeDecodeCallSetupBody(kind, body);
         if (packed == null || packed.length < 2 || packed.length > 105) throw new IllegalArgumentException("Shared core rejected call setup body.");
@@ -126,7 +132,7 @@ final class SereinCoreNative {
     }
 
     private static void validateCallControl(int kind, byte[] callId, long epoch, byte[] sender, byte[] recipient, byte[] nonce, byte[] body) {
-        if (kind < 1 || kind > 8 || callId == null || callId.length != 16 || epoch <= 0
+        if (kind < 1 || kind > 12 || callId == null || callId.length != 16 || epoch <= 0
                 || sender == null || sender.length != 16 || recipient == null || recipient.length != 16
                 || nonce == null || nonce.length != 32 || body == null || body.length < 1 || body.length > 65536)
             throw new IllegalArgumentException("Call-control context or body is malformed.");
@@ -160,7 +166,7 @@ final class SereinCoreNative {
             java.nio.ByteBuffer b=java.nio.ByteBuffer.wrap(packed).order(java.nio.ByteOrder.BIG_ENDIAN);
             int kind=b.get()&255; long epoch=b.getLong(); byte[] call=new byte[16],sender=new byte[16],recipient=new byte[16],nonce=new byte[32];
             b.get(call);b.get(sender);b.get(recipient);b.get(nonce);long length=b.getInt()&0xffffffffL;
-            if(kind<1||kind>8||epoch<=0||length<1||length>65536||length!=b.remaining()) throw new IllegalStateException("Shared core returned malformed call-control metadata.");
+            if(kind<1||kind>11||epoch<=0||length<1||length>65536||length!=b.remaining()) throw new IllegalStateException("Shared core returned malformed call-control metadata.");
             byte[] body=new byte[(int)length];b.get(body);return new CallControlEnvelope(kind,epoch,call,sender,recipient,nonce,body);
         }
         @Override public synchronized void close(){if(handle!=0){nativeFreeCallControlGuard(handle);handle=0;}}
@@ -264,6 +270,34 @@ final class SereinCoreNative {
         private long handle;
         private CallMediaHandle(long value) { handle = value; }
         private void requireOpen() { if (handle == 0) throw new IllegalStateException("Call media handle is closed."); }
+        /** Shared-core reconnect proof bound to this direction/track and a fresh nonce. */
+        synchronized byte[] rejoinTag(byte[] nonce) {
+            requireOpen();
+            if (nonce == null || nonce.length != 32) throw new IllegalArgumentException("Rejoin nonce must be 32 bytes.");
+            byte[] tag = new byte[32];
+            int status = nativeCallMediaRejoinTag(handle, nonce, tag);
+            if (status != 1) {
+                java.util.Arrays.fill(tag, (byte) 0);
+                throw new IllegalStateException("Shared core refused the call rejoin proof (" + status + ").");
+            }
+            return tag;
+        }
+
+        /**
+         * Verify a peer reconnect proof in constant time inside shared core.
+         * Returns true only when the peer still holds the same pair of call keys
+         * for this direction, media kind, profile, and the fresh nonce.
+         */
+        synchronized boolean verifyRejoin(byte[] nonce, byte[] peerTag) {
+            requireOpen();
+            if (nonce == null || nonce.length != 32) throw new IllegalArgumentException("Rejoin nonce must be 32 bytes.");
+            if (peerTag == null || peerTag.length != 32) throw new IllegalArgumentException("Peer rejoin tag must be 32 bytes.");
+            int status = nativeCallMediaVerifyRejoin(handle, nonce, peerTag);
+            if (status == 1) return true;
+            if (status == 0) return false;
+            throw new IllegalStateException("Shared core refused the peer rejoin proof (" + status + ").");
+        }
+
         synchronized byte[] encryptEncodedFrame(byte[] encodedFrame) {
             requireOpen();
             if (encodedFrame == null) throw new IllegalArgumentException("Encoded frame is required.");
@@ -333,6 +367,19 @@ final class SereinCoreNative {
         return new CallLifecycle(handle);
     }
 
+    /** Shared-core call audio profile: 1 = Opus, 2 = raw PCM16. */
+    static int callAudioProfile(int localPlatform, int peerPlatform) {
+        int profile = nativeCallAudioProfile(localPlatform, peerPlatform);
+        if (profile < 1) throw new IllegalArgumentException("Shared call audio profile was unavailable.");
+        return profile;
+    }
+
+    static int callAudioFrameBytes(int profile) {
+        int bytes = nativeCallAudioFrameBytes(profile);
+        if (bytes < 0) throw new IllegalArgumentException("Call audio profile is out of range.");
+        return bytes;
+    }
+
     static final class CallLifecycle implements AutoCloseable {
         private long handle;
         private CallLifecycle(long value) { handle = value; }
@@ -364,12 +411,23 @@ final class SereinCoreNative {
         synchronized void confirmLayer1() { transition(3,0,0,0); }
         synchronized void confirmLayer2() { transition(4,0,0,0); }
         synchronized void mediaReady() { transition(5,0,0,0); }
+        /** Record the peer's signed mutual media-readiness proof for this session. */
+        synchronized void confirmMutualMedia() { transition(9,0,0,0); }
+        /** True only when the mutual media proof is held for the current session. */
+        synchronized boolean mutualMediaReady() { open(); return nativeCallLifecycleMutualMediaReady(handle) == 1; }
         synchronized void beginReconnect() { transition(6,0,0,0); }
+        /** Reconnect resume; the shared core refuses it unless every gate was re-armed. */
+        synchronized void resumeConnected() { transition(8,0,0,0); }
         synchronized void end(int reason) { transition(7,0,0,reason); }
         @Override public synchronized void close() { if (handle != 0) { nativeFreeCallLifecycle(handle); handle=0; } }
     }
 
     private static native long nativeNewCallLifecycle(byte[] callId, byte[] localDeviceId);
+    private static native int nativeCallMediaRejoinTag(long handle, byte[] nonce, byte[] output);
+    private static native int nativeCallMediaVerifyRejoin(long handle, byte[] nonce, byte[] peerTag);
+    private static native int nativeCallAudioProfile(int localPlatform, int peerPlatform);
+    private static native int nativeCallAudioFrameBytes(int profile);
+    private static native int nativeCallLifecycleMutualMediaReady(long handle);
     private static native int nativeCallLifecyclePhase(long handle);
     private static native int nativeCallLifecycleDevice(long handle, int operation, byte[] deviceId);
     private static native long nativeCallLifecycleTransition(long handle, int operation, long expectedEpoch, long peerEpoch, int endReason, long monotonicMs);
@@ -380,6 +438,71 @@ final class SereinCoreNative {
     private static native long nativeNewCallControlGuard(byte[] callId, long epoch, byte[] localDevice, byte[] peerDevice);
     private static native byte[] nativeVerifyCallControl(long guard, byte[] wire, byte[] senderPublicSec1, byte[] pinnedFingerprint);
     private static native void nativeFreeCallControlGuard(long guard);
+    /* Mutual media readiness (RFC-independent, Serein protocol kind 11). */
+    private static native long nativeMediaReadinessNew(int profile, int sampleRate, int frameBytes, byte[] nonce);
+    private static native void nativeMediaReadinessFree(long handle);
+    private static native byte[] nativeMediaReadinessDeclareBody(long handle);
+    private static native byte[] nativeMediaReadinessProofBody(long handle, int decodedFrames);
+    private static native int nativeMediaReadinessLocalReady(long handle, boolean encoderStarted, boolean decoderReady);
+    private static native int nativeMediaReadinessAccept(long handle, int phase, byte[] payload);
+    private static native int nativeMediaReadinessStatus(long handle);
+    private static native byte[] nativeMediaReadinessNonce(long handle);
+
+    static MediaReadiness createMediaReadiness(int profile, int sampleRate, int frameBytes, byte[] nonce) {
+        requireLoaded();
+        if (nonce == null || nonce.length != 32) throw new IllegalArgumentException("Media readiness nonce must be 32 bytes.");
+        long handle = nativeMediaReadinessNew(profile, sampleRate, frameBytes, nonce);
+        if (handle == 0) throw new IllegalArgumentException("Shared core rejected the media profile or nonce.");
+        return new MediaReadiness(handle);
+    }
+
+    /**
+     * One side of the mutual media-readiness handshake. Both endpoints declare the
+     * audio profile they actually run, then each proves it decoded the other's audio.
+     * Media keys never cross this boundary and nothing here can fabricate readiness:
+     * the shared core decides, and `mediaReady()` in the lifecycle refuses to reach
+     * Connected until {@link CallLifecycle#confirmMutualMedia()} was accepted.
+     */
+    static final class MediaReadiness implements AutoCloseable {
+        static final int STATUS_LOCAL = 1;
+        static final int STATUS_PEER_PROVEN = 2;
+        static final int STATUS_MUTUAL = 4;
+        private long handle;
+        private MediaReadiness(long value) { handle = value; }
+        private void open() { if (handle == 0) throw new IllegalStateException("Media readiness attempt is closed."); }
+        private static void check(int status) {
+            if (status > 0) return;
+            switch (status) {
+                case -1: throw new IllegalArgumentException("Media readiness received invalid input.");
+                case -2: throw new SecurityException("The endpoints are running different audio profiles.");
+                case -3: throw new IllegalStateException("A media-readiness message arrived out of order.");
+                case -4: throw new IllegalStateException("Duplicate media-readiness message.");
+                case -5: throw new SecurityException("A media-readiness proof echoed the wrong nonce.");
+                case -6: throw new IllegalStateException("Media readiness is not ready yet.");
+                case -7: throw new IllegalStateException("Media readiness already failed for this call.");
+                default: throw new IllegalStateException("Media readiness failed in shared core.");
+            }
+        }
+        synchronized int status() { open(); return nativeMediaReadinessStatus(handle); }
+        synchronized boolean localReady() { return (status() & STATUS_LOCAL) != 0; }
+        synchronized boolean peerProven() { return (status() & STATUS_PEER_PROVEN) != 0; }
+        synchronized boolean mutual() { return (status() & STATUS_MUTUAL) != 0; }
+        synchronized byte[] declareBody() { open(); return nativeMediaReadinessDeclareBody(handle); }
+        synchronized byte[] proofBody(int decodedFrames) {
+            open();
+            if (decodedFrames < 1) throw new IllegalArgumentException("A readiness proof needs at least one decoded frame.");
+            return nativeMediaReadinessProofBody(handle, decodedFrames);
+        }
+        synchronized void noteLocalReady(boolean encoderStarted, boolean decoderReady) {
+            open(); check(nativeMediaReadinessLocalReady(handle, encoderStarted, decoderReady));
+        }
+        synchronized void accept(int phase, byte[] payload) {
+            open(); check(nativeMediaReadinessAccept(handle, phase, payload));
+        }
+        synchronized byte[] nonce() { open(); return nativeMediaReadinessNonce(handle); }
+        @Override public synchronized void close() { if (handle != 0) { nativeMediaReadinessFree(handle); handle=0; } }
+    }
+
     private static native long nativeCreateCallTranscript(byte[] callId, long epoch, byte[] relayNonce, int mediaProfile,
             byte[] initiatorDevice, byte[] initiatorLayer1, byte[] initiatorLayer2, byte[] initiatorSigning,
             byte[] responderDevice, byte[] responderLayer1, byte[] responderLayer2, byte[] responderSigning);

@@ -7,6 +7,7 @@ const root = path.resolve(__dirname, '../../..');
 const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
 const html = read('frontend/web/index.html');
 const css = read('frontend/web/experience.css');
+const callCss = read('frontend/web/style.css');
 const app = read('frontend/web/app.js');
 const curtainCss = read('frontend/web/components/session-curtain.css');
 const curtainJs = read('frontend/web/components/session-curtain.js');
@@ -53,7 +54,13 @@ test('contact-profile header aligns navigation and title, with modern SVG action
   assert.match(html, /id="profileClose"[^>]*aria-label="Close contact profile"[\s\S]*?<svg/);
   assert.match(html, /id="profileAudio" class="profile-action"[^>]*aria-label="Test audio call readiness"[\s\S]*?<svg/);
   assert.match(html, /id="profileVideo" class="profile-action"[^>]*aria-label="Test video call readiness"[\s\S]*?<svg/);
-  assert.match(html, /id="callReadinessDialog"[\s\S]*?CALL PREVIEW · NOT CONNECTED[\s\S]*?Browser audio is an opt-in test path[\s\S]*?QUIC\/MOQT/);
+  assert.match(html, /id="callReadinessDialog"[\s\S]*?CALL NOT STARTED[\s\S]*?Browser audio is opt-in and gated by the shared call lifecycle[\s\S]*?QUIC\/MOQT/);
+  // The surface is a call stage (avatar, name, timer, docked controls) in both themes,
+  // not the old preview card.
+  assert.match(html, /id="callPreviewTime"[\s\S]*?class="call-stage-avatar"[\s\S]*?id="callPreviewContact"/);
+  assert.match(callCss, /#callReadinessDialog\.call-preview-dialog,#callIncomingDialog\.call-preview-dialog/);
+  assert.match(callCss, /var\(--call-bg\)/);
+  assert.match(callCss, /@media\(max-width:520px\)\{#callReadinessDialog\.call-preview-dialog,#callIncomingDialog\.call-preview-dialog/);
   assert.match(html, /id="callPreviewAudio"[^>]*aria-pressed="true"[\s\S]*?id="callPreviewVideo"[^>]*aria-pressed="false"/);
   assert.match(css, /\.profile-screen-head\s*\{\s*display:\s*flex;\s*flex: 0 0 auto;\s*flex-direction:\s*row/);
   assert.match(css, /\.profile-quick-actions\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(3/);
@@ -128,7 +135,8 @@ test('native profile and media surfaces use shared chips, full-screen presentati
   assert.match(iosProduct, /profileAction\("Audio call unavailable", systemImage: "phone\.fill", enabled: false\)/);
   assert.match(iosProduct, /profileAction\("Video call unavailable", systemImage: "video\.fill", enabled: false\)/);
   assert.doesNotMatch(iosProduct, /SereinCallReadinessView|CALL PREVIEW|minimizedCallPreview/);
-  assert.match(iosProduct, /authenticated QUIC\/MOQT client is not integrated on iOS/);
+  assert.match(iosProduct, /Audio call unavailable|Start an audio call over the authenticated QUIC\/MOQT session/);
+  assert.match(iosProduct, /Video calling unavailable/);
   assert.match(iosDesign, /struct SereinChip: View/);
   assert.match(iosProduct, /\.fullScreenCover\(isPresented: \$showProfile\)/);
   assert.match(iosProduct, /\.sereinModal\(isPresented: \$showBlockConfirmation, title: "Block @\\\(contact\.username\)/);

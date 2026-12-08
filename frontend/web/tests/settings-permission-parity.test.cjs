@@ -57,8 +57,9 @@ test('notification permission status refreshes after returning from system setti
   assert.match(ios, /onChange\(of: scenePhase\).*refreshNotificationStatus/s);
 });
 
-test('Android requests microphone permission only after endpoint key confirmation; mobile video permission remains absent', () => {
+test('Android requests microphone permission only after endpoint key confirmation; the camera is declared for video only', () => {
   const manifest = read('apps/android/app/src/main/AndroidManifest.xml');
+  const iosProjectSources = () => read('apps/ios/SereinChat.xcodeproj/project.pbxproj');
   const iosSources = [
     read('apps/ios/SereinChat/SereinProductView.swift'),
     read('apps/ios/SereinChat/SereinAPI.swift'),
@@ -67,10 +68,18 @@ test('Android requests microphone permission only after endpoint key confirmatio
   const androidActivity = read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java');
   const androidMedia = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaSession.java');
   assert.match(manifest, /android\.permission\.RECORD_AUDIO/);
-  assert.doesNotMatch(manifest, /android\.permission\.CAMERA|READ_MEDIA|READ_EXTERNAL_STORAGE/);
+  // The camera is declared for video calls only: nothing may request it while an audio call
+  // is being set up, and no media-library permission belongs in a call manifest at all.
+  assert.match(manifest, /android\.permission\.CAMERA/);
+  assert.doesNotMatch(manifest, /READ_MEDIA|READ_EXTERNAL_STORAGE/);
+  assert.doesNotMatch(androidActivity, /requestPermissions\(new String\[\]\{android\.Manifest\.permission\.CAMERA\},REQUEST_CALL_AUDIO_PERMISSION\)/);
   assert.match(androidActivity, /onEndpointKeysConfirmed\(UUID callId,int mediaMode\)/);
   assert.match(androidActivity, /requestPermissions\(new String\[\]\{android\.Manifest\.permission\.RECORD_AUDIO\}/);
   assert.match(androidMedia, /checkSelfPermission\(android\.Manifest\.permission\.RECORD_AUDIO\)/);
-  assert.doesNotMatch(iosSources, /AVCaptureDevice|AVAudioSession|requestRecordPermission|NSCameraUsageDescription|NSMicrophoneUsageDescription/);
+  // iOS declares what it uses: the microphone purpose, the camera purpose for video, and the
+  // audio session. It must not claim a phone/telephony permission it does not have.
+  assert.match(iosProjectSources(), /INFOPLIST_KEY_NSMicrophoneUsageDescription/);
+  assert.match(iosProjectSources(), /INFOPLIST_KEY_NSCameraUsageDescription/);
+  assert.doesNotMatch(iosSources, /CXCallObserver|CTTelephonyNetworkInfo|CoreTelephony/);
   assert.match(manifest, /android\.permission\.POST_NOTIFICATIONS/);
 });

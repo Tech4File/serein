@@ -1069,3 +1069,427 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { border-radiu
 @media (max-height: 520px) {
   .emoji-picker { height: min(48dvh, calc(100dvh - 100px)); }
 }
+
+/* ---- video call stage (0.5.82-dev) -------------------------------------------------------
+   The layouts the stage can draw: one-to-one (remote full-bleed, own window in a corner) and a
+   group grid with an optional spotlight. Every remote surface is a placeholder in this build,
+   so the placeholders are styled as deliberate cards, not as broken video. */
+
+.call-video-stage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  margin: var(--space-sm) 0 var(--space-xs);
+  padding: var(--space-sm);
+  border-radius: var(--radius-card);
+  background: #0d1915;
+  color: #f3fff8;
+  overflow: hidden;
+}
+
+.call-video-stage[hidden] { display: none; }
+
+/* The tile grid is its own container: the stage renderer clears its root on every render, and a
+   cleared root must not take a live decoded-video canvas with it. */
+.call-video-stage-tiles {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  min-height: 0;
+}
+
+.call-video-remote-tile {
+  position: relative;
+  border-radius: var(--radius-card);
+  overflow: hidden;
+  background: #06120d;
+  box-shadow: 0 0 0 1px #23463a inset;
+}
+
+.call-video-remote-tile[hidden] { display: none; }
+
+.call-video-remote-tile canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #06120d;
+}
+
+.call-video-remote-label {
+  position: absolute;
+  inset: auto 0 0 0;
+  margin: 0;
+  padding: 2px 8px;
+  font-size: 0.72rem;
+  color: #d8f5e6;
+  background: rgba(4, 18, 13, 0.72);
+}
+
+/* The local camera preview lives inside the stage. It is a canvas, not a <video>, because the
+   captured track is consumed by MediaStreamTrackProcessor and decoded peer frames are drawn with
+   a 2D context; showing the raw stream would be a second, unencrypted path to the same pixels.
+   The label is present even when a picture is: the caption is what makes "this is your camera,
+   not the peer's" unmistakable. */
+.call-video-local-tile {
+  position: relative;
+  align-self: flex-end;
+  width: min(38%, 240px);
+  border-radius: var(--radius-card);
+  overflow: hidden;
+  background: #06120d;
+  box-shadow: 0 0 0 1px #23463a inset;
+}
+
+.call-video-local-tile[hidden] { display: none; }
+
+.call-video-local-tile canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #06120d;
+}
+
+/* A mirrored preview matches what a person expects from a selfie camera; the encoded frames are
+   never mirrored, only this preview. */
+.call-video-local-tile[data-mirrored="true"] canvas { transform: scaleX(-1); }
+
+.call-video-local-label {
+  position: absolute;
+  inset: auto 0 0 0;
+  margin: 0;
+  padding: 2px 8px;
+  font-size: 0.72rem;
+  letter-spacing: 0.02em;
+  color: #d8f5e6;
+  background: rgba(4, 18, 13, 0.72);
+}
+
+.cvs-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: 0.6875rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #b9d1c7;
+}
+
+.cvs-lock-label[data-secured='false'] { color: #eddaa5; }
+
+.cvs-count {
+  margin-left: auto;
+  min-width: 1.5rem;
+  padding: 0.1rem 0.4rem;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.14);
+  text-align: center;
+}
+
+.cvs-banner,
+.cvs-notice {
+  margin: 0;
+  padding: var(--space-xs) var(--space-sm);
+  border-radius: var(--radius-sm);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+.cvs-banner { background: #3a3425; color: #eddaa5; }
+.cvs-notice { background: rgba(168, 223, 198, 0.12); color: #a8dfc6; }
+
+.cvs-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-height: 180px;
+}
+
+.cvs-spotlight,
+.cvs-pip,
+.cvs-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  border-radius: var(--radius-card);
+  background: linear-gradient(160deg, #1f3b2f, #172a22);
+  border: 1px solid rgba(168, 223, 198, 0.16);
+  color: #f3fff8;
+  overflow: hidden;
+}
+
+.cvs-spotlight { flex: 1 1 auto; min-height: 200px; }
+
+.cvs-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--cvs-columns, 2), minmax(0, 1fr));
+  gap: var(--space-xs);
+}
+
+.cvs-grid[data-columns='1'] { grid-template-columns: minmax(0, 1fr); }
+.cvs-tile { aspect-ratio: 4 / 3; padding: var(--space-xs); }
+
+.cvs-pip {
+  position: absolute;
+  width: 30%;
+  min-width: 84px;
+  max-width: 132px;
+  aspect-ratio: 3 / 4;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  z-index: 2;
+}
+
+.cvs-pip[data-corner='top-left'] { top: var(--space-xs); left: var(--space-xs); }
+.cvs-pip[data-corner='bottom-right'] { bottom: var(--space-xs); right: var(--space-xs); }
+
+.cvs-initials {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  border-radius: 50%;
+  background: rgba(168, 223, 198, 0.18);
+  color: #d9f5e8;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.cvs-spotlight .cvs-initials { width: 3.4rem; height: 3.4rem; font-size: 1.15rem; }
+
+.cvs-tile-badge {
+  padding: 0.05rem 0.4rem;
+  border-radius: var(--radius-pill);
+  background: rgba(13, 25, 21, 0.72);
+  color: #eddaa5;
+  font-size: 0.625rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.cvs-tile-muted {
+  position: absolute;
+  top: var(--space-xs);
+  right: var(--space-xs);
+  width: 1.1rem;
+  height: 1.1rem;
+  border-radius: 50%;
+  background: rgba(255, 154, 154, 0.24);
+  color: #ffd9d9;
+  font-size: 0.625rem;
+  line-height: 1.1rem;
+  text-align: center;
+}
+
+.cvs-tile-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: #d6e7df;
+}
+
+.cvs-tile[data-speaking='true'],
+.cvs-spotlight[data-speaking='true'] { border-color: #6dc5aa; box-shadow: 0 0 0 2px rgba(109, 197, 170, 0.35); }
+
+.cvs-more,
+.cvs-empty {
+  margin: 0;
+  padding: var(--space-sm);
+  text-align: center;
+  font-size: 0.75rem;
+  color: #b9d1c7;
+}
+
+.cvs-controls {
+  display: flex;
+  justify-content: center;
+  gap: var(--space-sm);
+  padding-top: var(--space-xs);
+}
+
+.cvs-control {
+  min-width: 64px;
+  min-height: 44px;
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid rgba(168, 223, 198, 0.22);
+  border-radius: var(--radius-pill);
+  background: rgba(31, 59, 47, 0.9);
+  color: #f3fff8;
+  font: inherit;
+  font-size: 0.6875rem;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}
+
+.cvs-control[aria-pressed='true'] { background: #a84347; border-color: #d98a8d; }
+.cvs-control-danger { background: #7c2f33; border-color: #d98a8d; }
+.cvs-control:disabled,
+.cvs-control[aria-disabled='true'] { opacity: 0.45; cursor: not-allowed; }
+.cvs-control:focus-visible { outline: 2px solid #a8dfc6; outline-offset: 2px; }
+
+@media (max-width: 720px) {
+  .cvs-body { min-height: 150px; }
+  .cvs-spotlight { min-height: 160px; }
+  .cvs-control { min-width: 56px; }
+}
+
+/* ---- add person picker (0.5.86-dev) ------------------------------------------------ */
+.add-person-picker { display: flex; flex-direction: column; gap: var(--space-sm); margin-top: var(--space-sm); }
+.cap-search { min-height: var(--component-button-height); padding: 0 var(--space-sm); border-radius: var(--radius-sm);
+  border: 1px solid var(--token-border); background: var(--token-surface); color: var(--token-text); font: inherit; }
+.cap-notice { margin: 0; padding: var(--space-sm); border-radius: var(--radius-sm); background: var(--token-notice);
+  color: var(--token-notice-text); font-size: 0.8125rem; line-height: 1.35; }
+.cap-list { list-style: none; margin: 0; padding: 0; max-height: 16rem; overflow: auto;
+  border: 1px solid var(--token-border); border-radius: var(--radius-md); }
+.cap-item { display: flex; align-items: center; gap: var(--space-sm); min-height: var(--component-button-height);
+  padding: var(--space-xs) var(--space-sm); cursor: pointer; border-bottom: 1px solid var(--token-border); }
+.cap-item:last-child { border-bottom: 0; }
+.cap-item[data-state="in_call"], .cap-item[aria-disabled="true"] { cursor: not-allowed; opacity: 0.55; }
+.cap-item[data-state="selectable"]:hover { background: var(--token-accent-soft); }
+.cap-initials { display: inline-flex; align-items: center; justify-content: center; width: 2rem; height: 2rem;
+  border-radius: 50%; background: var(--token-accent-soft); color: var(--token-accent); font-weight: 600; font-size: 0.75rem; flex: none; }
+.cap-copy { display: flex; flex-direction: column; min-width: 0; }
+.cap-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cap-badge { font-size: 0.6875rem; letter-spacing: 0.04em; text-transform: uppercase; color: var(--token-muted); }
+.cap-empty { padding: var(--space-md); color: var(--token-muted); font-size: 0.875rem; }
+.cap-action-note { margin: 0; font-size: 0.8125rem; color: var(--token-muted); }
+
+/* ---- paged call stage (0.5.88-dev) -------------------------------------------------------
+ * One stage for a one-to-one call and a group call. The grid moves only when somebody speaks,
+ * a page change is a slide, and your own feed shrinks into the corner when the call connects.
+ * Everything that moves respects prefers-reduced-motion.
+ */
+.cvs-grid-mount { flex: 1 1 auto; min-height: 0; }
+.cs-stage { display: flex; flex-direction: column; gap: var(--space-xs); height: 100%; }
+.cs-viewport {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--radius-card);
+  background: var(--token-bg);
+}
+.cs-track {
+  display: flex;
+  height: 100%;
+  transition: transform 320ms cubic-bezier(.2, .8, .2, 1);
+  will-change: transform;
+}
+.cs-page { flex: 0 0 100%; height: 100%; padding: var(--space-xs); }
+.cs-grid {
+  display: grid;
+  gap: var(--space-xs);
+  height: 100%;
+  grid-template-columns: repeat(var(--cs-cols, 2), minmax(0, 1fr));
+  grid-auto-rows: minmax(0, 1fr);
+}
+.cs-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  min-width: 0;
+  min-height: 0;
+  padding: var(--space-xs);
+  overflow: hidden;
+  border: 1px solid var(--token-border);
+  border-radius: var(--radius-card);
+  background: rgba(255, 255, 255, 0.03);
+  transition: transform 260ms cubic-bezier(.2, .8, .2, 1), box-shadow 200ms ease;
+}
+.cs-tile[data-pinned='true'] { border-color: var(--token-accent); }
+.cs-tile[data-speaking='true'] { box-shadow: 0 0 0 2px var(--token-accent); }
+.cs-avatar {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: var(--token-accent-soft);
+  color: var(--token-accent-text);
+  font-weight: 600;
+}
+.cs-name {
+  margin: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85rem;
+}
+.cs-badge {
+  position: absolute;
+  bottom: var(--space-xs);
+  left: var(--space-xs);
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  font-size: 0.65rem;
+  letter-spacing: 0.04em;
+}
+.cs-speaking-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  animation: cs-speaking-pulse 1.6s ease-in-out infinite;
+}
+@keyframes cs-speaking-pulse {
+  0%, 100% { box-shadow: inset 0 0 0 2px transparent; }
+  50% { box-shadow: inset 0 0 0 3px var(--token-accent); }
+}
+.cs-page-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-sm);
+}
+.cs-page-bar[hidden] { display: none; }
+.cs-page-btn,
+.cs-follow {
+  min-width: var(--component-button-height);
+  min-height: var(--component-button-height);
+  padding: 0 var(--space-sm);
+  border: 1px solid var(--token-border);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.cs-page-btn:disabled { opacity: 0.4; cursor: default; }
+.cs-follow[aria-pressed='true'] { border-color: var(--token-accent); color: var(--token-accent-text); }
+.cs-page-label { font-variant-numeric: tabular-nums; font-size: 0.85rem; }
+.cs-pip {
+  position: absolute;
+  right: var(--space-xs);
+  bottom: var(--space-xs);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28%;
+  max-width: 180px;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  border: 1px solid var(--token-border);
+  border-radius: var(--radius-card);
+  background: var(--token-bg);
+}
+.cs-pip[data-state='entering'] { animation: cs-pip-shrink 320ms cubic-bezier(.2, .8, .2, 1) both; }
+@keyframes cs-pip-shrink {
+  from { transform: scale(3.2); opacity: 0.6; border-radius: 0; }
+  to { transform: scale(1); opacity: 1; border-radius: var(--radius-card); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cs-track,
+  .cs-tile,
+  .cs-pip,
+  .cs-speaking-ring { transition: none; animation: none; }
+}

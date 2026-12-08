@@ -5,6 +5,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
 const root = path.resolve(__dirname, '../../..');
+const appSource = fs.readFileSync(path.join(root, 'frontend/web/app.js'), 'utf8');
+const htmlSource = fs.readFileSync(path.join(root, 'frontend/web/index.html'), 'utf8');
 
 test('C ABI, Android/JNI, and iOS wrappers expose the same volatile lifecycle contract', () => {
   const header = fs.readFileSync(path.join(root, 'crates/serein-core/include/serein_core.h'), 'utf8');
@@ -23,6 +25,20 @@ test('C ABI, Android/JNI, and iOS wrappers expose the same volatile lifecycle co
   assert.match(swift, /ProcessInfo\.processInfo\.systemUptime/);
   assert.match(swift, /serein_core_call_lifecycle_media_ready/);
   assert.match(swift, /serein_core_call_lifecycle_end/);
+});
+
+test('minimized Web call survives chat switches and can return to its original conversation', () => {
+  assert.match(appSource, /async function openContact\(contact\)\{if\(callPreviewState&&callPreviewState\.contactId!==contact\.id\)\{if\(activeCallState&&callPreviewState\.callId===activeCallState\.callId\)minimizeCallReadiness\(\)/);
+  assert.match(appSource, /const visible=!!callPreviewState\?\.minimized/);
+  assert.match(appSource, /async function resumeCallReadiness\(\)[\s\S]*?await openContact\(contact\)/);
+  assert.match(appSource, /function leaveConversation\(\)\{if\(activeCallState&&callPreviewState\?\.callId===activeCallState\.callId\)\{toast\(/);
+  assert.match(appSource, /function dismissMinimizedCall\(\)[\s\S]*?if\(activeCallState&&callPreviewState\?\.callId===activeCallState\.callId\)\{void endCallControl\(\)/);
+  assert.ok(appSource.includes('Local audio has been stopped; retry hub teardown.'),
+    'failed signed teardown must stop local browser audio before allowing the user to retry');
+  assert.ok(htmlSource.indexOf('id="callPreviewMinimized"') < htmlSource.indexOf('id="conversation"'),
+    'the minimized-call strip must remain outside the conversation panel so it can survive chat navigation');
+  assert.match(htmlSource, /id="callPreviewMiniBadge"/);
+  assert.match(htmlSource, /id="callPreviewMiniDetail"/);
 });
 
 test('WASM lifecycle adapter exposes fail-closed phases, reconnect timing, and immediate end', async () => {
@@ -52,6 +68,12 @@ test('WASM lifecycle adapter exposes fail-closed phases, reconnect timing, and i
   lifecycle.verifyMembershipEpoch(8, 8);
   lifecycle.confirmLayer1();
   lifecycle.confirmLayer2();
+  // Both key layers are confirmed, but local media alone can no longer claim
+  // Connected: the peer's signed mutual readiness proof is a separate gate.
+  assert.equal(lifecycle.mutualMediaReady, false);
+  assert.throws(() => lifecycle.mediaReady(), /readiness is incomplete/);
+  lifecycle.confirmMutualMedia();
+  assert.equal(lifecycle.mutualMediaReady, true);
   lifecycle.mediaReady();
   assert.equal(lifecycle.phase, 'connected');
   assert.ok(lifecycle.connectedElapsedMs >= 0);

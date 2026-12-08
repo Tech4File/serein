@@ -4,7 +4,9 @@
 //! capture, or media I/O. Callers may advance its authentication gates only
 //! after the corresponding QUIC/MOQT and shared-core verification succeeds.
 //! In particular, `Connected` is impossible until peer identity, membership,
-//! both independent key confirmations, and live media readiness are all true.
+//! both independent key confirmations, live local media, and the peer's own signed
+//! mutual media-readiness proof (`crate::media_readiness`) are all true. Local
+//! readiness alone is not enough: it says nothing about what the peer can decode.
 use std::collections::HashSet;
 
 pub const MAX_INVITED_DEVICES: usize = 32;
@@ -48,6 +50,10 @@ struct SetupGates {
     membership_epoch: bool,
     layer1_confirmation: bool,
     layer2_confirmation: bool,
+    /// Both endpoints proved they can carry the call's media (see
+    /// `crate::media_readiness`). Cleared on reconnect, because a new session has to
+    /// earn its own proof.
+    mutual_media: bool,
 }
 impl SetupGates {
     fn complete(self) -> bool {
@@ -55,6 +61,7 @@ impl SetupGates {
             && self.membership_epoch
             && self.layer1_confirmation
             && self.layer2_confirmation
+            && self.mutual_media
     }
     fn clear(&mut self) {
         *self = Self::default();
@@ -194,8 +201,28 @@ impl CallLifecycle {
         Ok(())
     }
 
-    /// Call only after the real media track is transmitting/receiving and its
-    /// readiness condition passed. No setup acknowledgement can start the timer.
+    /// Record that both endpoints proved mutual media readiness for this session:
+    /// the local encoder and decoder are live *and* the peer's signed proof that it
+    /// decoded at least one of our frames was accepted for this call attempt.
+    /// Callers must pass this only from `media_readiness::MediaReadiness::mutual()`.
+    pub fn confirm_mutual_media_readiness(&mut self) -> Result<(), CallLifecycleError> {
+        self.require_connecting()?;
+        if !self.gates.layer1_confirmation || !self.gates.layer2_confirmation {
+            return Err(CallLifecycleError::NotReady);
+        }
+        self.gates.mutual_media = true;
+        Ok(())
+    }
+
+    /// Whether the mutual media proof is currently held (false after a reconnect
+    /// until the new session proves readiness again).
+    pub fn mutual_media_readiness(&self) -> bool {
+        self.gates.mutual_media
+    }
+
+    /// Call only after the real media track is transmitting/receiving, the peer's
+    /// mutual readiness proof was accepted, and its readiness condition passed. No
+    /// setup acknowledgement can start the timer.
     pub fn media_ready(&mut self, monotonic_ms: u64) -> Result<(), CallLifecycleError> {
         self.require_connecting()?;
         if !self.gates.complete() {
@@ -219,6 +246,23 @@ impl CallLifecycle {
         }
         self.gates.clear();
         self.phase = CallPhase::Reconnecting;
+        Ok(())
+    }
+
+    /// Return to `Connected` after a reconnect, but only when the caller has
+    /// re-armed every setup gate from fresh verified evidence (pinned peer
+    /// identity and membership epoch, both endpoint key layers, and a peer
+    /// rejoin proof accepted by the media plane). No timer runs while
+    /// reconnecting, so the connected duration resumes from the paused value.
+    pub fn resume_connected(&mut self, monotonic_ms: u64) -> Result<(), CallLifecycleError> {
+        if self.phase != CallPhase::Reconnecting {
+            return Err(CallLifecycleError::InvalidTransition);
+        }
+        if !self.gates.complete() {
+            return Err(CallLifecycleError::NotReady);
+        }
+        self.connected_at = Some(monotonic_ms);
+        self.phase = CallPhase::Connected;
         Ok(())
     }
 
@@ -254,6 +298,51 @@ impl CallLifecycle {
             _ => None,
         }
     }
+}
+
+/// Record the mutual media-readiness proof for the current session.
+/// Returns 1 on success, or a negative status.
+///
+/// # Safety
+/// `handle` must be a live lifecycle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_lifecycle_mutual_media_confirmed(
+    handle: *mut SereinCallLifecycle,
+) -> i32 {
+    let Some(lifecycle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    ffi_status(lifecycle.0.confirm_mutual_media_readiness())
+}
+
+/// 1 when the mutual media proof is held, 0 otherwise (including any bad handle).
+///
+/// # Safety
+/// `handle` must be a live lifecycle pointer, or null.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_lifecycle_mutual_media_ready(
+    handle: *mut SereinCallLifecycle,
+) -> i32 {
+    let Some(lifecycle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    i32::from(lifecycle.0.mutual_media_readiness())
+}
+
+/// Resume a reconnecting call only after every gate was re-armed from fresh
+/// verified evidence. Returns 1 on success, or a negative status.
+///
+/// # Safety
+/// `handle` must be a live lifecycle pointer.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_lifecycle_resume_connected(
+    handle: *mut SereinCallLifecycle,
+    monotonic_ms: u64,
+) -> i32 {
+    let Some(lifecycle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    ffi_status(lifecycle.0.resume_connected(monotonic_ms))
 }
 
 /// Opaque FFI wrapper. It carries no cryptographic material; callers must not
@@ -475,6 +564,18 @@ mod tests {
     fn id(byte: u8) -> [u8; 16] {
         [byte; 16]
     }
+    fn connected_call() -> CallLifecycle {
+        let mut call = CallLifecycle::new(id(11), id(12)).unwrap();
+        call.note_invite_delivered(id(13)).unwrap();
+        call.answer_won(id(13)).unwrap();
+        call.verify_peer_identity().unwrap();
+        call.verify_membership_epoch(3, 3).unwrap();
+        call.confirm_layer1().unwrap();
+        call.confirm_layer2().unwrap();
+        call.confirm_mutual_media_readiness().unwrap();
+        call.media_ready(20).unwrap();
+        call
+    }
 
     #[test]
     fn lifecycle_ffi_preserves_connected_gates_reconnect_pause_and_end_cleanup() {
@@ -514,6 +615,14 @@ mod tests {
             assert_eq!(serein_core_call_lifecycle_epoch_verified(handle, 7, 7), 1);
             assert_eq!(serein_core_call_lifecycle_layer1_confirmed(handle), 1);
             assert_eq!(serein_core_call_lifecycle_layer2_confirmed(handle), 1);
+            // Local media alone is not enough: the peer's readiness proof is required.
+            assert_eq!(serein_core_call_lifecycle_media_ready(handle, 10), -4);
+            assert_eq!(serein_core_call_lifecycle_mutual_media_ready(handle), 0);
+            assert_eq!(
+                serein_core_call_lifecycle_mutual_media_confirmed(handle),
+                1
+            );
+            assert_eq!(serein_core_call_lifecycle_mutual_media_ready(handle), 1);
             assert_eq!(serein_core_call_lifecycle_media_ready(handle, 10), 1);
             assert_eq!(
                 serein_core_call_lifecycle_phase(handle),
@@ -600,8 +709,11 @@ mod tests {
         call.confirm_layer1().unwrap();
         assert_eq!(call.media_ready(now), Err(CallLifecycleError::NotReady));
         call.confirm_layer2().unwrap();
+        // Both key layers pass, but the peer has not yet proven it can decode us.
+        assert_eq!(call.media_ready(now), Err(CallLifecycleError::NotReady));
         assert_eq!(call.phase(), CallPhase::Connecting);
         assert_eq!(call.connected_elapsed_ms(now), None);
+        call.confirm_mutual_media_readiness().unwrap();
         call.media_ready(now).unwrap();
         assert_eq!(call.phase(), CallPhase::Connected);
         assert_eq!(call.connected_elapsed_ms(now), Some(0));
@@ -634,6 +746,7 @@ mod tests {
         call.verify_membership_epoch(2, 2).unwrap();
         call.confirm_layer1().unwrap();
         call.confirm_layer2().unwrap();
+        call.confirm_mutual_media_readiness().unwrap();
         call.media_ready(t0).unwrap();
         let lost = t0 + 9_000;
         call.begin_reconnect(lost).unwrap();
@@ -644,6 +757,11 @@ mod tests {
         call.verify_membership_epoch(2, 2).unwrap();
         call.confirm_layer1().unwrap();
         call.confirm_layer2().unwrap();
+        // A reconnect clears the media proof: the new session must earn its own.
+        assert_eq!(call.media_ready(recovered), Err(CallLifecycleError::NotReady));
+        assert!(!call.mutual_media_readiness());
+        call.confirm_mutual_media_readiness().unwrap();
+        assert!(call.mutual_media_readiness());
         call.media_ready(recovered).unwrap();
         assert_eq!(call.phase(), CallPhase::Connected);
         assert_eq!(call.connected_elapsed_ms(recovered), Some(9_000));
@@ -660,6 +778,7 @@ mod tests {
         call.verify_membership_epoch(1, 1).unwrap();
         call.confirm_layer1().unwrap();
         call.confirm_layer2().unwrap();
+        call.confirm_mutual_media_readiness().unwrap();
         call.media_ready(t0).unwrap();
         call.end(CallEndReason::LocalEnd, t0 + 1_000);
         assert_eq!(call.phase(), CallPhase::Ended);
@@ -682,5 +801,67 @@ mod tests {
             call.note_invite_delivered([200; 16]),
             Err(CallLifecycleError::Capacity)
         );
+    }
+
+    #[test]
+    fn resume_connected_requires_a_reconnecting_phase_and_complete_gates() {
+        let mut call = connected_call();
+        let connected_at = 40;
+        assert_eq!(call.begin_reconnect(connected_at), Ok(()));
+        assert_eq!(call.phase(), CallPhase::Reconnecting);
+        // Gates were cleared, so a bare resume must be refused.
+        assert_eq!(call.resume_connected(50), Err(CallLifecycleError::NotReady));
+        // Re-arm every gate from fresh evidence, then resume.
+        call.verify_peer_identity().unwrap();
+        call.verify_membership_epoch(3, 3).unwrap();
+        call.confirm_layer1().unwrap();
+        assert_eq!(call.resume_connected(50), Err(CallLifecycleError::NotReady));
+        call.confirm_layer2().unwrap();
+        // Layers alone cannot resume: the media proof has to be re-established.
+        assert_eq!(call.resume_connected(50), Err(CallLifecycleError::NotReady));
+        call.confirm_mutual_media_readiness().unwrap();
+        assert_eq!(call.resume_connected(50), Ok(()));
+        assert_eq!(call.phase(), CallPhase::Connected);
+        // The paused timer resumes from the pre-reconnect elapsed value.
+        assert_eq!(call.connected_elapsed_ms(60), Some(20 + 10));
+        // Resuming twice is an invalid transition, not a silent success.
+        assert_eq!(call.resume_connected(60), Err(CallLifecycleError::InvalidTransition));
+    }
+
+    #[test]
+    fn the_mutual_media_gate_cannot_be_claimed_before_both_key_layers() {
+        let mut call = CallLifecycle::new(id(1), id(2)).unwrap();
+        call.note_invite_delivered(id(3)).unwrap();
+        call.answer_won(id(3)).unwrap();
+        // Not connecting-ready at all: no gates can be armed yet.
+        assert_eq!(
+            call.confirm_mutual_media_readiness(),
+            Err(CallLifecycleError::NotReady)
+        );
+        call.verify_peer_identity().unwrap();
+        call.verify_membership_epoch(5, 5).unwrap();
+        call.confirm_layer1().unwrap();
+        assert_eq!(
+            call.confirm_mutual_media_readiness(),
+            Err(CallLifecycleError::NotReady)
+        );
+        call.confirm_layer2().unwrap();
+        assert_eq!(call.confirm_mutual_media_readiness(), Ok(()));
+        assert!(call.mutual_media_readiness());
+        // The gate is not reachable once the call has ended.
+        call.end(CallEndReason::LocalEnd, 9);
+        assert_eq!(
+            call.confirm_mutual_media_readiness(),
+            Err(CallLifecycleError::InvalidTransition)
+        );
+        assert!(!call.mutual_media_readiness());
+    }
+
+    #[test]
+    fn resume_connected_is_refused_outside_reconnecting() {
+        let mut call = connected_call();
+        assert_eq!(call.resume_connected(50), Err(CallLifecycleError::InvalidTransition));
+        call.end(CallEndReason::LocalEnd, 60);
+        assert_eq!(call.resume_connected(70), Err(CallLifecycleError::InvalidTransition));
     }
 }

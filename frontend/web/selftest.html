@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Serein · video self-test</title>
+<style>
+  :root { color-scheme: dark light; }
+  body { font: 15px/1.5 system-ui, -apple-system, Segoe UI, sans-serif; margin: 0; padding: 2rem 1rem 4rem;
+         background: #0d1915; color: #f3fff8; }
+  main { max-width: 52rem; margin: 0 auto; }
+  h1 { font-size: 1.35rem; margin: 0 0 .35rem; }
+  .lede { color: #b9d1c7; margin: 0 0 1.25rem; }
+  .warn { border: 1px solid #7c6a2f; background: #3a3425; color: #eddaa5; border-radius: 12px;
+          padding: .75rem 1rem; margin: 0 0 1.25rem; }
+  button { font: inherit; min-height: 44px; padding: .5rem 1rem; border-radius: 999px; cursor: pointer;
+           border: 1px solid rgba(168,223,198,.3); background: #1f3b2f; color: #f3fff8; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .row { display: flex; gap: .5rem; flex-wrap: wrap; margin: 0 0 1rem; }
+  table { width: 100%; border-collapse: collapse; margin: 0 0 1rem; }
+  th, td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid rgba(168,223,198,.15);
+           vertical-align: top; font-size: .875rem; }
+  th { color: #b9d1c7; font-weight: 600; }
+  td.state-pass { color: #a8dfc6; }
+  td.state-fail { color: #ff9a9a; }
+  td.state-skipped { color: #b9d1c7; }
+  #verdict { font-weight: 700; margin: 0 0 .5rem; }
+  pre { background: #101d18; border: 1px solid rgba(168,223,198,.2); border-radius: 12px;
+        padding: .75rem; overflow: auto; font-size: .75rem; }
+  #stage { margin: 0 0 1rem; }
+  #stage canvas { max-width: 100%; height: auto; border-radius: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Serein video self-test</h1>
+  <p class="lede">Runs one real frame through the real pipeline — camera → encode → seal → gate →
+    decode → draw — and reports exactly which step failed. Nothing is uploaded.</p>
+
+  <p class="warn"><strong>A pass here does not flip video_media.</strong> It is evidence for one
+    device: video calls stay unavailable until a peer answers intent 1 and the downgrade path has
+    been exercised. The report says so in every line it prints.</p>
+
+  <div class="row">
+    <button id="run" type="button">Run camera self-test</button>
+    <button id="runPattern" type="button">Run without a camera (pattern source)</button>
+    <button id="copy" type="button" disabled>Copy report JSON</button>
+  </div>
+
+  <p class="lede" id="livePath" role="status">Checking what this browser can do…</p>
+
+  <p id="verdict">Not run.</p>
+  <table>
+    <thead><tr><th scope="col">Step</th><th scope="col">Result</th><th scope="col">Detail</th></tr></thead>
+    <tbody id="steps"></tbody>
+  </table>
+
+  <div id="stage" aria-label="Renderer output"></div>
+  <pre id="json" hidden></pre>
+</main>
+
+<script src="core-bridge.js?v=0.6.11-dev"></script>
+<script src="call-video-session.js?v=0.6.11-dev"></script>
+<script src="call-video-capture.js?v=0.6.11-dev"></script>
+<script src="call-video-render.js?v=0.6.11-dev"></script>
+<script src="video-selftest.js?v=0.6.11-dev"></script>
+<script>
+(function () {
+  'use strict';
+  var runButton = document.getElementById('run');
+  var patternButton = document.getElementById('runPattern');
+  var copyButton = document.getElementById('copy');
+  var verdict = document.getElementById('verdict');
+  var stepBody = document.getElementById('steps');
+  var jsonBox = document.getElementById('json');
+  var stage = document.getElementById('stage');
+  var lastReport = null;
+
+  function cell(text, className) {
+    var td = document.createElement('td');
+    td.textContent = text;
+    if (className) td.className = className;
+    return td;
+  }
+
+  function draw(report) {
+    stepBody.textContent = '';
+    report.steps.forEach(function (step) {
+      var row = document.createElement('tr');
+      row.appendChild(cell(step.label));
+      row.appendChild(cell(step.status.toUpperCase(), 'state-' + step.status));
+      row.appendChild(cell(step.detail));
+      stepBody.appendChild(row);
+    });
+    verdict.textContent = SereinVideoSelfTest.summaryLine(report);
+    jsonBox.textContent = SereinVideoSelfTest.toJson(report);
+    jsonBox.hidden = false;
+    copyButton.disabled = false;
+  }
+
+  // What this browser would need for a live call to carry video, said before anyone presses a
+  // button. A missing piece is named, because "unavailable" alone sends people to the wrong fix.
+  (function reportLivePath() {
+    var box = document.getElementById('livePath');
+    var status = SereinVideoSelfTest.livePath({});
+    box.textContent = status.supported
+      ? status.label + ' — a call may carry video once both endpoints confirm keys.'
+      : status.label + ' — ' + status.reason + '. The pattern run below still exercises the pipeline.';
+  })();
+
+  async function runOnce(useCamera) {
+    runButton.disabled = true;
+    patternButton.disabled = true;
+    verdict.textContent = 'Running…';
+    stepBody.textContent = '';
+    jsonBox.hidden = true;
+    try {
+      var core = window.SereinCore && typeof window.SereinCore.createVideoReceiver === 'function'
+        ? (typeof window.SereinCore.ready === 'function' ? await window.SereinCore.ready() : window.SereinCore)
+        : null;
+      var env = { core: core, mount: stage };
+      if (!useCamera) {
+        // A canvas painted by the pattern source: real VideoFrame objects, no camera involved.
+        env.patternCanvas = document.createElement('canvas');
+      }
+      lastReport = await SereinVideoSelfTest.run({ env: env });
+      draw(lastReport);
+    } catch (error) {
+      verdict.textContent = 'The self-test could not finish: ' + (error && error.message ? error.message : error);
+    } finally {
+      runButton.disabled = false;
+      patternButton.disabled = false;
+    }
+  }
+
+  runButton.addEventListener('click', function () { void runOnce(true); });
+  patternButton.addEventListener('click', function () { void runOnce(false); });
+
+  copyButton.addEventListener('click', async function () {
+    if (!lastReport) return;
+    try {
+      await navigator.clipboard.writeText(SereinVideoSelfTest.toJson(lastReport));
+      copyButton.textContent = 'Copied';
+      setTimeout(function () { copyButton.textContent = 'Copy report JSON'; }, 1500);
+    } catch (error) {
+      jsonBox.hidden = false;
+      copyButton.textContent = 'Select the JSON below';
+    }
+  });
+})();
+</script>
+</body>
+</html>

@@ -73,18 +73,42 @@ final class SereinCallSessionControl implements AutoCloseable {
         send(7, callId, epoch, remoteDeviceId, new byte[] { 1 });
     }
 
+    /**
+     * Relay one reconnect proof (kind 9) to the peer device. The body is the shared
+     * core's canonical {@code [1, 1, 0x52, nonce32, tag32]} and is never built here.
+     */
+    synchronized void sendRejoinProof(UUID callId, long epoch, String remoteDeviceId, byte[] body) throws Exception {
+        requireOpen();
+        if (body == null || body.length != SereinCallRejoinDriver.PAYLOAD_BYTES + 2
+                || body[0] != 1 || body[1] != SereinCallRejoinDriver.PHASE_REJOIN_PROOF
+                || (body[2] & 0xff) != (SereinCallRejoinDriver.BODY_TAG & 0xff))
+            throw new IllegalArgumentException("Reconnect proof body must be the shared core's canonical kind-9 payload.");
+        send(9, callId, epoch, remoteDeviceId, body);
+    }
+
+    /** Accept intent 2 tells the hub this device carries no video. */
+    private static final int ACCEPT_AS_REQUESTED = 1;
+    private static final int ACCEPT_AUDIO_ONLY = 2;
+
     private void sendInviteAction(int kind, JSONObject event) throws Exception {
         requireOpen();
         if (event == null || !"invite".equals(event.optString("kind")) || !UUID_RE.matches(event.optString("caller_device_id")))
             throw new IllegalArgumentException("Incoming invite route is invalid.");
         UUID callId = UUID.fromString(event.getString("call_id"));
         long epoch = event.getLong("membership_epoch");
-        send(kind, callId, epoch, event.getString("caller_device_id"), new byte[] { 1 });
+        // Android has no video media path in this build, so a video request is answered
+        // explicitly as audio-only instead of accepting a "video" call it cannot carry.
+        int intent = "video".equals(event.optString("media_mode")) ? ACCEPT_AUDIO_ONLY : ACCEPT_AS_REQUESTED;
+        send(kind, callId, epoch, event.getString("caller_device_id"), new byte[] { (byte) intent });
     }
 
     private void send(int kind, UUID callId, long epoch, String recipientDeviceId, byte[] body) throws Exception {
         requireOpen();
-        if (kind < 4 || kind > 8 || callId == null || epoch < 1 || body == null || body.length < 1 || body.length > 65_536)
+        // 4..12: create/accept/decline/leave/end, rejoin proof, add member, media
+        // readiness, video keyframe request. The shared core validates every body; this
+        // guard must never be narrower than the kind space or whole features die
+        // silently on Android.
+        if (kind < 4 || kind > 12 || callId == null || epoch < 1 || body == null || body.length < 1 || body.length > 65_536)
             throw new IllegalArgumentException("Signed call-control fields are invalid.");
         byte[] call = uuidBytes(callId.toString(), "call ID");
         byte[] recipient = uuidBytes(recipientDeviceId, "recipient device ID");
@@ -122,7 +146,10 @@ final class SereinCallSessionControl implements AutoCloseable {
                 || !UUID_RE.matches(event.optString("caller_device_id")) || event.optLong("membership_epoch", 0) < 1
                 || !("audio".equals(event.optString("media_mode")) || "video".equals(event.optString("media_mode"))))
             throw new IllegalArgumentException("Authenticated call event context is malformed.");
-        String[] kinds = { "invite", "calling", "control", "declined", "participant_connecting", "participant_joined", "setup_failed", "participant_left", "ended", "expired" };
+        // Every kind the hub can emit; pinned to the server's EventKind enum by
+        // tests/call-hub-event-kind-parity.test.cjs. A narrowed list silently drops
+        // events, and a dropped security_ended leaves a call running on a dead room.
+        String[] kinds = { "invite", "calling", "control", "declined", "participant_connecting", "participant_joined", "setup_failed", "participant_left", "participant_invited", "participant_reconnecting", "participant_reconnected", "seat_taken", "invite_withdrawn", "call_refused", "security_ended", "ended", "expired" };
         boolean known = false; for (String kind : kinds) if (kind.equals(event.optString("kind"))) known = true;
         JSONArray participants = event.optJSONArray("participants");
         if (!known || participants == null || participants.length() < 1 || participants.length() > 32)

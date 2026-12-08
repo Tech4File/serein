@@ -117,6 +117,11 @@ pub struct SereinCallClientHandle {
     published_last_object_ids: HashMap<u64, u64>,
     subscribed_aliases: HashMap<u64, TrackBinding>,
     received_object_replay: HashMap<u64, ObjectReplayWindow>,
+    /// Objects this session really published and really received. These are facts
+    /// the transport knows, unlike a readiness verdict it cannot make: the media
+    /// plane on the client decides mutual readiness, not the QUIC companion.
+    published_objects: u64,
+    received_objects: u64,
 }
 
 fn cstring(value: &str) -> CString {
@@ -308,6 +313,8 @@ pub unsafe extern "C" fn serein_call_client_connect(
                 published_last_object_ids: HashMap::new(),
                 subscribed_aliases: HashMap::new(),
                 received_object_replay: HashMap::new(),
+                published_objects: 0,
+                received_objects: 0,
             }))
         })
     });
@@ -617,6 +624,7 @@ pub unsafe extern "C" fn serein_call_client_send_media_object(
         handle
             .published_last_object_ids
             .insert(track_alias, object_id);
+        handle.published_objects = handle.published_objects.saturating_add(1);
         Ok(())
     }));
     match result {
@@ -692,6 +700,7 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                 if !replay_window.accept(object_id) {
                     continue;
                 }
+                client_handle.received_objects = client_handle.received_objects.saturating_add(1);
                 let wire = match object.encode() {
                     Ok(value) => value,
                     Err(_) => {
@@ -768,7 +777,18 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
         encoded.push(item);
     }
     set_error("");
-    CString::new(serde_json::json!({"events":encoded,"quic_moq_session_ready":true,"call_connected":false,"media_ready":false}).to_string()).map(CString::into_raw).unwrap_or(ptr::null_mut())
+    CString::new(serde_json::json!({
+        "events": encoded,
+        "quic_moq_session_ready": true,
+        // The companion carries media but never decides readiness: it cannot prove
+        // the peer decoded a frame. It reports what it observed instead, and the
+        // client's shared-core readiness state machine plus the lifecycle decide.
+        "call_connected": false,
+        "media_ready": false,
+        "media_readiness_authority": "client_shared_core",
+        "published_objects": client_handle.published_objects,
+        "received_objects": client_handle.received_objects,
+    }).to_string()).map(CString::into_raw).unwrap_or(ptr::null_mut())
 }
 #[no_mangle]
 pub unsafe extern "C" fn serein_call_client_string_free(value: *mut c_char) {
@@ -793,18 +813,27 @@ pub unsafe extern "C" fn serein_call_client_android_init(
     env: *mut core::ffi::c_void,
     context: *mut core::ffi::c_void,
 ) -> i32 {
-    use jni::{objects::JObject, EnvUnowned};
+    use jni::{errors::Error, objects::JObject, EnvUnowned, Outcome};
     if env.is_null() || context.is_null() {
         return -1;
     }
-    let mut env = match unsafe { EnvUnowned::from_raw(env.cast()) } {
-        Some(value) => value,
-        None => return -1,
-    };
-    let context = unsafe { JObject::from_raw(context.cast()) };
-    match rustls_platform_verifier::android::init_with_env(&mut env, context) {
-        Ok(()) => 0,
-        Err(_) => -1,
+    // jni 0.22: `EnvUnowned::from_raw` is infallible (it asserts non-null, checked
+    // above) and the environment is only usable inside `with_env`, which attaches the
+    // thread and contains any panic at the FFI boundary.
+    let mut unowned = unsafe { EnvUnowned::from_raw(env.cast()) };
+    let outcome = unowned.with_env(|env| -> Result<i32, Error> {
+        let context = unsafe { JObject::from_raw(env, context.cast()) };
+        Ok(
+            match rustls_platform_verifier::android::init_with_env(env, context) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+        )
+    });
+    match outcome.into_outcome() {
+        Outcome::Ok(value) => value,
+        // A JNI error or a panic inside the platform verifier must fail closed.
+        Outcome::Err(_) | Outcome::Panic(_) => -1,
     }
 }
 

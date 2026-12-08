@@ -1,0 +1,917 @@
+import Foundation
+import Combine
+import CryptoKit
+
+/// Drives one authenticated 1:1 call over the inbuilt QUIC/MOQT client.
+///
+/// Scope of this implementation: the complete signed control plane (invite,
+/// answer, decline, leave, end), private hub-event validation, local pinned
+/// device resolution, the two-layer endpoint key handshake, membership-epoch
+/// verification and endpoint key confirmation, then the Opus/PCM audio media
+/// plane. `Connected` is reported only after both capture and playback frames
+/// have been proven in the shared core; until then the phase stays at
+/// `Connecting…`. Video and group media are absent, so their controls stay
+/// disabled instead of simulating a state this build cannot reach.
+/// Call state is volatile only: it is never persisted or written to the
+/// database, and no fallback transport, HTTP control path or P2P path exists.
+@MainActor
+final class SereinCallCoordinator: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case preparing
+        case dialing
+        case ringing
+        case connecting
+        /// The authenticated session dropped inside a confirmed call; audio is paused
+        /// and the call may only return to `.connected` through a full proof cycle.
+        case reconnecting
+        case connected
+        case mediaUnavailable
+        case ended
+        case failed(String)
+
+        var isBusy: Bool {
+            switch self {
+            case .preparing, .dialing, .ringing, .connecting, .reconnecting, .connected: return true
+            case .idle, .mediaUnavailable, .ended, .failed: return false
+            }
+        }
+    }
+
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var statusText = ""
+    @Published private(set) var peerName = ""
+    @Published private(set) var mediaMode: UInt8 = 1
+    @Published private(set) var isCaller = false
+    @Published private(set) var keysConfirmed = false
+    /// True only after the hub confirms the invitation was delivered to the peer
+    /// device, which is the only honest moment to show "Ringing…".
+    @Published private(set) var inviteDelivered = false
+    /// Elapsed connected time preserved across a reconnect so the timer resumes,
+    /// it never restarts from zero and never runs while not Connected.
+    @Published private(set) var pausedElapsed: TimeInterval = 0
+    /// True when the ringing invitation belongs to a group call this build cannot join.
+    @Published private(set) var incomingIsGroup = false
+    @Published private(set) var hubMemberJoined = false
+    @Published private(set) var incomingInvite: SereinCallHubEvent?
+    /// An invitation that came from a wake-up claim and had no transport to be offered on yet.
+    private var pendingWokenInvitation: SereinCallHubEvent?
+    @Published private(set) var callID: UUID?
+    @Published private(set) var transportState: SereinCallConnectionController.State = .idle
+    @Published private(set) var mediaConnected = false
+    @Published private(set) var muted = false
+    @Published private(set) var speakerEnabled = false
+
+    private var engine: SereinChatEngine?
+    private var api: SereinAPI?
+    private var controller: SereinCallConnectionController?
+    private var sessionControl: SereinCallSessionControl?
+    private var consumer: SereinCallControlConsumer?
+    private var handshake: SereinCallHandshakeCoordinator?
+    private var lifecycle: SereinCoreBridge.CallLifecycle?
+    private var audio: SereinCallAudioMedia?
+    private var connectedAt: Date?
+    private var deferredControls: [SereinRoutedCallControl] = []
+    private var membershipEpoch: UInt64 = 1
+    private var localDeviceID: UUID?
+    private var localUserID: UUID?
+    private var peerDeviceID: UUID?
+    private var deadlineTask: Task<Void, Never>?
+    private var generation = 0
+
+    private static let ringDeadlineSeconds: UInt64 = 120
+    /// Bounded reconnect window. The shared lifecycle pauses the connected timer
+    /// and clears every setup gate, so nothing can claim Connected until the
+    /// peer's authenticated session and the media path are revalidated.
+    private static let reconnectGraceSeconds: UInt64 = 20
+    /// Owns the bounded reconnect proof exchange; nil outside a reconnect window.
+    private var rejoinDriver: SereinCallRejoinDriver?
+    private static let setupDeadlineSeconds: UInt64 = 60
+    private static let maxDeferredControls = 8
+    /// Audio profile 2 = raw PCM16 16 kHz mono in 20 ms frames (see SereinCallAudioMedia).
+    static let audioProfile: UInt16 = 2
+
+    // MARK: - Wiring
+
+    func attach(engine: SereinChatEngine, api: SereinAPI) {
+        guard self.engine !== engine else { return }
+        teardown(keepStatus: true)
+        self.engine = engine
+        self.api = api
+        peerName = engine.peerDisplayName
+    }
+
+    /// Called by the conversation view with the raw bounded event batch that
+    /// the QUIC/MOQT poll pump produced. Non-call messages are ignored.
+    func handleEventBatch(_ data: Data) {
+        guard data.count <= 128 * 1024,
+              let batch = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+        for raw in batch {
+            if let media = audio, media.handle(raw) { continue }
+            guard let event = try? SereinCallSessionControl.decodeHubEvent(raw) else { continue }
+            handle(event)
+        }
+    }
+
+    /// Keeps one authenticated QUIC/MOQT session open while the conversation is
+    /// on screen so signed invites for it can arrive. Failure is silent here:
+    /// call actions remain unavailable and every action reports its own error.
+    func listenForInvites() async {
+        guard let api else { return }
+        let connection = makeController(api: api)
+        guard connection.state != .transportReady else { return }
+        try? await connection.connectAndWait()
+    }
+
+    // MARK: - Outgoing
+
+    func startCall(mediaMode: UInt8) async {
+        guard phase == .idle else { return }
+        guard let engine, let api else {
+            phase = .failed("This conversation is not ready for calling.")
+            return
+        }
+        guard mediaMode == 1 else {
+            phase = .failed("Video calling is not implemented in this iOS build.")
+            return
+        }
+        guard engine.ready, let localUserID = engine.callLocalUserID,
+              let localDeviceID = engine.callLocalDeviceID, let peerUserID = engine.callPeerUserID else {
+            phase = .failed("Sign in again and open a fully keyed conversation before calling.")
+            return
+        }
+        let devices = engine.callEligiblePeerDeviceIDs
+        guard !devices.isEmpty else {
+            phase = .failed("No app-checked, locally pinned recipient device is available for a call.")
+            return
+        }
+        generation += 1
+        let callGeneration = generation
+        self.localUserID = localUserID
+        self.localDeviceID = localDeviceID
+        self.mediaMode = mediaMode
+        isCaller = true
+        peerName = engine.peerDisplayName
+        phase = .preparing
+        statusText = "Opening an authenticated QUIC/MOQT session…"
+        incomingInvite = nil
+        keysConfirmed = false
+        hubMemberJoined = false
+        inviteDelivered = false
+        rejoinDriver = nil
+        pausedElapsed = 0
+        incomingIsGroup = false
+
+        let connection = makeController(api: api)
+        do {
+            try await connection.connectAndWait()
+            guard callGeneration == generation, phase == .preparing else { return }
+            let signingKey = try engine.callSigningKey()
+            let control = try connection.makeSessionControl(signingKey: signingKey, localDeviceID: localDeviceID)
+            consumer = try makeConsumer(engine: engine, peerUserID: peerUserID,
+                                        devices: devices, localDeviceID: localDeviceID)
+            sessionControl = control
+            let callID = UUID()
+            self.callID = callID
+            membershipEpoch = 1
+            let callBytes = Self.uuidBytes(callID)
+            lifecycle = try SereinCoreBridge.CallLifecycle(callID: callBytes, localDeviceID: Self.uuidBytes(localDeviceID))
+            try control.createOneToOne(callID: callID, recipientUserID: peerUserID,
+                                       recipientDeviceIDs: devices, mediaMode: mediaMode)
+            phase = .dialing
+            statusText = "Calling \(engine.peerDisplayName)…"
+            if let invited = control.lastRecipientDeviceID {
+                peerDeviceID = invited
+                try? lifecycle?.inviteDelivered(deviceID: Self.uuidBytes(invited))
+            }
+            startDeadline(seconds: Self.ringDeadlineSeconds, generation: callGeneration) {
+                "No answer. The call was ended after \(Self.ringDeadlineSeconds) seconds."
+            }
+        } catch {
+            fail(callGeneration, message: Self.describe(error))
+        }
+    }
+
+    // MARK: - Incoming
+
+    func acceptIncoming() async {
+        guard phase == .ringing, let invite = incomingInvite,
+              let control = sessionControl, let localDeviceID else { return }
+        guard !incomingIsGroup else {
+            // Group calls need the group key/epoch-rekey protocol: never fake a join.
+            await declineIncoming(message: "Group calling is not implemented in this iOS build.")
+            return
+        }
+        guard invite.mediaMode == "audio" else {
+            await declineIncoming(message: "Video calling is not implemented in this iOS build.")
+            return
+        }
+        generation += 1
+        let callGeneration = generation
+        phase = .connecting
+        statusText = "Answering over the authenticated QUIC/MOQT session…"
+        do {
+            try control.answerInvite(invite)
+            let callBytes = Self.uuidBytes(invite.callID)
+            let localBytes = Self.uuidBytes(localDeviceID)
+            if lifecycle == nil {
+                lifecycle = try SereinCoreBridge.CallLifecycle(callID: callBytes, localDeviceID: localBytes)
+                try lifecycle?.inviteDelivered(deviceID: localBytes)
+                try lifecycle?.answerWon(deviceID: localBytes)
+            }
+            peerDeviceID = invite.callerDeviceID
+            incomingInvite = nil
+            statusText = "Waiting for authenticated endpoint key setup…"
+            startDeadline(seconds: Self.setupDeadlineSeconds, generation: callGeneration) {
+                "Endpoint setup did not finish within \(Self.setupDeadlineSeconds) seconds."
+            }
+        } catch {
+            fail(callGeneration, message: Self.describe(error))
+        }
+    }
+
+    func declineIncoming() async {
+        guard phase == .ringing else { return }
+        await declineIncoming(message: nil)
+    }
+
+    private func declineIncoming(message: String?) async {
+        generation += 1
+        let invite = incomingInvite
+        incomingInvite = nil
+        if let invite, let control = sessionControl {
+            try? control.declineInvite(invite)
+        }
+        teardown(keepStatus: false)
+        phase = .idle
+        statusText = message ?? ""
+    }
+
+    func dismissTerminal() {
+        guard !phase.isBusy else { return }
+        teardown(keepStatus: false)
+        phase = .idle
+        statusText = ""
+    }
+
+    // MARK: - Hang up
+
+    func endCall() async {
+        guard phase != .idle else { return }
+        generation += 1
+        let call = callID
+        let epoch = membershipEpoch
+        let peer = peerDeviceID
+        let control = sessionControl
+        let wasCaller = isCaller
+        teardown(keepStatus: false)
+        if let call, let peer, let control {
+            if wasCaller { try? control.endCall(callID: call, membershipEpoch: epoch, peerDeviceID: peer) }
+            else { try? control.leaveCall(callID: call, membershipEpoch: epoch, peerDeviceID: peer) }
+        }
+        phase = .ended
+        statusText = "Call ended."
+    }
+
+    func clearEndedNotice() {
+        if phase == .ended { phase = .idle; statusText = "" }
+    }
+
+    // MARK: - Hub events
+
+    private func handle(_ event: SereinCallHubEvent) {
+        switch event.kind {
+        case "invite":
+            receiveInvite(event)
+        case "calling":
+            guard isCaller, event.callID == callID else { return }
+            inviteDelivered = true
+            statusText = "Ringing on \(peerName)'s pinned device…"
+        case "participant_connecting":
+            Task { await beginEndpointSetup(with: event) }
+        case "participant_joined":
+            hubMemberJoined = true
+            statusText = keysConfirmed
+                ? "Endpoint keys confirmed. Starting encrypted audio…"
+                : "Peer joined the hub. Completing authenticated endpoint setup…"
+            startAudioIfPossible()
+        case "control":
+            Task { await acceptRelayedControl(event) }
+        case "declined":
+            finishUnexpected(event, message: "\(peerName) declined the call.")
+        case "setup_failed":
+            finishUnexpected(event, message: "Endpoint key setup failed. The call was terminated.")
+        case "participant_left":
+            finishUnexpected(event, message: "\(peerName) left the call.")
+        case "ended":
+            finishUnexpected(event, message: "The call was ended.")
+        case "expired":
+            finishUnexpected(event, message: "The call invitation expired before it was answered.")
+        case "security_ended":
+            // The hub destroyed the room: nothing may continue on it.
+            finishUnexpected(event, message: "The hub ended this call for security reasons. Start a new call with fresh keys.")
+        case "seat_taken":
+            if let mine = localDeviceID, event.senderDeviceID == mine { return }
+            finishUnexpected(event, message: "This call was answered on another of your devices. One account holds one seat per call.")
+        case "call_refused":
+            // `senderUserID` names the account that is already inside another call.
+            let localUserID = engine?.callLocalUserID
+            let busyIsSelf = localUserID != nil && event.senderUserID != nil && event.senderUserID == localUserID
+            finishUnexpected(event, message: busyIsSelf
+                ? "This account is already in another call on one of its devices. Leave that call first."
+                : "That account is already in another call on one of its devices. The call was not placed.")
+        case "invite_withdrawn":
+            finishUnexpected(event, message: "This invitation was withdrawn because the account joined another call. One account holds one active call across all of its devices.")
+        case "participant_reconnecting":
+            statusText = "The other device is reconnecting; media is paused and readiness must be re-proven."
+        case "participant_reconnected":
+            statusText = "The other device reconnected. The call is not Connected until the endpoints re-run the handshake and mutual media readiness."
+        case "participant_invited":
+            statusText = "Another member invited a contact. Group join is not implemented in this build."
+        default:
+            break
+        }
+    }
+
+    /// Offer an invitation that arrived through a wake-up claim rather than the live hub.
+    ///
+    /// A woken device has no connection yet, so `receiveInvite` may refuse for the honest reason
+    /// that there is no authenticated transport. The invitation is then held here and offered
+    /// again once the transport is ready, because the alternative is a lock-screen call that
+    /// CallKit reports and the app cannot answer.
+    ///
+    /// Returns true when the invitation was taken, false when it was held for later.
+    @discardableResult
+    func offerWokenInvitation(_ event: SereinCallHubEvent) -> Bool {
+        if let controller, controller.state == .transportReady {
+            receiveInvite(event)
+            return phase == .ringing
+        }
+        pendingWokenInvitation = event
+        statusText = "Answering needs this device's authenticated session; connecting…"
+        // `listenForInvites` publishes phase changes; this task is the second half of that: the
+        // transport arriving is what makes a held invitation answerable.
+        Task { [weak self] in
+            for _ in 0..<40 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self else { return }
+                guard self.pendingWokenInvitation != nil else { return }
+                if let controller = self.controller, controller.state == .transportReady {
+                    self.retryWokenInvitation()
+                    return
+                }
+                if self.pendingWokenInvitation == nil { return }
+            }
+            // Twenty seconds without a transport: stop pretending the call can be answered.
+            self?.pendingWokenInvitation = nil
+            self?.statusText = "That incoming call could not be answered: this device did not reach an authenticated session in time."
+        }
+        return false
+    }
+
+    /// Try a held wake-up invitation again. Called when the transport reports ready.
+    func retryWokenInvitation() {
+        guard let event = pendingWokenInvitation else { return }
+        pendingWokenInvitation = nil
+        offerWokenInvitation(event)
+    }
+
+    /// Forget a held invitation: the call ended, was answered elsewhere, or the user dismissed it.
+    func clearWokenInvitation() {
+        pendingWokenInvitation = nil
+    }
+
+    private func receiveInvite(_ event: SereinCallHubEvent) {
+        guard let engine, let localUserID = engine.callLocalUserID,
+              let localDeviceID = engine.callLocalDeviceID else { return }
+        guard phase == .idle || phase == .ended || isTerminalFailure else { return }
+        guard event.callerDeviceID != localDeviceID,
+              event.participants.contains(where: { $0.userID == localUserID && $0.deviceID == localDeviceID }) else { return }
+        guard event.callerUserID == engine.callPeerUserID else { return }
+        // A group invitation still rings and still offers Decline: refusing silently
+        // would leave the peer ringing for two minutes. Joining stays unavailable.
+        let groupInvite = event.isGroup
+        guard groupInvite || event.mediaMode == "audio" else {
+            statusText = "Video calling is not implemented in this iOS build."
+            return
+        }
+        guard let connection = controller, connection.state == .transportReady else {
+            statusText = "An incoming call arrived without an authenticated session."
+            return
+        }
+        do {
+            let signingKey = try engine.callSigningKey()
+            sessionControl = try connection.makeSessionControl(signingKey: signingKey, localDeviceID: localDeviceID)
+            consumer = try makeConsumer(engine: engine, peerUserID: event.callerUserID,
+                                        devices: [event.callerDeviceID], localDeviceID: localDeviceID)
+        } catch {
+            statusText = "Incoming call could not be authenticated: \(Self.describe(error))"
+            return
+        }
+        self.localUserID = localUserID
+        self.localDeviceID = localDeviceID
+        generation += 1
+        let callGeneration = generation
+        phase = .ringing
+        isCaller = false
+        keysConfirmed = false
+        hubMemberJoined = false
+        incomingInvite = event
+        incomingIsGroup = groupInvite
+        callID = event.callID
+        membershipEpoch = event.membershipEpoch
+        peerDeviceID = event.callerDeviceID
+        mediaMode = event.mediaModeByte
+        peerName = engine.peerDisplayName
+        statusText = groupInvite
+            ? "Incoming group call from \(peerName) · joining is unavailable in this build; declining affects only this invitation."
+            : "Incoming \(event.mediaModeLabel) from \(peerName)"
+        // iOS owns the ringtone, vibration, and call UI; Serein only supplies the
+        // handle plus the answer/decline callbacks.
+        SereinCallKitRinger.shared.reportIncoming(callID: event.callID, callerName: peerName,
+            onAnswer: { [weak self] in
+                Task { @MainActor in await self?.acceptIncoming() }
+            },
+            onDecline: { [weak self] in
+                Task { @MainActor in await self?.declineIncoming() }
+            })
+        startDeadline(seconds: Self.ringDeadlineSeconds, generation: callGeneration) {
+            "Missed call. The invitation expired after \(Self.ringDeadlineSeconds) seconds."
+        }
+    }
+
+    private func beginEndpointSetup(with event: SereinCallHubEvent) async {
+        guard event.callID == callID, phase == .ringing || phase == .dialing || phase == .connecting else { return }
+        guard let engine, let localDeviceID, consumer != nil,
+              let control = sessionControl else { return }
+        do {
+            let peer = try resolvePeerDevice(event, localDeviceID: localDeviceID)
+            let peerUser = isCaller ? (engine.callPeerUserID ?? event.callerUserID) : event.callerUserID
+            guard let pinned = try engine.resolvePinnedCallDevice(userID: peerUser, deviceID: peer),
+                  pinned.isPinned else {
+                throw CallError.unpinnedPeer
+            }
+            if handshake != nil { return }
+            if isCaller, let lifecycle {
+                try lifecycle.answerWon(deviceID: Self.uuidBytes(peer))
+            }
+            peerDeviceID = peer
+            let signingKey = try engine.callSigningKey()
+            let coordinator = try SereinCallHandshakeCoordinator(
+                callID: event.callID, localDeviceID: localDeviceID, peerDeviceID: peer,
+                membershipEpoch: event.membershipEpoch, mediaMode: event.mediaModeByte,
+                mediaProfile: event.mediaModeByte == 1 ? Self.audioProfile : 0x101,
+                initiator: isCaller, relayNonce: event.relayNonce,
+                localSigningKey: signingKey, pinnedPeerSigningSEC1: pinned.signingPublicSEC1)
+            handshake = coordinator
+            membershipEpoch = event.membershipEpoch
+            try lifecycle?.peerIdentityVerified()
+            try lifecycle?.verifyMembershipEpoch(expected: event.membershipEpoch, peer: event.membershipEpoch)
+            var share = try coordinator.begin()
+            defer { share.resetBytes(in: 0..<share.count) }
+            try control.sendSetupControl(share)
+            phase = .connecting
+            statusText = "Exchanging two independent ephemeral key layers…"
+            let callGeneration = generation
+            startDeadline(seconds: Self.setupDeadlineSeconds, generation: callGeneration) {
+                "Endpoint setup did not finish within \(Self.setupDeadlineSeconds) seconds."
+            }
+            drainDeferredControls()
+        } catch {
+            fail(generation, message: Self.describe(error))
+        }
+    }
+
+    private func acceptRelayedControl(_ event: SereinCallHubEvent) async {
+        guard event.callID == callID,
+              let payloadText = event.controlPayloadBase64URL,
+              let sender = event.senderDeviceID, let senderUser = event.senderUserID,
+              let consumer, let control = sessionControl else { return }
+        let routed = SereinRoutedCallControl(kind: "control", callID: event.callID.uuidString.lowercased(),
+            membershipEpoch: event.membershipEpoch, senderUserID: senderUser.uuidString.lowercased(),
+            senderDeviceID: sender.uuidString.lowercased(), controlPayloadBase64URL: payloadText)
+        guard sender != localDeviceID else { return }
+        do {
+            let verified = try consumer.consume(routed)
+            guard let verified else { return }
+            if verified.kind == SereinCallRejoinDriver.controlKindRejoinProof {
+                // A reconnect proof is meaningful only inside this call's window.
+                guard acceptRejoinProof(payload: verified.payload) else {
+                    throw SereinCoreBridge.RatchetError.invalidInput
+                }
+                return
+            }
+            guard let coordinator = handshake else {
+                if deferredControls.count < Self.maxDeferredControls { deferredControls.append(routed) }
+                return
+            }
+            try relay(verified, through: coordinator, control: control)
+        } catch {
+            fail(generation, message: "A relayed call control failed endpoint verification: \(Self.describe(error))")
+        }
+    }
+
+    private func relay(_ verified: SereinVerifiedCallSetupControl, through coordinator: SereinCallHandshakeCoordinator,
+                       control: SereinCallSessionControl) throws {
+        let result = try coordinator.accept(verified)
+        if var outbound = result.outboundControl {
+            defer { outbound.resetBytes(in: 0..<outbound.count) }
+            try control.sendSetupControl(outbound)
+        }
+        if result.mediaReady {
+            try confirmEndpointKeys()
+        }
+    }
+
+    private func drainDeferredControls() {
+        guard let coordinator = handshake, let control = sessionControl else { return }
+        let pending = deferredControls
+        deferredControls.removeAll()
+        for routed in pending {
+            do {
+                guard let verified = try consumer?.consume(routed) else { continue }
+                try relay(verified, through: coordinator, control: control)
+            } catch {
+                fail(generation, message: "Deferred call control failed verification: \(Self.describe(error))")
+                return
+            }
+        }
+    }
+
+    /// Both independent media-key layers are confirmed by the shared Rust core.
+    /// Audio only starts after this point, and `Connected` is reported only once
+    /// a frame was published **and** an authenticated remote frame was played.
+    private func confirmEndpointKeys() throws {
+        guard !keysConfirmed else { return }
+        try lifecycle?.confirmLayer1()
+        try lifecycle?.confirmLayer2()
+        keysConfirmed = true
+        statusText = "Both endpoint key layers are confirmed. Starting encrypted audio…"
+        startAudioIfPossible()
+    }
+
+    private func startAudioIfPossible() {
+        guard keysConfirmed, hubMemberJoined, audio == nil, phase != .connected,
+              let controller, let handshake, let callID, let localDeviceID, let peerDeviceID,
+              let lifecycle else { return }
+        let outboundDirection: UInt8 = isCaller ? 0 : 1
+        let inboundDirection: UInt8 = isCaller ? 1 : 0
+        do {
+            let outbound = try handshake.mediaSession(direction: outboundDirection, mediaKind: 1)
+            let inbound = try handshake.mediaSession(direction: inboundDirection, mediaKind: 1)
+            let media = SereinCallAudioMedia(controller: controller, outbound: outbound, inbound: inbound,
+                callID: callID, membershipEpoch: membershipEpoch, localDeviceID: localDeviceID,
+                peerDeviceID: peerDeviceID, listener: SereinCallAudioMedia.Listener(
+                    onStatus: { [weak self] message in self?.statusText = message },
+                    onReady: { [weak self] in self?.markMediaConnected() },
+                    onFailure: { [weak self] message in
+                        guard let self else { return }
+                        self.fail(self.generation, message: message)
+                    }))
+            audio = media
+            let generation = self.generation
+            Task { [weak self] in
+                do {
+                    try await media.start()
+                    _ = lifecycle
+                } catch {
+                    guard let self, self.generation == generation else { return }
+                    self.fail(generation, message: Self.describe(error))
+                }
+            }
+        } catch {
+            fail(generation, message: "Authenticated call audio sessions are unavailable: \(Self.describe(error))")
+        }
+    }
+
+    /// The one and only transition to `Connected`: both directions were proven.
+    private func markMediaConnected() {
+        guard phase == .connecting || phase == .connected else { return }
+        guard !mediaConnected else { return }
+        mediaConnected = true
+        phase = .connected
+        connectedAt = Date()
+        deadlineTask?.cancel()
+        deadlineTask = nil
+        try? lifecycle?.mediaReady()
+        SereinCallKitRinger.shared.markConnected()
+        statusText = "Connected with end-to-end encrypted audio in both directions."
+    }
+
+    var connectedElapsed: TimeInterval? {
+        guard phase == .connected, let connectedAt else { return nil }
+        return Date().timeIntervalSince(connectedAt)
+    }
+
+    func toggleMute() {
+        guard let audio else { return }
+        audio.setMuted(!audio.isMuted)
+        muted = audio.isMuted
+    }
+
+    func toggleSpeaker() {
+        guard let audio else { return }
+        do {
+            try audio.setSpeakerEnabled(!audio.isSpeakerEnabled)
+            speakerEnabled = audio.isSpeakerEnabled
+        } catch {
+            statusText = (error as NSError).localizedDescription
+        }
+    }
+
+    // MARK: - Deadlines
+
+    /// A connected call lost its authenticated transport: enter the shared core's
+    /// bounded reconnect handling instead of ending the call immediately. Audio is
+    /// released, the timer pauses, and every gate is cleared by the core, so the UI
+    /// can only return to Connected through a full revalidation.
+    private func beginReconnectGrace(message: String) {
+        guard mediaConnected, let lifecycle else {
+            fail(generation, message: "The authenticated QUIC/MOQT session failed: \(message)")
+            return
+        }
+        do {
+            try lifecycle.beginReconnect()
+        } catch {
+            fail(generation, message: "The call could not enter reconnect handling: \(Self.describe(error))")
+            return
+        }
+        pausedElapsed = connectedElapsed ?? pausedElapsed
+        audio?.stop()
+        audio = nil
+        mediaConnected = false
+        connectedAt = nil
+        phase = .reconnecting
+        let callGeneration = generation
+        statusText = "Reconnecting… the authenticated session dropped and audio is paused. This is not Connected."
+        startDeadline(seconds: Self.reconnectGraceSeconds, generation: callGeneration) {
+            "The call could not be restored within \(Self.reconnectGraceSeconds) seconds and was ended."
+        }
+        // The old session is dead: every control, track request and media object must
+        // travel over a replacement session before any key can be claimed again.
+        sessionControl = nil
+        controller?.close()
+        controller = nil
+        Task { [weak self] in await self?.reaestablishSession(generation: callGeneration) }
+    }
+
+    /// Build a replacement authenticated QUIC/MOQT session for this call. The confirmed
+    /// call keys, media sessions and membership epoch are reused — no re-handshake is
+    /// performed, and no call is shown as Connected until audio flows again.
+    private func reaestablishSession(generation callGeneration: Int) async {
+        guard callGeneration == generation, phase == .reconnecting,
+              let api, let engine, let localDeviceID, let handshake,
+              let call = callID, let peer = peerDeviceID else { return }
+        do {
+            let replacement = makeController(api: api)
+            try await replacement.connectAndWait()
+            guard callGeneration == generation, phase == .reconnecting else { return }
+            let control = try replacement.makeSessionControl(signingKey: engine.callSigningKey(), localDeviceID: localDeviceID)
+            sessionControl = control
+            guard let outbound = try? handshake.mediaSession(direction: isCaller ? 0 : 1, mediaKind: 1),
+                  let inbound = try? handshake.mediaSession(direction: isCaller ? 1 : 0, mediaKind: 1) else {
+                throw SereinCoreBridge.RatchetError.unavailable
+            }
+            let proof = SereinCallRejoinDriver(
+                outbound: outbound, inbound: inbound, lifecycle: try requireLifecycle(),
+                timeout: TimeInterval(Self.reconnectGraceSeconds),
+                sendProof: { [weak self] body in
+                    guard let epoch = self?.membershipEpoch else { throw SereinCoreBridge.RatchetError.unavailable }
+                    try control.sendRejoinProof(callID: call, membershipEpoch: epoch, peerDeviceID: peer, body: body)
+                },
+                onVerified: { [weak self] in
+                    guard let self else { return }
+                    try self.restartAudioAfterReconnect(controller: replacement)
+                },
+                onExpired: { [weak self] reason in
+                    self?.statusText = "Reconnect failed: \(reason)"
+                })
+            rejoinDriver = proof
+            try proof.begin()
+            statusText = "Reconnecting… this device proved it still holds both call key layers over the new session; waiting for the peer proof and for audio to flow again."
+        } catch {
+            guard callGeneration == generation else { return }
+            rejoinDriver = nil
+            statusText = "Reconnect failed: the authenticated session could not be re-established (\(Self.describe(error)))."
+        }
+    }
+
+    private func requireLifecycle() throws -> SereinCoreBridge.CallLifecycle {
+        guard let lifecycle else { throw SereinCoreBridge.RatchetError.unavailable }
+        return lifecycle
+    }
+
+    /// Feed a peer reconnect proof verified by the pinned control consumer.
+    @discardableResult
+    func acceptRejoinProof(payload: Data) -> Bool {
+        guard let driver = rejoinDriver else { return false }
+        do {
+            return try driver.acceptPeerProof(payload)
+        } catch {
+            statusText = "Reconnect failed: the peer proof was rejected (\(Self.describe(error)))."
+            return false
+        }
+    }
+
+    /// Reattach audio to the replacement session using the *confirmed* media sessions,
+    /// then resume the shared lifecycle. Throwing keeps the call ended rather than
+    /// resuming without audible audio.
+    private func restartAudioAfterReconnect(controller: SereinCallConnectionController) throws {
+        guard let handshake, let callID, let localDeviceID, let peerDeviceID,
+              let lifecycle, phase == .reconnecting else {
+            throw SereinCoreBridge.RatchetError.invalidInput
+        }
+        let outbound = try handshake.mediaSession(direction: isCaller ? 0 : 1, mediaKind: 1)
+        let inbound = try handshake.mediaSession(direction: isCaller ? 1 : 0, mediaKind: 1)
+        let generation = self.generation
+        let media = SereinCallAudioMedia(controller: controller, outbound: outbound, inbound: inbound,
+            callID: callID, membershipEpoch: membershipEpoch, localDeviceID: localDeviceID,
+            peerDeviceID: peerDeviceID, listener: SereinCallAudioMedia.Listener(
+                onStatus: { [weak self] message in self?.statusText = message },
+                onReady: { [weak self] in self?.completeReconnectResume(lifecycle: lifecycle) },
+                onFailure: { [weak self] message in
+                    self?.statusText = "Reconnect failed: audio could not be reattached (\(message))."
+                }))
+        audio = media
+        statusText = "Reconnect verified… reattaching encrypted audio before the call may be Connected again."
+        Task { [weak self] in
+            do {
+                try await media.start()
+            } catch {
+                guard let self, self.generation == generation else { return }
+                self.statusText = "Reconnect failed: audio could not be reattached (\(Self.describe(error)))."
+            }
+        }
+    }
+
+    /// Both directions are flowing on the replacement session: resume the shared core.
+    private func completeReconnectResume(lifecycle: SereinCoreBridge.CallLifecycle) {
+        guard phase == .reconnecting, mediaConnected == false else { return }
+        do {
+            try lifecycle.resumeConnected()
+        } catch {
+            statusText = "Reconnect failed: the shared call lifecycle refused the resume (\(Self.describe(error)))."
+            return
+        }
+        mediaConnected = true
+        phase = .connected
+        connectedAt = Date().addingTimeInterval(-pausedElapsed)
+        deadlineTask?.cancel()
+        deadlineTask = nil
+        rejoinDriver = nil
+        statusText = "Reconnected · both endpoints proved the same call key layers and encrypted audio is flowing again."
+    }
+
+    private func startDeadline(seconds: UInt64, generation: Int, message: @escaping () -> String) {
+        deadlineTask?.cancel()
+        deadlineTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            guard !Task.isCancelled, let self, self.generation == generation, self.phase.isBusy else { return }
+            let text = message()
+            await self.endBecauseOfDeadline(text)
+        }
+    }
+
+    private func endBecauseOfDeadline(_ message: String) async {
+        let call = callID
+        let epoch = membershipEpoch
+        let peer = peerDeviceID
+        let control = sessionControl
+        let wasCaller = isCaller
+        generation += 1
+        teardown(keepStatus: false)
+        if let call, let peer, let control {
+            if wasCaller { try? control.endCall(callID: call, membershipEpoch: epoch, peerDeviceID: peer) }
+            else { try? control.leaveCall(callID: call, membershipEpoch: epoch, peerDeviceID: peer) }
+        }
+        phase = .failed(message)
+        statusText = message
+    }
+
+    private func finishUnexpected(_ event: SereinCallHubEvent, message: String) {
+        guard event.callID == callID else { return }
+        generation += 1
+        teardown(keepStatus: false)
+        phase = .failed(message)
+        statusText = message
+    }
+
+    // MARK: - Helpers
+
+    private var isTerminalFailure: Bool {
+        if case .failed = phase { return true }
+        return false
+    }
+
+    private func makeController(api: SereinAPI) -> SereinCallConnectionController {
+        if let controller { return controller }
+        let created = SereinCallConnectionController(api: api, onEvents: { [weak self] batch in
+            self?.handleEventBatch(batch)
+        }, onState: { [weak self] state in
+            self?.transportState = state
+            guard case .failed(let message) = state, let self, self.phase.isBusy else { return }
+            if self.mediaConnected {
+                self.beginReconnectGrace(message: message)
+            } else {
+                self.fail(self.generation, message: "The authenticated QUIC/MOQT session failed: \(message)")
+            }
+        })
+        controller = created
+        return created
+    }
+
+    /// Builds the verified-control consumer from a call-scoped snapshot of the
+    /// conversation's locally pinned signing identities. Nothing is resolved from
+    /// the network, and an unpinned or mismatched signer fails closed.
+    private func makeConsumer(engine: SereinChatEngine, peerUserID: UUID, devices: [UUID],
+                              localDeviceID: UUID) throws -> SereinCallControlConsumer {
+        var pins: [String: SereinPinnedCallDevice] = [:]
+        for device in devices {
+            if let pinned = try engine.resolvePinnedCallDevice(userID: peerUserID, deviceID: device), pinned.isPinned {
+                pins[device.uuidString.lowercased()] = pinned
+            }
+        }
+        guard !pins.isEmpty else { throw CallError.unpinnedPeer }
+        return SereinCallControlConsumer(localDeviceID: localDeviceID) { user, device in
+            guard let pinned = pins[device.uuidString.lowercased()],
+                  pinned.userID == user, pinned.isPinned else { return nil }
+            return pinned
+        }
+    }
+
+    private func resolvePeerDevice(_ event: SereinCallHubEvent, localDeviceID: UUID) throws -> UUID {
+        if isCaller {
+            guard let peerUser = engine?.callPeerUserID,
+                  let device = event.participants.first(where: { $0.userID == peerUser })?.deviceID else {
+                throw CallError.missingPeerDevice
+            }
+            return device
+        }
+        guard event.callerDeviceID != localDeviceID else { throw CallError.missingPeerDevice }
+        return event.callerDeviceID
+    }
+
+    private func fail(_ callGeneration: Int, message: String) {
+        guard callGeneration == generation else { return }
+        generation += 1
+        teardown(keepStatus: false)
+        phase = .failed(message)
+        statusText = message
+    }
+
+    private func teardown(keepStatus: Bool) {
+        SereinCallKitRinger.shared.stop(reason: .remoteEnded)
+        deadlineTask?.cancel()
+        deadlineTask = nil
+        deferredControls.removeAll()
+        audio?.stop()
+        audio = nil
+        mediaConnected = false
+        muted = false
+        speakerEnabled = false
+        connectedAt = nil
+        rejoinDriver = nil
+        inviteDelivered = false
+        pausedElapsed = 0
+        handshake?.close()
+        handshake = nil
+        lifecycle?.close()
+        lifecycle = nil
+        sessionControl?.close()
+        sessionControl = nil
+        consumer?.close()
+        consumer = nil
+        controller?.close()
+        controller = nil
+        transportState = .idle
+        callID = nil
+        peerDeviceID = nil
+        keysConfirmed = false
+        hubMemberJoined = false
+        incomingInvite = nil
+        isCaller = false
+        membershipEpoch = 1
+        if !keepStatus { statusText = "" }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        if let ratchet = error as? SereinCoreBridge.RatchetError {
+            switch ratchet {
+            case .invalidInput: return "Call data failed validation."
+            case .unavailable: return "The authenticated call session is unavailable."
+            default: return "The call operation failed in the shared core."
+            }
+        }
+        return (error as NSError).localizedDescription
+    }
+
+    private static func uuidBytes(_ value: UUID) -> Data {
+        var tuple = value.uuid
+        return withUnsafeBytes(of: &tuple) { Data($0) }
+    }
+
+    private enum CallError: Error {
+        case unpinnedPeer
+        case missingPeerDevice
+    }
+}

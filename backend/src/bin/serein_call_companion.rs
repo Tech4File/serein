@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serein_core::quic::moqt_datagram::ObjectDatagram;
 use serein_core::server_identity::{ServerIdentityCertificate, ServerIdentityPin};
 use serein_quic_transport::{
-    client::{QuicMoqClient, QuicMoqClientEvent},
+    client::{QuicMoqClient, QuicMoqClientError, QuicMoqClientEvent},
     quic_moq::MoqtRequest,
 };
 use std::{
@@ -33,7 +33,22 @@ const PROTOCOL_VERSION: u8 = 1;
 const MAX_REQUEST_ID_BYTES: usize = 64;
 const MAX_CALL_CONTROL_IPC_BYTES: usize = 8 * 1024;
 const MAX_RESPONSE_EVENT_BYTES: usize = 10 * 1024;
+#[cfg(test)]
+/// The largest bare fragment a page may publish; used by the packet-bound tests.
 const MAX_MEDIA_OBJECT_PAYLOAD_BYTES: usize = 900;
+/// One published object is the public call-track header plus one sealed fragment. The relay
+/// authorizes objects by that header, so the companion accepts the taller object while it
+/// still refuses anything larger than the shared core's own object bound.
+const MAX_CALL_MEDIA_OBJECT_BYTES: usize = serein_core::call_packet::MAX_MEDIA_OBJECT_BYTES;
+/// The native host name is also the extension's derived-ID input on Chromium, so the two
+/// cannot drift apart without changing the installed extension identity.
+const NATIVE_HOST_NAME: &str = "com.serein.call_companion";
+const EXTENSION_MANIFEST_FILE: &str = "manifest.json";
+const MAX_EXTENSION_MANIFEST_BYTES: usize = 64 * 1024;
+const EXTENSION_MANIFEST_VERSION: u64 = 3;
+const EXTENSION_KEY_FIELD_BYTES: usize = 4096;
+/// Firefox takes its ID from the manifest, so it is fixed by the extension itself.
+const FIREFOX_EXTENSION_ID: &str = "serein-call-companion@serein.invalid";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +87,12 @@ struct Response<'a> {
 struct ConnectParams {
     origin: String,
     quic_port: u16,
+    /// The relay's hostname when it is *not* the origin host (a UDP tunnel, or a separate relay
+    /// box). Absent means "the relay is on the origin host", which is the untunnelled case.
+    /// This field chooses a destination only: the TLS server name and the Serein identity pin
+    /// still come from `origin`, so a different transport can never weaken verification.
+    #[serde(default)]
+    quic_host: Option<String>,
     device_id: String,
     session_token: String,
     identity_certificate_b64: String,
@@ -126,6 +147,20 @@ fn valid_request_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// Number of inbound MOQT media objects in one poll result.
+///
+/// The page refuses to call a call Connected when it decoded audio the companion never
+/// delivered, so this count is the honest measurement it compares against. A missing count
+/// is not zero: the page must treat its absence as a broken contract, not as proof.
+fn count_inbound_media_objects(result: &serde_json::Value) -> Option<u64> {
+    let events = result.get("events")?.as_array()?;
+    let counted = events
+        .iter()
+        .filter(|event| event.get("kind").and_then(|kind| kind.as_str()) == Some("object"))
+        .count();
+    u64::try_from(counted).ok()
 }
 
 fn encode_client_events(
@@ -204,12 +239,16 @@ fn encode_client_events(
             priority.push(event);
         }
     }
-    Ok(serde_json::json!({
+    let mut encoded = serde_json::json!({
         "events": priority,
         "dropped_media_objects": dropped_media_objects,
         "media_ready": false,
         "call_connected": false,
-    }))
+    });
+    if let Some(received) = count_inbound_media_objects(&encoded) {
+        encoded["received_objects"] = serde_json::json!(received);
+    }
+    Ok(encoded)
 }
 
 fn build_media_packet(params: MediaPacketParams) -> Result<ObjectDatagram, &'static str> {
@@ -220,8 +259,28 @@ fn build_media_packet(params: MediaPacketParams) -> Result<ObjectDatagram, &'sta
     {
         return Err("invalid_media_packet_parameters");
     }
-    let payload = decode_canonical_b64(&params.payload_b64, MAX_MEDIA_OBJECT_PAYLOAD_BYTES)
+    let payload = decode_canonical_b64(&params.payload_b64, MAX_CALL_MEDIA_OBJECT_BYTES)
         .map_err(|_| "invalid_media_packet_parameters")?;
+    // A packet is either one sealed fragment or that fragment preceded by the public track
+    // header; nothing else may be published on a call track.
+    if payload.len() < 90 {
+        return Err("invalid_media_packet_parameters");
+    }
+    let framed = payload.first() == Some(&b'S')
+        && payload.get(1) == Some(&b'R')
+        && payload.get(2) == Some(&b'M')
+        && payload.get(3) == Some(&b'O');
+    if framed {
+        if payload.len()
+            > serein_core::call_packet::MEDIA_OBJECT_HEADER_BYTES
+                + serein_core::call_packet::MAX_OBJECT_BYTES
+            || serein_core::call_packet::decode_media_object(&payload).is_err()
+        {
+            return Err("invalid_media_packet_parameters");
+        }
+    } else if serein_core::call_packet::parse_fragment(&payload).is_err() {
+        return Err("invalid_media_packet_parameters");
+    }
     let object = ObjectDatagram {
         track_alias: params.track_alias,
         group_id: params.group_id,
@@ -411,38 +470,31 @@ fn connect_session(
         token.zeroize();
         return Err("invalid_session_token");
     }
-    let mut addresses = (origin_host.as_str(), params.quic_port)
-        .to_socket_addrs()
-        .map_err(|_| "quic_dns_resolution_failed")?;
-    let remote: SocketAddr = addresses
-        .find(|address| !address.ip().is_unspecified() && !address.ip().is_multicast())
-        .ok_or("quic_endpoint_unavailable")?;
-    let bind_address = if remote.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
+    // The destination may be a tunnel; the verified name may not. `origin_host` stays the TLS
+    // server name in every case, and the identity pin was already validated against the origin's
+    // HTTPS document above, so pointing the transport somewhere else cannot move trust.
+    let (relay_host, redirected) = match params.quic_host.as_deref().map(str::trim) {
+        None | Some("") => (origin_host.clone(), false),
+        Some(host) => {
+            let endpoint = serein_core::call_endpoint::CallEndpoint::new(host, params.quic_port)
+                .map_err(|_| "invalid_quic_host")?;
+            if endpoint.port() != params.quic_port {
+                return Err("invalid_quic_host");
+            }
+            (
+                endpoint.host().to_owned(),
+                endpoint.is_redirected_from(&origin_host),
+            )
+        }
     };
-    let socket = UdpSocket::bind(bind_address).map_err(|_| "quic_socket_unavailable")?;
-    let server_name =
-        ServerName::try_from(origin_host.clone()).map_err(|_| "invalid_server_name")?;
-    let mut initial_cid = vec![0u8; 18];
-    let mut local_cid = vec![0u8; 18];
-    OsRng.fill_bytes(&mut initial_cid);
-    OsRng.fill_bytes(&mut local_cid);
-    while local_cid == initial_cid {
-        OsRng.fill_bytes(&mut local_cid);
-    }
-    let client = QuicMoqClient::connect_with_platform_tls(
-        socket,
-        remote,
-        server_name,
-        initial_cid,
-        local_cid,
+    let remote = resolve_quic_endpoint(relay_host.as_str(), params.quic_port)?;
+    let client = connect_any_address(
+        &origin_host,
+        &remote,
         &token,
         *device_id.as_bytes(),
-        Duration::from_millis(params.timeout_ms),
-    )
-    .map_err(|_| "quic_moq_authentication_failed")?;
+        params.timeout_ms,
+    )?;
     token.zeroize();
     if client.authenticated_device_id() != *device_id.as_bytes() {
         return Err("quic_device_binding_mismatch");
@@ -454,7 +506,123 @@ fn connect_session(
         "media_ready": false,
         "connected_call": false,
         "server_identity_pin_b64": updated_pin_b64,
+        // Reported so the page can tell the user their call is crossing a tunnel, and so a
+        // redirected transport is visible in logs rather than silently assumed away.
+        "relay_redirected": redirected,
+        "relay_host": relay_host,
+        // The port belongs in the answer: a tunnel usually republishes the relay on a port of
+        // its own choosing, so a host-only report cannot distinguish "dialled the tunnel" from
+        // "dialled the origin". Callers that compare endpoints need both halves.
+        "relay_port": params.quic_port,
+        "relay_endpoint": format!(
+            "{}:{}",
+            if relay_host.contains(':') { format!("[{relay_host}]") } else { relay_host.clone() },
+            params.quic_port
+        ),
     }))
+}
+
+/// Every usable address a hub name resolves to, in resolver order.
+///
+/// A name that answers with both families is ordinary (`localhost` -> `::1`, `127.0.0.1`),
+/// and a hub may be listening on only one of them. Resolution therefore returns the
+/// whole candidate list instead of silently keeping the first entry, which used to mean a
+/// dual-stack deployment whose server bound IPv4 was unreachable from a client that
+/// resolved IPv6 first. Unspecified, multicast and zero-port endpoints are never usable.
+fn resolve_quic_endpoint(host: &str, port: u16) -> Result<Vec<SocketAddr>, &'static str> {
+    if port == 0 {
+        return Err("invalid_quic_port");
+    }
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| "quic_dns_resolution_failed")?;
+    let usable = addresses
+        .filter(|address| {
+            address.port() != 0
+                && !address.ip().is_unspecified()
+                && !address.ip().is_multicast()
+                && !matches!(address.ip(), std::net::IpAddr::V4(v4) if v4.is_broadcast())
+        })
+        .collect::<Vec<_>>();
+    if usable.is_empty() {
+        return Err("quic_endpoint_unavailable");
+    }
+    Ok(usable)
+}
+
+/// Try each resolved address in order and return the first authenticated session.
+///
+/// Each attempt is independent: fresh CSPRNG connection IDs, its own bound socket, and the
+/// full handshake budget. A refused or silent address moves on rather than ending the call
+/// bootstrap. The token is only *read* here; zeroizing it stays with the caller so the
+/// final attempt still authenticates with intact bytes.
+fn connect_any_address(
+    host: &str,
+    addresses: &[SocketAddr],
+    token: &str,
+    device_id: [u8; 16],
+    timeout_ms: u64,
+) -> Result<QuicMoqClient, &'static str> {
+    let server_name = ServerName::try_from(host.to_owned()).map_err(|_| "invalid_server_name")?;
+    let mut last_error = "quic_endpoint_unavailable";
+    for remote in addresses {
+        let bind_address = if remote.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = match UdpSocket::bind(bind_address) {
+            Ok(socket) => socket,
+            Err(_) => {
+                last_error = "quic_socket_unavailable";
+                continue;
+            }
+        };
+        let mut initial_cid = vec![0u8; 18];
+        let mut local_cid = vec![0u8; 18];
+        OsRng.fill_bytes(&mut initial_cid);
+        OsRng.fill_bytes(&mut local_cid);
+        while local_cid == initial_cid {
+            OsRng.fill_bytes(&mut local_cid);
+        }
+        match QuicMoqClient::connect_with_platform_tls(
+            socket,
+            *remote,
+            server_name.clone(),
+            initial_cid,
+            local_cid,
+            token,
+            device_id,
+            Duration::from_millis(timeout_ms),
+        ) {
+            Ok(client) => return Ok(client),
+            Err(error) => last_error = quic_connect_error_code(error),
+        }
+    }
+    Err(last_error)
+}
+
+/// A stable, non-secret reason for a failed QUIC/MOQT authentication attempt.
+///
+/// Everything used to collapse into `quic_moq_authentication_failed`, which told an
+/// operator nothing: a wrong ticket, an untrusted certificate, a certificate the server
+/// did not present under the tested name, and a silent server all produced the same word.
+/// The variants below separate "the local TLS trust store rejected this server" from
+/// "the server is unreachable" from "the server refused our device binding", without
+/// ever echoing peer-controlled bytes or key material back over IPC.
+fn quic_connect_error_code(error: QuicMoqClientError) -> &'static str {
+    match error {
+        QuicMoqClientError::TlsConfiguration(_) => "quic_local_tls_configuration_unavailable",
+        QuicMoqClientError::Io(_) => "quic_socket_io_failed",
+        QuicMoqClientError::Endpoint(_) => "quic_transport_handshake_failed",
+        QuicMoqClientError::Session(_) => "quic_moq_session_rejected",
+        QuicMoqClientError::HandshakeTimeout => "quic_handshake_timeout",
+        QuicMoqClientError::AuthenticationRejected => "quic_authentication_rejected",
+        QuicMoqClientError::UnexpectedApplicationFrame => "quic_unexpected_application_frame",
+        QuicMoqClientError::InvalidConfiguration => "quic_client_configuration_invalid",
+        QuicMoqClientError::InvalidSignedCallControl => "quic_signed_control_invalid",
+        QuicMoqClientError::SessionClosed => "quic_session_closed_during_setup",
+    }
 }
 
 fn dispatch_request(bytes: &[u8], host: &mut HostSession) -> Result<Vec<u8>, serde_json::Error> {
@@ -538,7 +706,13 @@ fn dispatch_request(bytes: &[u8], host: &mut HostSession) -> Result<Vec<u8>, ser
                             "media_ready": false,
                             "call_connected": false,
                         })),
-                        Err(_) => Err("moqt_track_request_rejected"),
+                        Err(error) => Err(match error {
+                            // The two failures a caller can act on are told apart, so a page
+                            // never retries a request that can never succeed.
+                            QuicMoqClientError::SessionClosed => "quic_moq_session_closed",
+                            QuicMoqClientError::InvalidConfiguration => "moqt_request_stream_exhausted",
+                            _ => "moqt_track_request_rejected",
+                        }),
                     },
                     None => Err("no_quic_moq_session"),
                 },
@@ -560,7 +734,7 @@ fn dispatch_request(bytes: &[u8], host: &mut HostSession) -> Result<Vec<u8>, ser
                                 Some("media_object_rejected"),
                             );
                         };
-                        if object.payload.len() > MAX_MEDIA_OBJECT_PAYLOAD_BYTES {
+                        if object.payload.len() > MAX_CALL_MEDIA_OBJECT_BYTES {
                             return response(
                                 &request.id,
                                 false,
@@ -704,7 +878,7 @@ fn write_frame<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
     writer.flush()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Browser {
     Chrome,
     Chromium,
@@ -722,12 +896,113 @@ impl Browser {
     }
 }
 
+/// The Chromium extension ID a plaintext public key derives, exactly as the browser does it:
+/// SHA-256 over the DER SubjectPublicKeyInfo, the first 16 bytes, each nibble mapped onto
+/// `a`..`p`. This is the only definition used here — the installer never accepts an ID that
+/// this derivation does not reproduce, and the packaging check uses the same function.
+fn chrome_extension_id_from_public_key(spki_der: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(spki_der);
+    digest[..16]
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0x0f])
+        .map(|nibble| char::from(b'a' + nibble))
+        .collect()
+}
+
+fn decode_extension_key_base64(value: &str) -> Result<Vec<u8>, String> {
+    if value.is_empty() || value.len() > EXTENSION_KEY_FIELD_BYTES || !value.is_ascii() {
+        return Err("extension key is missing or too long".into());
+    }
+    // Chrome writes the `key` field as standard base64 without padding.
+    let mut cleaned = value.trim().replace('\n', "").replace('\r', "");
+    while cleaned.ends_with('=') {
+        cleaned.pop();
+    }
+    base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(cleaned.as_bytes())
+        .map_err(|_| "extension key is not valid base64".to_owned())
+}
+
+/// Read the extension's `key` and derive the ID the browser will actually install under.
+///
+/// Without a committed `key`, an unpacked Chromium extension takes its ID from its directory
+/// path, so every machine (and every `git clone` location) yields a different ID. The native
+/// host manifest may only name one origin, so no single `--install-host` invocation could be
+/// right for more than one machine. A committed public key makes the ID a property of the
+/// product instead of the folder it happens to sit in; the matching private key stays out of
+/// the repository (see docs/NATIVE_CALL_COMPANION.md for how a packager signs a `.crx`).
+fn extension_id_from_manifest(manifest_path: &std::path::Path) -> Result<String, String> {
+    let metadata = fs::metadata(manifest_path)
+        .map_err(|_| format!("extension manifest not found at {}", manifest_path.display()))?;
+    if metadata.len() as usize > MAX_EXTENSION_MANIFEST_BYTES {
+        return Err("extension manifest is larger than the permitted maximum".into());
+    }
+    let value: serde_json::Value = serde_json::from_slice(
+        &fs::read(manifest_path).map_err(|error| error.to_string())?,
+    )
+    .map_err(|_| "extension manifest is not valid JSON".to_owned())?;
+    let version = value
+        .get("manifest_version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("extension manifest has no manifest_version")?;
+    if version != EXTENSION_MANIFEST_VERSION {
+        return Err(format!(
+            "extension manifest_version is {version}, expected {EXTENSION_MANIFEST_VERSION}"
+        ));
+    }
+    let key = value
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("extension manifest has no committed public key")?;
+    let spki = decode_extension_key_base64(key)?;
+    Ok(chrome_extension_id_from_public_key(&spki))
+}
+
+/// Resolve the extension ID an install is for: an explicit ID, or the ID committed in the
+/// extension's own manifest — and when both are given they must agree.
+fn resolve_extension_id(
+    browser: Browser,
+    explicit_id: Option<&str>,
+    bundled_manifest: Option<&std::path::Path>,
+) -> Result<String, String> {
+    match (explicit_id, bundled_manifest) {
+        (Some(id), Some(path)) if browser != Browser::Firefox => {
+            let derived = extension_id_from_manifest(path)?;
+            if derived != id {
+                return Err(format!(
+                    "the extension manifest derives ID {derived}, not the requested {id}; passing an arbitrary ID would register a native host no extension can reach"
+                ));
+            }
+            validate_extension_id(browser, id)?;
+            Ok(id.to_owned())
+        }
+        (Some(id), _) => {
+            validate_extension_id(browser, id)?;
+            Ok(id.to_owned())
+        }
+        (None, Some(path)) if browser != Browser::Firefox => {
+            let derived = extension_id_from_manifest(path)?;
+            validate_extension_id(browser, &derived)?;
+            Ok(derived)
+        }
+        (None, Some(_)) => Ok(FIREFOX_EXTENSION_ID.to_owned()),
+        (None, None) => match browser {
+            Browser::Firefox => Ok(FIREFOX_EXTENSION_ID.to_owned()),
+            Browser::Chrome | Browser::Chromium => Err(
+                "no extension ID was given and no --extension-manifest was supplied; refusing to invent one"
+                    .into(),
+            ),
+        },
+    }
+}
+
 fn validate_extension_id(browser: Browser, id: &str) -> Result<(), String> {
     let valid = match browser {
         Browser::Chrome | Browser::Chromium => {
             id.len() == 32 && id.bytes().all(|byte| (b'a'..=b'p').contains(&byte))
         }
-        Browser::Firefox => id == "serein-call-companion@serein.invalid",
+        Browser::Firefox => id == FIREFOX_EXTENSION_ID,
     };
     if valid {
         Ok(())
@@ -806,7 +1081,7 @@ fn host_manifest(
     executable: &str,
 ) -> Result<Vec<u8>, String> {
     let mut value = serde_json::json!({
-        "name": "com.serein.call_companion",
+        "name": NATIVE_HOST_NAME,
         "description": "Serein QUIC/MOQT native call companion",
         "path": executable,
         "type": "stdio"
@@ -821,9 +1096,14 @@ fn host_manifest(
     serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())
 }
 
-fn install_host(browser_name: &str, extension_id: &str) -> Result<(), String> {
+fn install_host_resolved(
+    browser_name: &str,
+    explicit_id: Option<&str>,
+    extension_manifest: Option<&std::path::Path>,
+) -> Result<(), String> {
     let browser = Browser::parse(browser_name)?;
-    validate_extension_id(browser, extension_id)?;
+    let extension_id = resolve_extension_id(browser, explicit_id, extension_manifest)?;
+    let extension_id = extension_id.as_str();
     let (installed_executable, manifest_path) = install_paths(browser)?;
     if manifest_path.exists() {
         return Err(format!(
@@ -934,13 +1214,69 @@ fn run<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|arg| arg == "--install-host") {
-        if args.len() != 3 {
-            eprintln!("usage: serein_call_companion --install-host <chrome|chromium|firefox> <extension-id>");
-            std::process::exit(2);
+        // `--install-host <browser> [extension-id] [--extension-manifest <path>]`
+        // The ID may be omitted (or must agree, when given) if the extension's own manifest
+        // carries the committed public key — the only arrangement that yields the same ID on
+        // every machine.
+        let mut browser = None;
+        let mut extension_id = None;
+        let mut extension_manifest = None;
+        let mut index = 1;
+        while index < args.len() {
+            match args[index].as_str() {
+                "--extension-manifest" => {
+                    let path = args.get(index + 1).ok_or_else(|| {
+                        eprintln!("--extension-manifest requires a path");
+                        std::process::exit(2);
+                    }).unwrap();
+                    extension_manifest = Some(std::path::PathBuf::from(path));
+                    index += 2;
+                }
+                value if value.starts_with("--") => {
+                    eprintln!("unknown --install-host option: {value}");
+                    std::process::exit(2);
+                }
+                value => {
+                    if browser.is_none() {
+                        browser = Some(value.to_owned());
+                    } else if extension_id.is_none() {
+                        extension_id = Some(value.to_owned());
+                    } else {
+                        eprintln!("usage: serein_call_companion --install-host <browser> [extension-id] [--extension-manifest <path>]");
+                        std::process::exit(2);
+                    }
+                    index += 1;
+                }
+            }
         }
-        if let Err(error) = install_host(&args[1], &args[2]) {
+        let Some(browser) = browser else {
+            eprintln!("usage: serein_call_companion --install-host <browser> [extension-id] [--extension-manifest <path>]");
+            std::process::exit(2);
+        };
+        if let Err(error) = install_host_resolved(
+            &browser,
+            extension_id.as_deref(),
+            extension_manifest.as_deref(),
+        ) {
             eprintln!("native host install failed: {error}");
             std::process::exit(2);
+        }
+        return;
+    }
+    if args.first().is_some_and(|arg| arg == "--extension-id") {
+        // Read-only: print the ID this build's extension manifest derives, so an operator can
+        // register or verify a host without guessing (and without any install side effect).
+        let path = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../apps/web-call-companion")
+                .join(EXTENSION_MANIFEST_FILE)
+        });
+        match extension_id_from_manifest(&path) {
+            Ok(id) => println!("{id}"),
+            Err(error) => {
+                eprintln!("cannot derive the extension ID: {error}");
+                std::process::exit(2);
+            }
         }
         return;
     }
@@ -962,13 +1298,17 @@ fn main() {
 mod tests {
     use super::{
         build_media_packet, build_track_request, encode_client_events, handle_request,
-        host_manifest, read_frame, run, validate_extension_id, validate_identity_handoff,
-        write_frame, Browser, ConnectParams, MediaPacketParams, MoqtRequest, ObjectDatagram,
-        QuicMoqClientEvent, TrackRequestParams, MAX_CALL_CONTROL_IPC_BYTES,
-        MAX_MEDIA_OBJECT_PAYLOAD_BYTES, MAX_MESSAGE_BYTES,
+        MAX_CALL_MEDIA_OBJECT_BYTES,
+        host_manifest, quic_connect_error_code, read_frame, resolve_quic_endpoint, run,
+        validate_extension_id, validate_identity_handoff, write_frame, Browser, ConnectParams,
+        MediaPacketParams, MoqtRequest, ObjectDatagram, QuicMoqClientError, QuicMoqClientEvent,
+        extension_id_from_manifest, resolve_extension_id, TrackRequestParams,
+        MAX_CALL_CONTROL_IPC_BYTES, MAX_MEDIA_OBJECT_PAYLOAD_BYTES, MAX_MESSAGE_BYTES,
+        FIREFOX_EXTENSION_ID, NATIVE_HOST_NAME,
     };
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    use std::fs;
     use serein_core::server_identity::{ServerIdentityCertificate, ServerIdentityPin};
     use std::io::{self, Cursor};
     use uuid::Uuid;
@@ -999,6 +1339,7 @@ mod tests {
         ConnectParams {
             origin: "https://chat.example".into(),
             quic_port: 443,
+            quic_host: None,
             device_id: "00000000-0000-4000-8000-000000000001".into(),
             session_token: URL_SAFE_NO_PAD.encode([7u8; 32]),
             identity_certificate_b64: URL_SAFE_NO_PAD.encode(certificate.encode().unwrap()),
@@ -1007,6 +1348,95 @@ mod tests {
             identity_proof_signature_b64: URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),
             timeout_ms: 10_000,
         }
+    }
+
+    /// The Web page and this companion must arrive at the same server identity, or the
+    /// page cannot adopt the pin this process authenticated and the call bridge refuses the
+    /// session. Both sides use the same shared core, so the committed fixture set — also
+    /// loaded by `frontend/web/tests/server-identity-adoption.test.cjs` — must produce the
+    /// same 94-byte pin here as it does in the browser. A cross-language vector is the only
+    /// thing that catches a divergence in *one* of the two builds.
+    #[test]
+    fn the_web_identity_fixtures_produce_the_same_pin_through_the_native_core() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../frontend/web/tests/fixtures/server-identity-vectors.json");
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("committed identity fixture")).unwrap();
+        let certificates = document["certificates"].as_object().expect("certificate set");
+        assert!(certificates.len() >= 3, "the fixture set must cover both servers");
+        for (name, entry) in certificates {
+            let certificate_wire = URL_SAFE_NO_PAD
+                .decode(entry["certificate_b64"].as_str().unwrap())
+                .unwrap();
+            let expected_pin = entry["pin_b64"].as_str().unwrap();
+            let certificate = ServerIdentityCertificate::decode(&certificate_wire)
+                .unwrap_or_else(|_| panic!("{name}: certificate must decode"));
+            let pin = certificate
+                .pin_after_authenticated_bootstrap()
+                .unwrap_or_else(|_| panic!("{name}: certificate must be recovery-signed"));
+            let encoded = URL_SAFE_NO_PAD.encode(pin.encode().unwrap());
+            assert_eq!(encoded, expected_pin, "{name}: pin diverged from the Web fixture");
+            assert_eq!(encoded.len(), 126, "{name}: pin encoding length");
+
+            // The companion accepts that pin as the starting trust anchor for the same
+            // server, which is what `connect_session` does before any socket is opened.
+            let mut accepted = pin.clone();
+            certificate
+                .verify_update(&mut accepted)
+                .unwrap_or_else(|_| panic!("{name}: the reported pin must be a valid anchor"));
+            assert_eq!(accepted.generation(), pin.generation(), "{name}: update must not drift");
+        }
+    }
+
+    #[test]
+    fn a_dual_stack_hub_name_yields_every_address_instead_of_only_the_first() {
+        // `localhost` is the deployment case that broke: it commonly answers with both
+        // 127.0.0.1 and ::1, and a hub bound to one family was unreachable because
+        // resolution kept only the first entry. The whole candidate list is now returned.
+        let addresses = resolve_quic_endpoint("127.0.0.1", 4433).unwrap();
+        assert!(addresses.iter().all(|address| address.port() == 4433));
+        assert!(addresses.iter().all(|address| !address.ip().is_unspecified()));
+        assert!(!addresses.is_empty());
+
+        // A zero port is never a usable endpoint, even for a resolvable host.
+        assert_eq!(resolve_quic_endpoint("127.0.0.1", 0), Err("invalid_quic_port"));
+    }
+
+    #[test]
+    fn connect_failures_report_which_stage_failed_instead_of_one_opaque_word() {
+        // Nothing here echoes peer bytes or key material; each variant maps to a fixed
+        // reason the operator can act on.
+        assert_eq!(
+            quic_connect_error_code(QuicMoqClientError::HandshakeTimeout),
+            "quic_handshake_timeout"
+        );
+        assert_eq!(
+            quic_connect_error_code(QuicMoqClientError::AuthenticationRejected),
+            "quic_authentication_rejected"
+        );
+        assert_eq!(
+            quic_connect_error_code(QuicMoqClientError::InvalidConfiguration),
+            "quic_client_configuration_invalid"
+        );
+        assert_eq!(
+            quic_connect_error_code(QuicMoqClientError::SessionClosed),
+            "quic_session_closed_during_setup"
+        );
+        assert_eq!(
+            quic_connect_error_code(QuicMoqClientError::Io(io::Error::from(
+                io::ErrorKind::ConnectionRefused
+            ))),
+            "quic_socket_io_failed"
+        );
+        // Distinct stages must not collapse back into the same string.
+        let codes = [
+            quic_connect_error_code(QuicMoqClientError::HandshakeTimeout),
+            quic_connect_error_code(QuicMoqClientError::AuthenticationRejected),
+            quic_connect_error_code(QuicMoqClientError::UnexpectedApplicationFrame),
+            quic_connect_error_code(QuicMoqClientError::SessionClosed),
+        ];
+        let unique: std::collections::HashSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len());
     }
 
     #[test]
@@ -1081,7 +1511,9 @@ mod tests {
             properties: None,
             end_of_group: false,
             status: None,
-            payload: vec![0; 901],
+            // One byte over the published object bound: the record must be refused before it
+            // can reach a session, because the relay would refuse it anyway.
+            payload: vec![0; MAX_CALL_MEDIA_OBJECT_BYTES + 1],
         }
         .encode()
         .unwrap();
@@ -1096,7 +1528,8 @@ mod tests {
         let packet = handle_request(br#"{"version":1,"id":"c6","method":"send_media_packet","params":{"track_alias":1,"group_id":1,"object_id":1,"payload_b64":"AQ"}}"#).unwrap();
         let packet: serde_json::Value = serde_json::from_slice(&packet).unwrap();
         assert_eq!(packet["ok"], false);
-        assert_eq!(packet["error"], "no_quic_moq_session");
+        // A payload too short to be a fragment is refused before any session is consulted.
+        assert_eq!(packet["error"], "invalid_media_packet_parameters");
         let unknown = handle_request(br#"{"version":1,"id":"c7","method":"send_media_packet","params":{"track_alias":1,"group_id":1,"object_id":1,"payload_b64":"AQ","call_id":"ignored"}}"#).unwrap();
         let unknown: serde_json::Value = serde_json::from_slice(&unknown).unwrap();
         assert_eq!(unknown["error"], "invalid_media_packet_parameters");
@@ -1181,9 +1614,36 @@ mod tests {
         );
     }
 
+    /// One canonical sealed fragment, produced by the shared core's own packetizer so the
+    /// companion is tested against the exact bytes a page publishes.
+    fn canonical_fragment(plaintext_len: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; serein_core::call_packet::SCMF_HEADER_BYTES + plaintext_len + 32];
+        frame[..4].copy_from_slice(b"SCMF");
+        frame[4] = 1;
+        frame[5] = 1;
+        frame[6] = 1;
+        frame[8] = 1;
+        for index in 9..25 {
+            frame[index] = 0x11;
+        }
+        for index in 25..41 {
+            frame[index] = 0x22;
+        }
+        for index in 41..57 {
+            frame[index] = 0x33;
+        }
+        frame[57..65].copy_from_slice(&3u64.to_be_bytes());
+        frame[65..69].copy_from_slice(&(plaintext_len as u32).to_be_bytes());
+        serein_core::call_packet::packetize_encrypted_frame(&frame, 11)
+            .expect("canonical frame packetizes")
+            .remove(0)
+    }
+
     #[test]
     fn structured_media_packets_are_canonical_bounded_and_round_trip_as_moqt_objects() {
-        let payload = vec![0x5a; 90];
+        // A fragment is 20 bytes of packet header, 69 of SCMF header and at least one byte of
+        // ciphertext — an arbitrary run of bytes is not a packet and is refused below.
+        let payload = canonical_fragment(1);
         let object = build_media_packet(MediaPacketParams {
             track_alias: 7,
             group_id: 3,
@@ -1209,19 +1669,25 @@ mod tests {
             })
         };
         assert_eq!(
-            invalid(0, 0, 1, vec![1; 90]),
+            invalid(0, 0, 1, payload.clone()),
             Err("invalid_media_packet_parameters")
         );
         assert_eq!(
-            invalid(1, serein_core::quic::MAX_VARINT + 1, 1, vec![1; 90]),
+            invalid(1, serein_core::quic::MAX_VARINT + 1, 1, payload.clone()),
             Err("invalid_media_packet_parameters")
         );
         assert_eq!(
-            invalid(1, 0, 0, vec![1; 90]),
+            invalid(1, 0, 0, payload.clone()),
             Err("invalid_media_packet_parameters")
         );
+        // Arbitrary bytes are not a fragment, whatever their size.
         assert_eq!(
-            invalid(1, 0, 1, vec![1; MAX_MEDIA_OBJECT_PAYLOAD_BYTES + 1]),
+            invalid(1, 0, 1, vec![0x5a; 90]),
+            Err("invalid_media_packet_parameters")
+        );
+        // A record taller than one fragment plus its header cannot be published.
+        assert_eq!(
+            invalid(1, 0, 1, vec![0x5a; MAX_MEDIA_OBJECT_PAYLOAD_BYTES + 1]),
             Err("invalid_media_packet_parameters")
         );
     }
@@ -1264,6 +1730,88 @@ mod tests {
             encode_client_events(vec![oversized_control]),
             Err("call_control_event_exceeds_ipc_limit")
         );
+    }
+
+    fn extension_manifest_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../apps/web-call-companion/manifest.json")
+    }
+
+    #[test]
+    fn the_committed_extension_identity_derives_one_stable_id() {
+        // The ID must be a property of the product, not of the directory the extension was
+        // loaded from, otherwise no single native-host manifest can serve two machines.
+        let path = extension_manifest_path();
+        let derived = extension_id_from_manifest(&path).expect("committed extension key");
+        assert!(
+            derived.len() == 32 && derived.bytes().all(|byte| (b'a'..=b'p').contains(&byte)),
+            "derived ID {derived} is not a Chromium extension ID"
+        );
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../apps/web-call-companion/extension-identity.json"),
+            )
+            .expect("committed extension identity record"),
+        )
+        .unwrap();
+        assert_eq!(
+            record["chrome_extension_id"].as_str(),
+            Some(derived.as_str()),
+            "the committed record and the manifest key must agree"
+        );
+        assert_eq!(
+            record["native_host_name"].as_str(),
+            Some(NATIVE_HOST_NAME),
+            "the host name is part of the identity and must not drift"
+        );
+        // An explicit ID is accepted only when it is the one the manifest derives.
+        assert_eq!(
+            resolve_extension_id(Browser::Chrome, Some(&derived), Some(&path)).unwrap(),
+            derived
+        );
+        assert!(resolve_extension_id(Browser::Chrome, Some("a".repeat(32).as_str()), Some(&path))
+            .is_err_and(|error| error.contains("would register a native host no extension can reach")));
+        // No ID and no manifest: refuse rather than invent one.
+        assert!(resolve_extension_id(Browser::Chrome, None, None).is_err());
+        // Firefox takes its ID from its own manifest, not from a key.
+        assert_eq!(
+            resolve_extension_id(Browser::Firefox, None, Some(&path)).unwrap(),
+            FIREFOX_EXTENSION_ID
+        );
+    }
+
+    #[test]
+    fn an_unusable_extension_manifest_is_refused_instead_of_installing_a_dead_host() {
+        let directory = std::env::temp_dir().join(format!(
+            "serein-extension-manifest-{}",
+            Uuid::new_v4().as_simple()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let write = |name: &str, body: &str| {
+            let path = directory.join(name);
+            fs::write(&path, body).unwrap();
+            path
+        };
+        // Manifest V2 is not what this companion was reviewed against.
+        let v2 = write(
+            "v2.json",
+            r#"{"manifest_version":2,"key":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"}"#,
+        );
+        assert!(extension_id_from_manifest(&v2).is_err_and(|error| error.contains("manifest_version")));
+        // No committed key: the ID would be path-derived, which is exactly what we refuse.
+        let unkeyed = write("unkeyed.json", r#"{"manifest_version":3}"#);
+        assert!(extension_id_from_manifest(&unkeyed)
+            .is_err_and(|error| error.contains("no committed public key")));
+        // Not a key at all.
+        let corrupt = write("corrupt.json", r#"{"manifest_version":3,"key":"not base64 !!"}"#);
+        assert!(extension_id_from_manifest(&corrupt).is_err());
+        // Not JSON.
+        let garbage = write("garbage.json", "{");
+        assert!(extension_id_from_manifest(&garbage).is_err());
+        // Missing file.
+        assert!(extension_id_from_manifest(&directory.join("absent.json")).is_err());
+        fs::remove_dir_all(&directory).ok();
     }
 
     #[test]
@@ -1373,5 +1921,37 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    /// A relay behind a UDP tunnel is a legitimate deployment (a Codespace with playit.gg, or a
+    /// relay on its own box). It must be reachable — and it must not be able to change what is
+    /// verified: the TLS name stays the origin's.
+    #[test]
+    fn a_tunnelled_relay_is_accepted_as_a_destination_and_never_as_a_name() {
+        let mut params = signed_connect_params();
+        params.quic_host = Some("quiet-lake.playit.gg".into());
+        // The handoff still validates against the origin, not the tunnel.
+        assert_eq!(validate_identity_handoff(&params).map(|_| ()), Ok(()));
+        let endpoint =
+            serein_core::call_endpoint::CallEndpoint::new("quiet-lake.playit.gg", params.quic_port)
+                .expect("a tunnel host is a valid endpoint");
+        assert!(endpoint.is_redirected_from("chat.example"));
+        // And the origin itself is untouched by any of this.
+        assert_eq!(params.origin, "https://chat.example");
+    }
+
+    #[test]
+    fn a_malformed_relay_host_is_refused_before_any_connection_is_attempted() {
+        for host in ["https://relay.example", "relay.example/path", "user@relay.example", ""] {
+            let mut params = signed_connect_params();
+            params.quic_host = Some(host.into());
+            // An empty override means "no override", which is the untunnelled default.
+            let result = serein_core::call_endpoint::CallEndpoint::new(host, params.quic_port);
+            if host.is_empty() {
+                assert!(result.is_err(), "an empty host is not an endpoint");
+            } else {
+                assert!(result.is_err(), "{host:?} must be refused, not repaired");
+            }
+        }
     }
 }

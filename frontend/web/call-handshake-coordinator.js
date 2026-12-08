@@ -23,10 +23,12 @@
   function wipe(...values) { for (const value of values) if (value instanceof Uint8Array) value.fill(0); }
 
   function createCallHandshakeCoordinator({ core, deviceCrypto, callId, membershipEpoch, relayNonce,
-    mediaMode, initiator, localDeviceId, peerDeviceId, localSigningKeyPair,
+    mediaMode, initiator, localDeviceId, peerDeviceId, mediaProfile, localSigningKeyPair,
     peerSigningPublicJwk, sendControl }) {
     if (!core || !deviceCrypto || typeof sendControl !== 'function') throw new TypeError('Shared core, device crypto, and QUIC/MOQT control sender are required.');
     if (!Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1 || ![1, 2].includes(mediaMode)) throw new RangeError('Call epoch or media mode is invalid.');
+    if (!Number.isInteger(mediaProfile) || mediaProfile < 1 || mediaProfile > 65535)
+      throw new TypeError('A negotiated call media profile is required.');
     if (typeof initiator !== 'boolean' || !localSigningKeyPair?.privateKey || !localSigningKeyPair?.publicJwk || !peerSigningPublicJwk)
       throw new TypeError('Endpoint role and pinned local/peer signing identities are required.');
     const call = uuidBytes(callId, 'Call ID'), local = uuidBytes(localDeviceId, 'Local device ID'), peer = uuidBytes(peerDeviceId, 'Peer device ID');
@@ -46,7 +48,7 @@
       if (transcript) return transcript;
       if (!localLayer1 || !localLayer2 || !peerLayer1 || !peerLayer2) throw new Error('Both endpoint key shares are required.');
       transcript = await core.createCallHandshakeTranscript({
-        callId: call, membershipEpoch, relayNonce: nonce, mediaProfile: 1,
+        callId: call, membershipEpoch, relayNonce: nonce, mediaProfile,
         initiatorDeviceId: initiator ? local : peer,
         initiatorLayer1Public: initiator ? localLayer1 : peerLayer1,
         initiatorLayer2Public: initiator ? localLayer2 : peerLayer2,

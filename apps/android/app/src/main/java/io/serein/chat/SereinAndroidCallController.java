@@ -55,6 +55,15 @@ final class SereinAndroidCallController implements AutoCloseable {
     private SereinCallHandshakeCoordinator handshake;
     private SereinCoreNative.CallLifecycle callLifecycle;
     private volatile SereinAndroidCallMediaController mediaController;
+    /** Negotiated call audio profile bound into the handshake transcript. */
+    private volatile int activeMediaProfile = SereinCallAudioProfile.OPUS;
+    /** Confirmed media handles survive a reconnect; only the transport is replaced. */
+    private SereinCoreNative.CallMediaHandle outboundAudioHandle;
+    private SereinCoreNative.CallMediaHandle inboundAudioHandle;
+    /** Single bounded reconnect owner; null outside a reconnect window. */
+    private volatile SereinCallReconnectWindow reconnectWindow;
+    private final java.util.concurrent.ScheduledExecutorService reconnectScheduler =
+            Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "serein-android-call-reconnect"));
 
     SereinAndroidCallController(Context context, SereinApi api, SereinChatEngine engine, Listener listener) {
         if (context == null || api == null || engine == null || listener == null) throw new IllegalArgumentException("Android call controller dependencies are required.");
@@ -135,6 +144,9 @@ final class SereinAndroidCallController implements AutoCloseable {
         return submit(() -> { requireReady(); control.leaveCall(callId, epoch, remoteDeviceId); clearCallState(callId); return null; });
     }
 
+    /** Fail-closed local media/key teardown when a signed hub end cannot be delivered. */
+    void stopActiveCallLocally() { clearCallState(null); }
+
     /** Start only after authenticated two-layer setup and an explicit OS microphone grant. */
     void startConfirmedAudio() {
         synchronized (callLock) {
@@ -143,15 +155,12 @@ final class SereinAndroidCallController implements AutoCloseable {
                 throw new IllegalStateException("Authenticated audio media is not ready for this call.");
             SereinCallNativeTransport currentTransport = requireTransport();
             UUID localDevice = UUID.fromString(engine.localDeviceId());
-            SereinCoreNative.CallMediaHandle outbound = handshake.localOutboundMediaSession(1);
-            SereinCoreNative.CallMediaHandle inbound = handshake.localInboundMediaSession(1);
-            mediaController = new SereinAndroidCallMediaController(context, currentTransport, outbound, inbound,
-                    activeCallId, localDevice, activePeerDeviceId, activeMembershipEpoch, callLifecycle,
-                    new SereinAndroidCallMediaController.Listener() {
-                        @Override public void onStatus(String message) { main.post(() -> listener.onMediaStatus(message)); }
-                        @Override public void onFailure(String message) { failCurrentMedia(message); }
-                        @Override public void onTransportClosed(String message) { failCurrentMedia(message); }
-                    });
+            outboundAudioHandle = handshake.localOutboundMediaSession(1);
+            inboundAudioHandle = handshake.localInboundMediaSession(1);
+            mediaController = new SereinAndroidCallMediaController(context, currentTransport,
+                    outboundAudioHandle, inboundAudioHandle,
+                    activeCallId, localDevice, activePeerDeviceId, activeMembershipEpoch, activeMediaProfile,
+                    callLifecycle, mediaListener(false), false);
             try { mediaController.start(); }
             catch (RuntimeException failure) {
                 UUID failedCall = activeCallId;
@@ -159,6 +168,159 @@ final class SereinAndroidCallController implements AutoCloseable {
                 throw failure;
             }
         }
+    }
+
+    /**
+     * One listener for both the original and the resuming media leg. Loss is routed to
+     * the reconnect window; only a verified proof plus reattached audio resumes the call.
+     */
+    private SereinAndroidCallMediaController.Listener mediaListener(boolean resuming) {
+        return new SereinAndroidCallMediaController.Listener() {
+            @Override public void onStatus(String message) { main.post(() -> listener.onMediaStatus(message)); }
+            @Override public void onFailure(String message) {
+                if (resuming) { failReconnect("audio could not be reattached after reconnect: " + message); return; }
+                failCurrentMedia(message);
+            }
+            @Override public void onTransportClosed(String reason) { handleCallTransportLoss(reason); }
+            @Override public void onReconnectMediaReady() { resumeAfterReconnect(); }
+        };
+    }
+
+    /** The rejoin proof sender for the current (re-established) control channel. */
+    private SereinCallRejoinDriver.ProofSender rejoinProofSender() {
+        return body -> {
+            SereinCallSessionControl activeControl = control;
+            UUID call = activeCallId;
+            String peer = activePeerDeviceId == null ? null : activePeerDeviceId.toString();
+            if (activeControl == null || call == null || peer == null)
+                throw new IllegalStateException("Call control is not available for a reconnect proof.");
+            activeControl.sendRejoinProof(call, activeMembershipEpoch, peer, body);
+        };
+    }
+
+    /**
+     * An authenticated call transport died. Inside Connected this opens the bounded
+     * reconnect window: capture stops immediately, every gate is cleared by the shared
+     * core, and a replacement QUIC/MOQT session is established before any key is claimed.
+     */
+    private void handleCallTransportLoss(String reason) {
+        SereinCallReconnectWindow opened = openReconnectWindow(reason);
+        if (opened != null) connectWorker.execute(() -> rebuildTransportForReconnect(opened));
+    }
+
+    /** Open the bounded window once; returns null when the loss is not resumable. */
+    private SereinCallReconnectWindow openReconnectWindow(String reason) {
+        SereinCoreNative.CallLifecycle lifecycle = callLifecycle;
+        synchronized (callLock) {
+            if (closed.get() || reconnectWindow != null) return null; // an open window owns recovery
+            if (lifecycle == null || outboundAudioHandle == null || inboundAudioHandle == null) {
+                failCurrentMedia("Authenticated call transport closed before media readiness: " + reason);
+                return null;
+            }
+            SereinCallReconnectWindow fresh = new SereinCallReconnectWindow(lifecycle, reconnectListener(), reconnectScheduler);
+            if (!fresh.onTransportLost(rejoinProofSender())) {
+                fresh.close();
+                failCurrentMedia("Authenticated call transport closed before media readiness: " + reason);
+                return null;
+            }
+            reconnectWindow = fresh;
+            SereinAndroidCallMediaController audio = mediaController;
+            mediaController = null;
+            // Capture stops immediately; the confirmed keys and media handles survive.
+            if (audio != null) audio.closeWithoutEndingCall();
+            return fresh;
+        }
+    }
+
+    private SereinCallReconnectWindow.Listener reconnectListener() {
+        return new SereinCallReconnectWindow.Listener() {
+            @Override public void onReconnectStatus(String message) { main.post(() -> listener.onMediaStatus(message)); }
+            @Override public void onReconnectVerified() {
+                main.post(() -> listener.onMediaStatus("RECONNECT VERIFIED · REATTACHING ENCRYPTED AUDIO: "
+                        + "the peer proved the same two call key layers. The call is still not Connected until "
+                        + "encrypted audio flows in both directions again."));
+            }
+            @Override public void onReconnectExpired(String reason) {
+                main.post(() -> listener.onMediaStatus("RECONNECT FAILED · CALL ENDED: " + reason
+                        + " No audio is flowing and the call is not shown as connected."));
+                endAfterReconnectFailure();
+            }
+        };
+    }
+
+    /** Replace only the transport; the confirmed keys, handles and call identity stay. */
+    private void rebuildTransportForReconnect(SereinCallReconnectWindow window) {
+        SereinCallNativeTransport previousTransport;
+        SereinCallSessionControl previousControl;
+        SereinCallControlConsumer previousConsumer;
+        synchronized (callLock) {
+            previousTransport = transport; previousControl = control; previousConsumer = consumer;
+            transport = null; control = null; consumer = null;
+        }
+        if (previousConsumer != null) previousConsumer.close();
+        if (previousControl != null) previousControl.close();
+        if (previousTransport != null) previousTransport.close();
+        SereinCallNativeTransport replacement = null;
+        try {
+            if (closed.get()) throw new IllegalStateException("Call controller closed during reconnect.");
+            replacement = SereinCallNativeTransport.connect(context, api, engine.localDeviceId())
+                    .get(30, TimeUnit.SECONDS);
+            SereinCallSessionControl newControl = new SereinCallSessionControl(engine.callSigningKeyPair(),
+                    engine.localDeviceId(), replacement);
+            SereinCallControlConsumer newConsumer = new SereinCallControlConsumer(
+                    UUID.fromString(engine.localDeviceId()), engine.callIdentityResolver());
+            synchronized (callLock) {
+                if (closed.get() || window != reconnectWindow) {
+                    newConsumer.close(); newControl.close(); replacement.close();
+                    return;
+                }
+                transport = replacement; control = newControl; consumer = newConsumer;
+            }
+            replacement = null;
+            if (!window.transportReady(outboundAudioHandle, inboundAudioHandle))
+                throw new IllegalStateException("The reconnect proof could not be relayed over the new session.");
+            startReconnectAudio();
+            pollWorker.execute(this::pollLoop);
+        } catch (Exception failure) {
+            if (replacement != null) replacement.close();
+            window.fail("the authenticated session could not be re-established: " + safeMessage(failure));
+        }
+    }
+
+    /** Reattach audio to the replacement session; the call resumes only when it is ready. */
+    private void startReconnectAudio() {
+        synchronized (callLock) {
+            if (closed.get() || mediaController != null || transport == null) return;
+            mediaController = new SereinAndroidCallMediaController(context, requireTransport(),
+                    outboundAudioHandle, inboundAudioHandle, activeCallId,
+                    UUID.fromString(engine.localDeviceId()), activePeerDeviceId, activeMembershipEpoch,
+                    activeMediaProfile, callLifecycle, mediaListener(true), true);
+            try { mediaController.start(); }
+            catch (RuntimeException failure) { failReconnect("audio could not be reattached after reconnect: " + safeMessage(failure)); }
+        }
+    }
+
+    /** Encrypted audio flows both ways again: only now may the call be Connected. */
+    private void resumeAfterReconnect() {
+        SereinCallReconnectWindow window = reconnectWindow;
+        if (window == null) return;
+        if (!window.completeResume()) return;
+        synchronized (callLock) { reconnectWindow = null; }
+        main.post(() -> listener.onMediaStatus("RECONNECTED · ENCRYPTED AUDIO BOTH WAYS: both endpoints proved the same "
+                + "call key layers and encrypted audio is flowing again over the re-established QUIC/MOQT session."));
+    }
+
+    private void failReconnect(String reason) {
+        SereinCallReconnectWindow window = reconnectWindow;
+        if (window != null) window.fail(reason);
+    }
+
+    private void endAfterReconnectFailure() {
+        SereinCoreNative.CallLifecycle lifecycle;
+        synchronized (callLock) { reconnectWindow = null; lifecycle = callLifecycle; }
+        // End reason 8 is the shared core's "reconnect window expired" reason.
+        if (lifecycle != null) { try { lifecycle.end(8); } catch (RuntimeException ignored) { } }
+        clearCallState(null);
     }
 
     void setMuted(boolean muted) {
@@ -193,6 +355,9 @@ final class SereinAndroidCallController implements AutoCloseable {
                     main.post(() -> { if (!closed.get()) listener.onHubEvent(event); });
                 }
             } catch (Exception failure) {
+                // The reconnect window owns recovery: the poll loop stops and a fresh
+                // loop starts once the replacement transport is authenticated.
+                if (reconnectWindow != null) return;
                 if (!closed.get()) reportFailure(unwrap(failure));
                 close();
                 return;
@@ -203,6 +368,22 @@ final class SereinAndroidCallController implements AutoCloseable {
     private void processSetupEvent(JSONObject event) throws Exception {
         String kind = event.optString("kind", "");
         UUID eventCallId = UUID.fromString(event.getString("call_id"));
+        if ("security_ended".equals(kind)) {
+            // The hub destroyed the room because a security violation could not be
+            // contained. Continuing would keep media in a room the server no longer
+            // hosts, so the local session is torn down instead of ignored.
+            failEndpointSetup(eventCallId.toString(), "The hub ended this call for security reasons; start a new call with fresh keys.");
+            return;
+        }
+        if ("seat_taken".equals(kind)) {
+            // Another device of this account holds the seat. Only the winning device
+            // may proceed; this session must not keep a second seat alive.
+            String winner = event.optString("sender_device_id", "");
+            String local = engine == null ? "" : engine.localDeviceId();
+            if (!winner.isEmpty() && !winner.equals(local))
+                failEndpointSetup(eventCallId.toString(), "This call's seat was claimed by another of your devices.");
+            return;
+        }
         if ("participant_connecting".equals(kind)) {
             synchronized (callLock) {
                 if (activeCallId == null || !activeCallId.equals(eventCallId) || handshake != null) return;
@@ -230,6 +411,16 @@ final class SereinAndroidCallController implements AutoCloseable {
             if (currentConsumer == null) return;
             SereinCallControlConsumer.VerifiedControl verified = currentConsumer.consume(event);
             if (verified == null) return;
+            if (verified.kind == SereinCallRejoinDriver.KIND_REJOIN_PROOF) {
+                // Reconnect proof: only meaningful inside this call's bounded window.
+                SereinCallReconnectWindow window = reconnectWindow;
+                byte[] payload = verified.payload;
+                try {
+                    if (window == null || !window.handlePeerProof(payload))
+                        throw new IllegalStateException("Reconnect proof arrived outside a bounded reconnect window.");
+                } finally { Arrays.fill(payload, (byte) 0); }
+                return;
+            }
             boolean queued = false;
             synchronized (callLock) {
                 if (activeCallId == null || !activeCallId.equals(verified.callId)) { Arrays.fill(verified.payload, (byte) 0); return; }
@@ -280,8 +471,11 @@ final class SereinAndroidCallController implements AutoCloseable {
         byte[] localPublic = SereinDeviceCrypto.signingPublicSec1(engine.callSigningKeyPair());
         byte[] peerPublic = SereinDeviceCrypto.signingPublicSec1(pinned.signingPublicJwk);
         try {
+            activeMediaProfile = SereinCallAudioProfile.negotiate(
+                    engine.localPlatform(), engine.peerPlatform(peerDevice.toString()));
             handshake = new SereinCallHandshakeCoordinator(activeCallId, localDevice, peerDevice,
-                    event.getLong("membership_epoch"), activeMediaMode, callerDevice.equals(localDevice),
+                    event.getLong("membership_epoch"), activeMediaMode, activeMediaProfile,
+                    callerDevice.equals(localDevice),
                     relayNonce, localPublic, engine.callSigningKeyPair().getPrivate(), peerPublic);
             byte[] firstShare = handshake.start();
             try { requireTransport().sendCallControl(firstShare); }
@@ -437,6 +631,9 @@ final class SereinAndroidCallController implements AutoCloseable {
     }
     @Override public void close() {
         if (!closed.compareAndSet(false, true)) return;
+        SereinCallReconnectWindow window = reconnectWindow; reconnectWindow = null;
+        if (window != null) window.close();
+        reconnectScheduler.shutdownNow();
         clearCallState(null);
         SereinCallControlConsumer currentConsumer = consumer; consumer = null;
         if (currentConsumer != null) currentConsumer.close();

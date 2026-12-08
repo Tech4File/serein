@@ -172,6 +172,7 @@ test('web adapter builds a fresh identity-verified QUIC session handoff from a o
   const transport = harness.transportApi.create({ timeoutMs: 1000 });
   harness.listeners.get('message')({ source: harness.fakeWindow, origin: 'https://chat.example.test', data: { type: 'serein-call-companion-response-v1', event: 'ready' } });
   let issuedAt = '', identityOrigin = '';
+  const adopted = [];
   const session = transport.connectFromWebSession({
     serverOrigin: 'https://api.example.test',
     deviceId: '123e4567-e89b-42d3-a456-426614174000',
@@ -179,10 +180,13 @@ test('web adapter builds a fresh identity-verified QUIC session handoff from a o
       issuedAt = `${path}:${options.method}:${options.body}`;
       return { ticket: 'A'.repeat(43), expires_in_seconds: 30, quic_port: 8443, device_id: '123e4567-e89b-42d3-a456-426614174000' };
     },
-    identityProvider: { createNativeCallIdentityHandoff: async origin => {
-      identityOrigin = origin;
-      return { certificateB64: 'Y2VydA', pinB64: 'cGlu', proofChallengeB64: 'Y2hhbGxlbmdl', proofSignatureB64: 'c2ln' };
-    } },
+    identityProvider: {
+      createNativeCallIdentityHandoff: async origin => {
+        identityOrigin = origin;
+        return { certificateB64: 'Y2VydA', pinB64: 'cGlu', proofChallengeB64: 'Y2hhbGxlbmdl', proofSignatureB64: 'c2ln' };
+      },
+      adoptVerifiedPin: async (origin, evidence) => { adopted.push([origin, evidence]); return { adopted: true }; },
+    },
   });
   await new Promise(resolve => setImmediate(resolve));
   const request = harness.sent.find(item => item.data.method === 'connect').data;
@@ -195,23 +199,146 @@ test('web adapter builds a fresh identity-verified QUIC session handoff from a o
   assert.equal(request.params.identity_pin_b64, 'cGlu');
   assert.equal(request.params.identity_proof_challenge_b64, 'Y2hhbGxlbmdl');
   assert.equal(request.params.identity_proof_signature_b64, 'c2ln');
+  const reportedPin = 'A'.repeat(126);
+  dispatchResponse(harness, request.id, {
+    quic_moq_session_ready: true, connected_call: false, media_ready: false, server_identity_pin_b64: reportedPin,
+  });
+  const connected = await session;
+  assert.equal(connected.connected_call, false);
+  assert.equal(connected.server_identity_pin_b64, reportedPin, 'the companion-accepted pin is returned, never invented');
+  // The adapter runs inside a vm realm, so structural comparison is intentional here.
+  assert.deepEqual(JSON.parse(JSON.stringify(adopted)), [['https://api.example.test', { certificateB64: 'Y2VydA', pinB64: reportedPin }]],
+    'the page adopts the pin the companion actually authenticated through its single pin owner');
+  transport.dispose();
+});
+
+test('a tunnel-published relay is forwarded as a destination and never allowed to change the verified origin', async () => {
+  const harness = loadAdapter();
+  const transport = harness.transportApi.create({ timeoutMs: 1000 });
+  harness.listeners.get('message')({ source: harness.fakeWindow, origin: 'https://chat.example.test', data: { type: 'serein-call-companion-response-v1', event: 'ready' } });
+  let identityOrigin = '';
+  const session = transport.connectFromWebSession({
+    serverOrigin: 'https://api.example.test',
+    deviceId: '123e4567-e89b-42d3-a456-426614174000',
+    apiRequest: async () => ({
+      ticket: 'A'.repeat(43), expires_in_seconds: 30, quic_port: 41234,
+      quic_host: 'quiet-lake.playit.gg', quic_relay_tunnelled: true,
+      device_id: '123e4567-e89b-42d3-a456-426614174000',
+    }),
+    identityProvider: {
+      createNativeCallIdentityHandoff: async origin => {
+        identityOrigin = origin;
+        return { certificateB64: 'Y2VydA', pinB64: 'cGlu', proofChallengeB64: 'Y2hhbGxlbmdl', proofSignatureB64: 'c2ln' };
+      },
+      adoptVerifiedPin: async () => ({ adopted: true }),
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const request = harness.sent.find(item => item.data.method === 'connect').data;
+  // The destination is the tunnel, on the tunnel's own port...
+  assert.equal(request.params.quic_host, 'quiet-lake.playit.gg');
+  assert.equal(request.params.quic_port, 41234);
+  // ...while the verified name and the pin handoff remain the origin's. A tunnel may move the
+  // transport; it may never become the thing the client trusts.
+  assert.equal(request.params.origin, 'https://api.example.test');
+  assert.equal(identityOrigin, 'https://api.example.test');
+  dispatchResponse(harness, request.id, {
+    quic_moq_session_ready: true, connected_call: false, media_ready: false,
+    server_identity_pin_b64: 'A'.repeat(126), relay_redirected: true,
+    relay_host: 'quiet-lake.playit.gg', relay_endpoint: 'quiet-lake.playit.gg:41234',
+  });
+  const connected = await session;
+  assert.equal(connected.relay_redirected, true);
+  transport.dispose();
+});
+
+test('a malformed relay host refuses the session rather than dialling a repaired destination', async () => {
+  for (const bad of ['evil host', 'a/b', '[::1]:1', 'x'.repeat(254), 'host@evil', 'q?x']) {
+    const harness = loadAdapter();
+    const transport = harness.transportApi.create({ timeoutMs: 1000 });
+    harness.listeners.get('message')({ source: harness.fakeWindow, origin: 'https://chat.example.test', data: { type: 'serein-call-companion-response-v1', event: 'ready' } });
+    await assert.rejects(
+      () => transport.connectFromWebSession({
+        serverOrigin: 'https://api.example.test',
+        deviceId: '123e4567-e89b-42d3-a456-426614174000',
+        apiRequest: async () => ({
+          ticket: 'A'.repeat(43), expires_in_seconds: 30, quic_port: 41234, quic_host: bad,
+          device_id: '123e4567-e89b-42d3-a456-426614174000',
+        }),
+        identityProvider: {
+          createNativeCallIdentityHandoff: async () => ({ certificateB64: 'Y2VydA', pinB64: 'cGlu', proofChallengeB64: 'Y2hhbGxlbmdl', proofSignatureB64: 'c2ln' }),
+          adoptVerifiedPin: async () => ({ adopted: true }),
+        },
+      }),
+      undefined,
+      `relay host ${JSON.stringify(bad)} must be refused, not repaired`,
+    );
+    assert.equal(harness.sent.some(item => item.data.method === 'connect'), false,
+      `no connect must be attempted for ${JSON.stringify(bad)}`);
+    transport.dispose();
+  }
+});
+
+test('a session whose identity pin the page cannot adopt is closed instead of left half-trusted', async () => {
+  const harness = loadAdapter();
+  const transport = harness.transportApi.create({ timeoutMs: 1000 });
+  harness.listeners.get('message')({ source: harness.fakeWindow, origin: 'https://chat.example.test', data: { type: 'serein-call-companion-response-v1', event: 'ready' } });
+  const session = transport.connectFromWebSession({
+    serverOrigin: 'https://api.example.test',
+    deviceId: '123e4567-e89b-42d3-a456-426614174000',
+    apiRequest: async () => ({ ticket: 'A'.repeat(43), expires_in_seconds: 30, quic_port: 8443, device_id: '123e4567-e89b-42d3-a456-426614174000' }),
+    identityProvider: {
+      createNativeCallIdentityHandoff: async () => ({ certificateB64: 'Y2VydA', pinB64: 'cGlu', proofChallengeB64: 'Y2hhbGxlbmdl', proofSignatureB64: 'c2ln' }),
+      adoptVerifiedPin: async () => { throw new Error('The native companion pinned a different server identity than this page; refusing to split origin trust.'); },
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const request = harness.sent.find(item => item.data.method === 'connect').data;
+  dispatchResponse(harness, request.id, { quic_moq_session_ready: true, connected_call: false, media_ready: false, server_identity_pin_b64: 'B'.repeat(126) });
+  await assert.rejects(session, /refusing to split origin trust/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(harness.sent.some(item => item.data.method === 'close'), 'a rejected pin must close the native session');
+  transport.dispose();
+});
+
+test('a companion that hides its pin, or an identity service without adoption, is refused', async () => {
+  const harness = loadAdapter();
+  const transport = harness.transportApi.create({ timeoutMs: 1000 });
+  harness.listeners.get('message')({ source: harness.fakeWindow, origin: 'https://chat.example.test', data: { type: 'serein-call-companion-response-v1', event: 'ready' } });
+  const base = {
+    serverOrigin: 'https://api.example.test',
+    deviceId: '123e4567-e89b-42d3-a456-426614174000',
+    apiRequest: async () => ({ ticket: 'A'.repeat(43), expires_in_seconds: 30, quic_port: 8443, device_id: '123e4567-e89b-42d3-a456-426614174000' }),
+    identityProvider: {
+      createNativeCallIdentityHandoff: async () => ({ certificateB64: 'Y2VydA', pinB64: 'cGlu', proofChallengeB64: 'Y2hhbGxlbmdl', proofSignatureB64: 'c2ln' }),
+      adoptVerifiedPin: async () => ({ adopted: true }),
+    },
+  };
+  await assert.rejects(
+    transport.connectFromWebSession({ ...base, identityProvider: { createNativeCallIdentityHandoff: base.identityProvider.createNativeCallIdentityHandoff } }),
+    /single-owner server-identity service/);
+  const session = transport.connectFromWebSession(base);
+  await new Promise(resolve => setImmediate(resolve));
+  const request = harness.sent.find(item => item.data.method === 'connect').data;
   dispatchResponse(harness, request.id, { quic_moq_session_ready: true, connected_call: false, media_ready: false });
-  assert.equal((await session).connected_call, false);
+  await assert.rejects(session, /did not report the server identity pin/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(harness.sent.some(item => item.data.method === 'close'));
   transport.dispose();
 });
 
 test('call actions use QUIC control and never expose a transport-only test or pretend media controls work', () => {
   assert.doesNotMatch(webHtml, /Test authenticated QUIC session|callTransportTest/);
-  assert.match(webHtml, /id="callStartControl"[^>]*>Start call request/);
+  assert.match(webHtml, /id="callStartControl" class="call-stage-answer"[^>]*>Start call/);
   assert.match(webHtml, /id="callIncomingDialog"/);
   assert.match(webHtml, /id="callAnswerIncoming"/);
   assert.match(webHtml, /id="callDeclineIncoming"/);
   assert.match(webApp, /createOneToOne\(\{callId,recipientUserId:contact\.id/);
   assert.match(webApp, /apiRequest:api,identityProvider:window\.SereinServerIdentity/);
   assert.match(webApp, /participant_connecting/);
-  assert.match(webHtml, /call-preview-control" disabled/);
-  assert.match(webHtml, /Browser audio is an opt-in test path/);
-  assert.match(webHtml, /Use “Enable encrypted audio” only after setup verifies/);
+  assert.match(webHtml, /id="callPreviewMute"[^>]*disabled/);
+  assert.match(webHtml, /Browser audio is opt-in and gated by the shared call lifecycle/);
+  assert.match(webHtml, /“Enable encrypted audio” requests microphone permission and starts real media/);
   assert.match(webApp, /Enable encrypted audio/);
 });
 

@@ -207,8 +207,15 @@ enum SereinCoreBridge {
         let payload: Data
     }
 
+    /// Setup kinds this build may encode: 1 key_share, 2 key_confirmation, 9 rejoin_proof,
+    /// 11 mutual media readiness. The shared core still validates every body canonically.
+    static func isCallSetupKind(_ kind: UInt8) -> Bool { kind == 1 || kind == 2 || kind == 9 || kind == 11 }
+
     static func encodeCallSetupBody(kind: UInt8, phase: UInt8, payload: Data) throws -> Data {
-        guard (kind == 1 || kind == 2), phase > 0, (1...104).contains(payload.count) else { throw RatchetError.invalidInput }
+        guard isCallSetupKind(kind), phase > 0, (1...104).contains(payload.count) else { throw RatchetError.invalidInput }
+        if kind == 9, phase != 1 || payload.count != 65 || payload.first != 0x52 {
+            throw RatchetError.invalidInput
+        }
         var output = Data(count: payload.count + 2)
         let written = withCallBytePointers([payload]) { pointers in
             output.withUnsafeMutableBytes { raw in
@@ -222,7 +229,7 @@ enum SereinCoreBridge {
     }
 
     static func decodeCallSetupBody(kind: UInt8, body: Data) throws -> CallSetupBody {
-        guard (kind == 1 || kind == 2), (3...110).contains(body.count) else { throw RatchetError.invalidInput }
+        guard isCallSetupKind(kind), (3...110).contains(body.count) else { throw RatchetError.invalidInput }
         var phase: UInt8 = 0
         var payload = Data(count: 104)
         let written = withCallBytePointers([body]) { pointers in
@@ -259,7 +266,7 @@ enum SereinCoreBridge {
 
     static func callControlSigningBytes(kind: UInt8, callID: Data, membershipEpoch: UInt64,
         senderDeviceID: Data, recipientDeviceID: Data, nonce: Data, body: Data) throws -> Data {
-        guard (1...8).contains(kind), callID.count == 16, membershipEpoch > 0,
+        guard (1...11).contains(kind), callID.count == 16, membershipEpoch > 0,
               senderDeviceID.count == 16, recipientDeviceID.count == 16, nonce.count == 32,
               !body.isEmpty, body.count <= 65_536 else { throw RatchetError.invalidInput }
         var output = Data(count: body.count + 256)
@@ -276,7 +283,7 @@ enum SereinCoreBridge {
 
     static func encodeSignedCallControl(kind: UInt8, callID: Data, membershipEpoch: UInt64,
         senderDeviceID: Data, recipientDeviceID: Data, nonce: Data, body: Data, signatureDER: Data) throws -> Data {
-        guard (1...8).contains(kind), callID.count == 16, membershipEpoch > 0,
+        guard (1...11).contains(kind), callID.count == 16, membershipEpoch > 0,
               senderDeviceID.count == 16, recipientDeviceID.count == 16, nonce.count == 32,
               !body.isEmpty, body.count <= 65_536, (8...72).contains(signatureDER.count) else { throw RatchetError.invalidInput }
         var output = Data(count: body.count + 256)
@@ -340,6 +347,92 @@ enum SereinCoreBridge {
         deinit { close() }
     }
 
+    /// One side of the mutual media-readiness handshake (protocol control kind 11).
+    ///
+    /// Both endpoints declare the audio profile they actually run, then each proves it
+    /// decoded at least one of the other side's frames. Media keys never cross this
+    /// boundary, and nothing here can fabricate readiness: the shared core decides.
+    final class MediaReadiness {
+        static let statusLocal: Int32 = 1
+        static let statusPeerProven: Int32 = 2
+        static let statusMutual: Int32 = 4
+        private var handle: OpaquePointer?
+        private let lock = NSRecursiveLock()
+
+        init(profile: UInt8, sampleRate: UInt32, frameBytes: UInt16, nonce: Data) throws {
+            guard (1...2).contains(profile), nonce.count == 32 else { throw RatchetError.invalidInput }
+            handle = nonce.withUnsafeBytes { raw in
+                serein_core_media_readiness_new(profile, sampleRate, frameBytes,
+                    raw.bindMemory(to: UInt8.self).baseAddress!)
+            }
+            guard handle != nil else { throw RatchetError.invalidInput }
+        }
+
+        private func requireHandle() throws -> OpaquePointer {
+            guard let handle else { throw RatchetError.unavailable }
+            return handle
+        }
+        private func requireOK(_ status: Int32) throws {
+            guard status > 0 else { throw status == -6 ? RatchetError.unavailable : RatchetError.operationFailed }
+        }
+        var status: Int32 {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { return 0 }
+            return serein_core_media_readiness_status(handle)
+        }
+        var localReady: Bool { (status & Self.statusLocal) != 0 }
+        var peerProven: Bool { (status & Self.statusPeerProven) != 0 }
+        var mutual: Bool { (status & Self.statusMutual) != 0 }
+
+        func declareBody() throws -> Data {
+            lock.lock(); defer { lock.unlock() }
+            var output = Data(count: 128)
+            let written = output.withUnsafeMutableBytes { raw in
+                serein_core_media_readiness_declare_body(try requireHandle(),
+                    raw.bindMemory(to: UInt8.self).baseAddress!, output.count)
+            }
+            guard written > 0, written <= output.count else { throw RatchetError.operationFailed }
+            output.removeSubrange(written..<output.count)
+            return output
+        }
+        func proofBody(decodedFrames: UInt32) throws -> Data {
+            guard decodedFrames > 0 else { throw RatchetError.invalidInput }
+            lock.lock(); defer { lock.unlock() }
+            var output = Data(count: 128)
+            let written = output.withUnsafeMutableBytes { raw in
+                serein_core_media_readiness_proof_body(try requireHandle(), decodedFrames,
+                    raw.bindMemory(to: UInt8.self).baseAddress!, output.count)
+            }
+            guard written > 0, written <= output.count else { throw RatchetError.operationFailed }
+            output.removeSubrange(written..<output.count)
+            return output
+        }
+        func noteLocalReady(encoderStarted: Bool, decoderReady: Bool) throws {
+            lock.lock(); defer { lock.unlock() }
+            try requireOK(serein_core_media_readiness_local_ready(try requireHandle(),
+                encoderStarted ? 1 : 0, decoderReady ? 1 : 0))
+        }
+        func accept(phase: UInt8, payload: Data) throws {
+            guard (1...2).contains(phase), !payload.isEmpty, payload.count <= 200 else { throw RatchetError.invalidInput }
+            lock.lock(); defer { lock.unlock() }
+            let value = try requireHandle()
+            try requireOK(payload.withUnsafeBytes { raw in
+                serein_core_media_readiness_accept(value, phase, raw.bindMemory(to: UInt8.self).baseAddress!, payload.count)
+            })
+        }
+        func nonce() throws -> Data {
+            lock.lock(); defer { lock.unlock() }
+            var output = Data(count: 32)
+            let written = output.withUnsafeMutableBytes { raw in
+                serein_core_media_readiness_nonce(try requireHandle(), raw.bindMemory(to: UInt8.self).baseAddress!, output.count)
+            }
+            guard written == 32 else { throw RatchetError.operationFailed }
+            return output
+        }
+        func close() { lock.lock(); defer { lock.unlock() }; if let handle { serein_core_media_readiness_free(handle); self.handle = nil } }
+        deinit { close() }
+    }
+
     /// Volatile phase gate only. Transitions are trusted controller assertions, not transport authentication.
     final class CallLifecycle {
         private var handle: OpaquePointer?
@@ -390,7 +483,17 @@ enum SereinCoreBridge {
         func confirmLayer1() throws { lock.lock(); defer { lock.unlock() }; try requireOK(serein_core_call_lifecycle_layer1_confirmed(try requireHandle())) }
         func confirmLayer2() throws { lock.lock(); defer { lock.unlock() }; try requireOK(serein_core_call_lifecycle_layer2_confirmed(try requireHandle())) }
         func mediaReady() throws { lock.lock(); defer { lock.unlock() }; try requireOK(serein_core_call_lifecycle_media_ready(try requireHandle(), Self.monotonicMs)) }
+        /// Record the peer's signed mutual media-readiness proof for this session.
+        func confirmMutualMedia() throws { lock.lock(); defer { lock.unlock() }; try requireOK(serein_core_call_lifecycle_mutual_media_confirmed(try requireHandle())) }
+        /// True only while the mutual media proof is held (cleared by a reconnect).
+        var mutualMediaReady: Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { return false }
+            return serein_core_call_lifecycle_mutual_media_ready(handle) == 1
+        }
         func beginReconnect() throws { lock.lock(); defer { lock.unlock() }; try requireOK(serein_core_call_lifecycle_begin_reconnect(try requireHandle(), Self.monotonicMs)) }
+        /// Resume after a reconnect. The core refuses it unless every gate was re-armed.
+        func resumeConnected() throws { lock.lock(); defer { lock.unlock() }; try requireOK(serein_core_call_lifecycle_resume_connected(try requireHandle(), Self.monotonicMs)) }
         func end(reason: UInt8) throws {
             guard (1...8).contains(reason) else { throw RatchetError.invalidInput }
             lock.lock(); defer { lock.unlock() }
@@ -458,6 +561,42 @@ enum SereinCoreBridge {
             return output
         }
 
+        /// Shared-core reconnect proof bound to this direction/track and a fresh nonce.
+        func rejoinTag(nonce: Data) throws -> Data {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle, nonce.count == 32, nonce.contains(where: { $0 != 0 }) else { throw RatchetError.invalidInput }
+            var output = Data(count: 32)
+            let status = nonce.withUnsafeBytes { nonceBytes in
+                output.withUnsafeMutableBytes { out in
+                    serein_core_call_media_rejoin_tag(handle, nonceBytes.bindMemory(to: UInt8.self).baseAddress,
+                                                      out.bindMemory(to: UInt8.self).baseAddress)
+                }
+            }
+            guard status == 1 else { throw RatchetError.operationFailed }
+            return output
+        }
+
+        /// Verify a peer reconnect proof in constant time inside shared core.
+        /// True only when the peer still holds the same pair of call keys for
+        /// this direction, media kind, profile, and the fresh nonce.
+        func verifyRejoin(nonce: Data, peerTag: Data) throws -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle, nonce.count == 32, peerTag.count == 32,
+                  nonce.contains(where: { $0 != 0 }) else { throw RatchetError.invalidInput }
+            let status = nonce.withUnsafeBytes { nonceBytes in
+                peerTag.withUnsafeBytes { tagBytes in
+                    serein_core_call_media_verify_rejoin(handle,
+                                                        nonceBytes.bindMemory(to: UInt8.self).baseAddress,
+                                                        tagBytes.bindMemory(to: UInt8.self).baseAddress)
+                }
+            }
+            switch status {
+            case 1: return true
+            case 0: return false
+            default: throw RatchetError.operationFailed
+            }
+        }
+
         func close() {
             lock.lock(); defer { lock.unlock() }
             if let handle { serein_core_call_media_free(handle); self.handle = nil }
@@ -469,6 +608,19 @@ enum SereinCoreBridge {
     struct CallMediaObject {
         let objectID: UInt64
         let payload: Data
+    }
+
+    /// Shared-core call audio profile: 1 = Opus, 2 = raw PCM16.
+    static func callAudioProfile(localPlatform: UInt8, peerPlatform: UInt8) -> UInt16 {
+        let value = serein_core_call_audio_profile(localPlatform, peerPlatform)
+        return value == 2 ? 2 : 1
+    }
+
+    /// Platform codes exchanged with the shared core.
+    enum CallPlatform: UInt8 { case unknown = 0, web = 1, android = 2, ios = 3 }
+
+    static func callAudioFrameBytes(profile: UInt16) -> Int {
+        Int(serein_core_call_audio_frame_bytes(profile))
     }
 
     static func packetizeCallFrame(_ encryptedFrame: Data, firstObjectID: UInt64) throws -> [CallMediaObject] {

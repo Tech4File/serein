@@ -1,0 +1,198 @@
+# GitHub Codespaces development setup
+
+GitHub Codespaces replaces Replit as Serein's preferred shared development/QA workspace. This setup provides a separate static Web development server, the Rust backend/API, and an isolated PostgreSQL development database. The Web, Android, and iOS clients are independent and each selects its own backend server origin; no client requires another frontend to be running. The backend API can also run by itself without frontend processes or static Web assets. The user handles GitHub pushes and Codespace creation. This setup does not deploy production. The checked-in GitHub Actions workflows are maintained against current source paths, but no hosted Actions run is claimed.
+
+## Development/release labeling
+
+The highlighted status at the top of `README.md` is intentional: this repository is still in development. `Dev` or `Beta` versions indicate unfinished/in-progress work and are not production releases. Use a complete stable release version for production; there are currently no stable releases. Remove or revise the highlighted notice only after Version 1 is complete and all features are implemented and tested. `VERSION` remains the one editable source version; follow `/home/user/agent/AGENT.md` for every bump, mirror sync/check, validation and canonical ZIP refresh.
+
+## Create the Codespace
+
+1. Push the desired source branch to GitHub yourself, then create a Codespace from that branch using the repository's **Codespaces** menu.
+2. The checked-in `.devcontainer/devcontainer.json` selects the Rust devcontainer, Node.js 22, Python 3.12 and Docker-in-Docker. On first creation, `codespaces-setup.sh` installs/ensures Rust 1.94.0 and the `wasm32-unknown-unknown` target, fetches the locked Cargo dependency graph, and builds the WebAssembly core used by the actual browser and several Node tests.
+3. Wait for the post-create setup to finish. In the Codespaces terminal, run:
+
+   ```bash
+   ./start.sh
+   ```
+
+4. Open the automatically forwarded **Serein Web client** port 5173. Visit `/status` on that origin for the combined, separately reported API/Web health page. A separate static server serves `frontend/web`; the Rust API listens on private port 5000. The Web server injects the API origin into `/config.js` at runtime without changing tracked files; the status page honors the locally selected server origin when present. Stop with Ctrl-C. PostgreSQL stays running in its named Compose volume.
+
+The intended default is private Codespaces forwarding for ports 5173 (Web) and 5000 (API). `start.sh` derives the exact forwarded HTTPS origins from `CODESPACE_NAME` and `GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN`, sets the Web API base to the forwarded API origin, and permits the exact Web origin plus localhost testing origins. For a custom port/domain, set `ALLOWED_WEB_ORIGINS` to the exact browser origin and `SEREIN_DEV_API_BASE` to the API origin. Do not use a wildcard. HTTPS forwarded cookies remain secure (`COOKIE_SECURE=true`). For direct plain-HTTP localhost testing only, local mode defaults `COOKIE_SECURE=false`. The Web client's `/status.html` independently checks API/database readiness at the configured API origin and static Web availability on its own origin; these health rows remain distinct. Backend `/healthz` readiness depends on API/database readiness, not whether static Web assets or a client process are available.
+
+## Run the backend without Web
+
+The root Codespaces `./start.sh` starts API plus Web for convenience, but the services are independent. To run only the backend, configure a PostgreSQL `DATABASE_URL` and run `./backend/start.sh` from the repository root. It starts only the Rust API on port 8080 by default; it does not start Docker/PostgreSQL or any frontend. The API source package uses local shared crates, so build from the complete workspace checkout rather than copying only the `backend/` directory. A compiled API binary can be deployed separately without frontend processes/assets. Read [`backend/README.md`](backend/README.md) before configuring an existing database: ordinary API startup performs schema initialization/backfills and periodic cleanup writes.
+
+## Database safety and setup
+
+- `./start.sh` starts the existing `postgres` Compose service and waits for readiness. The default database is the local service with the development-only credentials from `docker-compose.yml`; its named volume persists across Codespace restarts.
+- The backend's ordinary startup invokes `initialize_schema`, which performs schema DDL and may perform backfills/account/device changes. Unless overridden in backend source, it also starts periodic cleanup tasks that issue DELETE/UPDATE queries. Treat this database as an isolated test database only; never point this development command at production or irreplaceable data.
+- If `DATABASE_URL` points to a non-loopback host, `start.sh` refuses to start unless `SEREIN_ALLOW_EXTERNAL_DEV_DATABASE=1` is explicitly set. That override is only for a disposable, authorized test database; startup schema initialization and cleanup can mutate it. Before using a new shared database, inspect the current schema and pending migration requirements, agree on the target, and retain data. No script here drops a database, removes the named volume, or applies numbered SQL migration files automatically.
+- Preserve data when stopping: Ctrl-C stops the backend only. `docker compose down` stops containers but retains the named volume. Never add `-v` unless you deliberately intend to erase all local test DB contents. The normal `start.sh` command does not run `docker compose down`.
+- The default `MAIL_DELIVERY=disabled` cannot send verification OTP email, so registration/email-verification flows are unavailable by default. To test them, set up a dedicated test-only mail API or SMTP provider in an ignored `.env`; never put credentials in the repository or Codespaces logs. The script validates the minimum required provider settings before startup. Do not use production credentials for QA.
+- Call-specific state remains bounded volatile memory only. This development database setup does not authorize persisting invitations, call sessions, media, call keys, transcripts or routing records.
+
+## Run the source gates
+
+From the repository root after post-create setup:
+
+```bash
+./scripts/codespaces-check.sh
+```
+
+It runs, in order: locked Rust workspace tests; a fresh release WebAssembly build; the complete Node Web suite; Python tooling tests (including Codespaces static server/origin and README status-policy tests); version synchronization/check; shell syntax, Node server syntax and `git diff --check HEAD`; and a locked release API build. The generated `frontend/web/serein_core.wasm` is intentionally ignored by Git and rebuilt from source.
+
+For focused development:
+
+```bash
+cargo +1.94.0 test --workspace --locked
+node --test frontend/web/tests/*.test.cjs
+python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+python3 scripts/check_versions.py
+```
+
+Before handing off any project edits, follow `/home/user/agent/AGENT.md`: increment `VERSION`, synchronize/check mirrors, run relevant gates, and regenerate/verify the canonical source ZIP. Do not push from this assistant; the user manages GitHub branch/commit actions.
+
+## Call relay (QUIC/MOQT) in a Codespace
+
+Calling has no HTTP path. The browser owns no transport at all: calls are carried by the
+separately installed native companion (`serein_call_companion`), which opens a QUIC connection
+to the API's MOQT relay listener. If that listener is not configured, the API still starts, the
+UI still rings, and **nothing can connect** — so `start.sh` now configures it by default:
+
+```bash
+./start.sh
+# Call relay: enabled on UDP 9443 (dev CA-signed certificate in .devcontainer/tls)
+```
+
+`start.sh` generates a disposable certificate with `scripts/dev_quic_tls.py`
+(unless `SEREIN_QUIC_TLS_CERT_PEM`/`SEREIN_QUIC_TLS_KEY_PEM` are already set), exports the dev
+CA through `SSL_CERT_FILE` so the companion can verify that certificate without root, exports
+`SEREIN_QUIC_LISTEN_ADDR=0.0.0.0:9443`, and forwards port 9443. The certificate directory
+`.devcontainer/tls/` is git-ignored; it is development material only and must never be reused
+outside a dev workspace.
+
+Check readiness at any time — it names the failing step instead of timing out:
+
+```bash
+bash scripts/codespaces-call-check.sh
+```
+
+The same script runs the seven call modules, the WASM core, the companion binary and the
+listener through a pass/fail table.
+
+### Running the real two-account call proof
+
+The live proof needs two provisioned accounts with mutually-added contacts, plus the native
+companion. Both scripts are now portable: paths, database URL and API origin come from the
+environment, with this workspace's values as defaults.
+
+```bash
+# 1. stack + relay
+./start.sh &
+bash scripts/codespaces-call-check.sh
+
+# 2. build the companion (the client half of the transport)
+cargo build --bins
+
+# 3. create two accounts and make them mutual contacts
+#    register/login both through the API, then:
+python3 scripts/qa/provision_two_accounts.py \
+  "$DATABASE_URL" "$DEVCERT_B64" "$PIN_B64" "$CHALLENGE_B64" "$SIGNATURE_B64" \
+  /tmp/e2e-accounts.json
+
+# 4. drive four calls end to end
+SEREIN_ROOT="$PWD" \
+DATABASE_URL="$DATABASE_URL" \
+SEREIN_ORIGIN="https://localhost:${SEREIN_WEB_PORT:-5173}" \
+node scripts/qa/e2e_live_call.cjs
+```
+
+| Variable | Default | What it must be |
+| --- | --- | --- |
+| `SEREIN_ROOT` | `/home/user/serein` | repository root holding `target/` and `frontend/web` |
+| `DATABASE_URL` | `postgres://postgres@127.0.0.1:55433/serein` | the stack's PostgreSQL |
+| `SEREIN_ORIGIN` | `https://localhost:8080` | the origin the Web client is served from |
+| `SEREIN_COMPANION` | `target/debug/serein_call_companion` | built companion binary |
+
+### The UDP constraint, stated plainly
+
+Codespaces forwards **TCP** ports. Port 9443 is forwarded and labelled, which is what the API
+and tooling need, but a forwarded TCP port is not an inbound UDP endpoint. QUIC needs UDP, so
+without help the relay is reachable from inside the container only.
+
+That is a solvable problem, not a limitation of the app, and it is solved by pointing the client
+at a public UDP endpoint:
+
+```bash
+bash scripts/udp-tunnel.sh --check     # which tunnel mechanisms this machine has
+bash scripts/udp-tunnel.sh --provider playit
+export SEREIN_QUIC_PUBLIC_ENDPOINT=<what the tunnel printed>   # e.g. quiet-lake.playit.gg:41234
+./start.sh
+```
+
+From then on every call ticket names that endpoint, and the companion dials it — while still
+verifying the certificate against the **HTTPS origin's** hostname and the identity pin that
+origin served. The tunnel can move the transport; it cannot move trust.
+
+Three rules that keep this honest:
+
+1. The browser is never asked to reach the relay directly. It cannot; it has no transport.
+2. No WebSocket, HTTP or TCP media fallback is added to make a forwarded port appear to work.
+   The transport rule is QUIC/MOQT only, and a TCP path would break the security model too.
+3. A relay certificate must cover the origin hostname. `scripts/dev_quic_tls.py --san <origin>`
+   adds it; a mismatch shows up as a refused handshake and nothing else.
+
+#### Provider comparison
+
+| Provider | Free UDP | Needs inbound port | Notes |
+| --- | --- | --- | --- |
+| **playit.gg** | yes (plain UDP) | no — the agent dials out | `name.ply.gg:PORT`; free tier 4 ports/2 agents; a clock-skewed machine kills tunnels quietly |
+| **Tailscale** | n/a (tailnet) | no | no public endpoint at all; both machines join the tailnet; `funnel`/`serve` cannot carry UDP |
+| **socat on a VM you own** | n/a | yes (UDP + firewall rule) | full control, no third party in the data path |
+| none | — | — | in-container calls only |
+
+#### Traps worth knowing before debugging anything else
+
+- **The relay certificate must name the origin hostname.** Clients verify the certificate
+  against the HTTPS origin they reached, not the tunnel. Use
+  `python3 scripts/dev_quic_tls.py --out .devcontainer/tls --san <origin-host>`. Getting this
+  wrong looks exactly like a broken tunnel.
+- **The companion needs the development CA.** `start.sh` exports `SSL_CERT_FILE` for you; on a
+  second machine do it by hand, or the handshake fails with `quic_moq_session_rejected`.
+- **`SEREIN_QUIC_PUBLIC_ENDPOINT` needs `host:port`.** Providers republish a *different port*
+  (`41234`, not `9443`), so the host-only variable is not enough for them.
+- **An invalid value fails ticket issuance** with `503 call relay endpoint is misconfigured`
+  rather than handing out a destination nobody can reach.
+- **A tunnel you stopped still looks configured.** Check the listener (`ss -lun | grep <port>`)
+  before believing a passing run.
+
+A longer version of this section, with the same commands and a record of what was measured,
+ships in the source archive as `docs/UDP_TUNNELING.md`. It is archive-only because this
+repository ignores `*.md` except `README.md` and this file.
+
+### Proving the tunnel actually carries the call
+
+The live proof asserts which endpoint the companion dialled, so a run where the relay happens to
+sit on the origin host cannot be mistaken for a tunnel run:
+
+```bash
+E2E_DEBUG=1 node scripts/qa/e2e_live_call.cjs
+# .. ticket advertised 127.0.0.1:41234; tunnelled=true; companion relay_endpoint=127.0.0.1:41234
+# PASS  the companion dialled the relay endpoint the ticket advertised, not the origin
+```
+
+Verified in this workspace with `socat` publishing the relay on another port: 19/19 checks,
+including audio decoding and the signed end, while every datagram crossed the forwarder. Take
+the forwarder away and the same run fails at `connect refused: quic_socket_io_failed` — the
+tunnel is load-bearing, not decorative.
+
+## What this setup does not prove
+
+- This is a development workspace, not a production deployment. Workflow source paths and required native build steps are cross-checked, but no hosted GitHub Actions execution or release signing result is claimed.
+- Passing local gates does not prove the hosted Actions workflows or release signing pass.
+- Linux Codespaces cannot build/sign/run the iOS app with Xcode. Android SDK/emulator/device QA is not provisioned by this initial Codespaces configuration; use the checked-in Android CI/mobile workflows and physical-device testing, and verify hosted run results separately.
+- Do not assume an HTTPS Codespaces preview exposes inbound UDP/QUIC. It is useful for the Web/API and PostgreSQL workflows, but it does not establish live QUIC/MOQT reachability or calling readiness across machines. Loopback protocol tests remain distinct from real cross-client calls; `scripts/codespaces-call-check.sh` proves the relay is wired, not that a remote peer can reach it.
+- A UDP tunnel was proven here with a local forwarder publishing the relay on a different host and port. A third-party provider (playit.gg, Tailscale) in front of a Codespace has **not** been run in this workspace: it needs an account and an outbound agent, neither of which exists here. Its configuration is documented and its failure mode is identical to the forwarder's, but it is not the same as having seen it work.
+- No mail provider is configured by this setup. No database migration is automatically executed from `backend/migrations/`.

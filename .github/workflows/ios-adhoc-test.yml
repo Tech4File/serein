@@ -21,6 +21,9 @@ jobs:
         with:
           python-version: '3.12'
       - uses: ./.github/actions/sync-version
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
       - name: Cross-check app versions before building
         run: python3 scripts/check_versions.py
       - name: Check signing secrets
@@ -81,6 +84,8 @@ jobs:
           set -euo pipefail
           xcodebuild -showsdks | tee "$RUNNER_TEMP/ios-sdks.log"
           grep -Eiq 'iOS($|[[:space:]])' "$RUNNER_TEMP/ios-sdks.log"
+      - name: Build the Rust XCFramework referenced by the Xcode project
+        run: bash scripts/build_native_core.sh ios
       - name: Archive and export Ad Hoc IPA
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}

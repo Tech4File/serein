@@ -34,3 +34,7 @@ local.properties
 /docs/
 *.md
 !/README.md
+!/CODESPACES.md
+
+# Disposable TLS material for the local QUIC/call relay (scripts/dev_quic_tls.py).
+.devcontainer/tls/

@@ -10,7 +10,7 @@ test('iOS simulator app build is deliberately excluded from recurring CI after X
   assert.doesNotMatch(ci, /^  ios-simulator:/m);
   assert.match(ci, /target: aarch64-apple-ios\n/);
   assert.match(ci, /target: aarch64-apple-ios-sim\n/);
-  assert.match(ci, /cargo check --manifest-path crates\/serein-core\/Cargo.toml --target/);
+  assert.match(ci, /cargo check --manifest-path crates\/serein-call-client\/Cargo.toml --locked --target/);
   const adhoc = read('.github/workflows/ios-adhoc-test.yml');
   assert.match(adhoc, /workflow_dispatch:/);
   assert.match(adhoc, /Verify installed iOS SDK/);

@@ -1,6 +1,6 @@
 //! Protected QUIC v1 Handshake and 1-RTT packet codecs using TLS-provided keys.
 //! Connection state, packet-number spaces, retransmission, sockets and flow control remain separate.
-use rustls::quic::DirectionalKeys;
+use rustls::quic::{DirectionalKeys, PacketKey};
 use serein_core::quic::packet::MAX_UDP_PAYLOAD_BYTES;
 use serein_core::quic::{
     decode_frames, encode_frames, packet_number_width, parse_long_header, parse_short_header,
@@ -291,12 +291,28 @@ pub fn decode_handshake_checked(
     Ok(packet)
 }
 
+/// Encode a 1-RTT packet with Key Phase 0. Callers that manage key updates use
+/// `encode_one_rtt_phased`.
 pub fn encode_one_rtt(
     keys: &DirectionalKeys,
     dcid: &[u8],
     pn: u64,
     largest_acked: Option<u64>,
     frames: &[Frame],
+) -> Result<Vec<u8>, PacketError> {
+    encode_one_rtt_phased(keys, dcid, pn, largest_acked, frames, false)
+}
+
+/// Encode a 1-RTT packet, setting the Key Phase bit (RFC 9001 §6). The bit is
+/// part of the header-protected first byte, so the peer must remove header
+/// protection before it can tell which generation of keys protects the payload.
+pub fn encode_one_rtt_phased(
+    keys: &DirectionalKeys,
+    dcid: &[u8],
+    pn: u64,
+    largest_acked: Option<u64>,
+    frames: &[Frame],
+    key_phase: bool,
 ) -> Result<Vec<u8>, PacketError> {
     if dcid.len() > MAX_CID {
         return Err(PacketError::InvalidConnectionId);
@@ -309,7 +325,7 @@ pub fn encode_one_rtt(
     let mut packet = Vec::with_capacity(
         1 + dcid.len() + 4 + plain.len() + keys.packet.tag_len() + keys.header.sample_len(),
     );
-    packet.push(0x40 | (pn_len as u8 - 1));
+    packet.push(0x40 | if key_phase { 0x04 } else { 0 } | (pn_len as u8 - 1));
     packet.extend_from_slice(dcid);
     let off = packet.len();
     packet.extend_from_slice(&truncate_packet_number(pn, pn_len)?);
@@ -347,6 +363,7 @@ pub fn decode_one_rtt(
     let (pn, plain) = unprotect(keys, &mut packet, off, largest)?;
     let first = packet[0];
     if first & 0x80 != 0 || first & 0x40 == 0 || first & 0x18 != 0 || first & 0x04 != 0 {
+        // This entry point is Phase 0 only; key update uses `decode_one_rtt_phased`.
         return Err(PacketError::InvalidPacketType);
     }
     let frames = decode_frames(&plain, MAX_FRAMES)?;
@@ -374,6 +391,81 @@ pub fn decode_one_rtt_checked(
         Err(error) => return Err(PacketError::Replay(error)),
     }
     Ok(packet)
+}
+
+/// What a 1-RTT packet looked like before key selection: the decoded frames plus
+/// the Key Phase bit and which generation actually opened the payload.
+pub struct PhasedOneRtt {
+    pub decoded: DecodedOneRtt,
+    pub key_phase: bool,
+    /// The payload only opened with the *next* generation of keys.
+    pub used_next_keys: bool,
+}
+
+/// Decode a 1-RTT packet by Key Phase (RFC 9001 §6.2/§6.3).
+///
+/// Header protection keys never change across key updates, so the caller always
+/// passes the current `DirectionalKeys`; only the payload key is chosen by phase.
+/// A packet whose phase differs from `expected_phase` is opened with the next
+/// generation, and — because reordering is normal — with the previous generation
+/// as the second attempt.
+pub fn decode_one_rtt_phased(
+    keys: &DirectionalKeys,
+    next: Option<&dyn PacketKey>,
+    previous: Option<&dyn PacketKey>,
+    datagram: &[u8],
+    dcid_len: usize,
+    window: &mut PacketNumberWindow,
+    expected_phase: bool,
+) -> Result<PhasedOneRtt, PacketError> {
+    let visible = parse_short_header(datagram, dcid_len)?;
+    let off = visible.packet_number_offset;
+    let dcid = visible.destination_connection_id.to_vec();
+    let mut packet = datagram.to_vec();
+    let (pn, pn_end) = unprotect_header(keys, &mut packet, off, window.largest_received())?;
+    let first = packet[0];
+    if first & 0x80 != 0 || first & 0x40 == 0 || first & 0x18 != 0 {
+        return Err(PacketError::InvalidPacketType);
+    }
+    let key_phase = first & 0x04 != 0;
+    let candidates = if key_phase == expected_phase {
+        [Some(&*keys.packet), None]
+    } else {
+        [next, previous]
+    };
+    let (aad, ciphertext) = packet.split_at(pn_end);
+    let (plain, used_next_keys) = candidates
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, key)| {
+            let key = key?;
+            let mut buffer = ciphertext.to_vec();
+            key.decrypt_in_place(pn, aad, &mut buffer)
+                .ok()
+                .map(|plain| (plain.to_vec(), index == 0 && key_phase != expected_phase))
+        })
+        .ok_or(PacketError::Crypto)?;
+    let frames = decode_frames(&plain, MAX_FRAMES)?;
+    if frames.iter().any(|f| !application_allowed(f)) {
+        return Err(PacketError::ForbiddenFrame);
+    }
+    let mut decoded = DecodedOneRtt {
+        destination_connection_id: dcid,
+        packet_number: pn,
+        frames,
+        replayed: false,
+        consumed: datagram.len(),
+    };
+    match window.record(pn) {
+        Ok(()) => {}
+        Err(ReplayError::Duplicate | ReplayError::TooOld) => decoded.replayed = true,
+        Err(error) => return Err(PacketError::Replay(error)),
+    }
+    Ok(PhasedOneRtt {
+        decoded,
+        key_phase,
+        used_next_keys,
+    })
 }
 
 fn long_padding(
@@ -448,6 +540,26 @@ fn unprotect(
     off: usize,
     largest: Option<u64>,
 ) -> Result<(u64, Vec<u8>), PacketError> {
+    let (pn, pn_end) = unprotect_header(keys, packet, off, largest)?;
+    let (aad, ciphertext) = packet.split_at_mut(pn_end);
+    let plain = keys
+        .packet
+        .decrypt_in_place(pn, aad, ciphertext)
+        .map_err(|_| PacketError::Crypto)?
+        .to_vec();
+    Ok((pn, plain))
+}
+
+/// Remove header protection only, returning the packet number and the offset
+/// where the protected payload starts. The Key Phase bit is readable after this
+/// step, which is what lets a receiver pick the right key generation before it
+/// touches the payload (RFC 9001 §6.2).
+fn unprotect_header(
+    keys: &DirectionalKeys,
+    packet: &mut [u8],
+    off: usize,
+    largest: Option<u64>,
+) -> Result<(u64, usize), PacketError> {
     let start = off.checked_add(4).ok_or(PacketError::TooLarge)?;
     let end = start
         .checked_add(keys.header.sample_len())
@@ -473,13 +585,7 @@ fn unprotect(
         .iter()
         .fold(0u32, |a, b| (a << 8) | u32::from(*b));
     let pn = reconstruct_packet_number(truncated, pn_len, largest)?;
-    let (aad, ciphertext) = packet.split_at_mut(pn_end);
-    let plain = keys
-        .packet
-        .decrypt_in_place(pn, aad, ciphertext)
-        .map_err(|_| PacketError::Crypto)?
-        .to_vec();
-    Ok((pn, plain))
+    Ok((pn, pn_end))
 }
 fn push_varint(out: &mut Vec<u8>, v: u64) -> Result<(), PacketError> {
     let mut bytes = [0; 8];

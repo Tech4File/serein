@@ -1,0 +1,9 @@
+{
+  "chrome_extension_id": "bbiikhnenhlalomiepdibingoabakfii",
+  "domain": "serein/web-call-companion-extension-identity/v1",
+  "firefox_extension_id": "serein-call-companion@serein.invalid",
+  "native_host_name": "com.serein.call_companion",
+  "note": "Committed PUBLIC key for the Serein Web call companion. It fixes the unpacked extension ID so the native-host manifest can name a stable origin. The private key is not in this repository; see scripts/sync_extension_identity.py.",
+  "seed_sha256": "4cd733d731c1c8e4f2c500a9b9fed88495da95d8d7c77c71dfdf6b6a08586cff",
+  "spki_der_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXAf+6OOHllQSJVom3XaOpHbo5zUcoxnr6GUsvUgBQQIqFhiUqjOCmf7rxy4K82KjStQvIabUllfvA+wJQeNgcA"
+}

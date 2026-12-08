@@ -1,0 +1,51 @@
+{
+  "name": "Serein Codespaces (Rust, Web, PostgreSQL)",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-1-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    }
+  },
+  "forwardPorts": [5173, 5000, 9443],
+  "portsAttributes": {
+    "5173": {
+      "label": "Serein Web client",
+      "onAutoForward": "openBrowser",
+      "visibility": "private"
+    },
+    "5000": {
+      "label": "Serein API + health",
+      "onAutoForward": "silent",
+      "visibility": "private"
+    },
+    "9443": {
+      "label": "Serein call relay (QUIC/MOQT, UDP)",
+      "onAutoForward": "silent",
+      "visibility": "private"
+    }
+  },
+  "postCreateCommand": "bash .devcontainer/codespaces-setup.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "ms-vscode.vscode-json"
+      ],
+      "settings": {
+        "rust-analyzer.check.command": "clippy",
+        "files.insertFinalNewline": true,
+        "editor.formatOnSave": true
+      }
+    }
+  },
+  "remoteUser": "vscode",
+  "containerEnv": {
+    "CARGO_TERM_COLOR": "always",
+    "RUST_BACKTRACE": "1",
+    "RUST_TOOLCHAIN": "1.94.0"
+  }
+}

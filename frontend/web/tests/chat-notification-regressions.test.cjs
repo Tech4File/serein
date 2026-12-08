@@ -27,7 +27,10 @@ test('browser notices target incoming messages when the Serein tab is not active
   assert.match(notify, /body:'A new message is waiting in Serein\.'/);
   assert.match(notify, /silent:pageVisible\|\|!state\.settings\.notification_sound/);
   assert.match(notify, /notice\.onclick=\(\)=>\{window\.focus\(\)/);
-  assert.match(html, /server-backed Web Push is not configured/);
+  // 0.5.100-dev: the panel no longer says Web Push is unconfigured — it now says exactly what a
+  // browser can and cannot do, because a tab CAN be woken while its worker is alive.
+  assert.match(html, /Call wake-ups on this tab/);
+  assert.match(html, /never once it is closed/);
 });
 
 test('tab title tracks total unread messages and CHATS badge has an independent local toggle', () => {

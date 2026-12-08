@@ -123,10 +123,15 @@ final class SereinCallControlConsumer implements AutoCloseable {
                     || !Arrays.equals(envelope.recipientDeviceId, localDeviceBytes)) {
                 throw new SecurityException("Signed control metadata does not match its routed event.");
             }
-            if (envelope.kind != 1 && envelope.kind != 2) throw new SecurityException("Unexpected call-control kind.");
+            if (envelope.kind != 1 && envelope.kind != 2 && envelope.kind != 9)
+                throw new SecurityException("Unexpected call-control kind.");
             setup = SereinCoreNative.decodeCallSetupBody(envelope.kind, envelope.body);
             if ((envelope.kind == 1 && setup.phase != 1 && setup.phase != 2)
-                    || (envelope.kind == 2 && setup.phase != 1)) throw new SecurityException("Unsupported call setup phase.");
+                    || (envelope.kind == 2 && setup.phase != 1)
+                    || (envelope.kind == 9 && (setup.phase != 1
+                        || setup.payload.length != SereinCallRejoinDriver.PAYLOAD_BYTES
+                        || (setup.payload[0] & 0xff) != (SereinCallRejoinDriver.BODY_TAG & 0xff))))
+                throw new SecurityException("Unsupported call setup phase.");
             return new VerifiedControl(callId, epoch, senderUserId, senderDeviceId,
                     localDeviceId, envelope.kind, setup.phase, setup.payload);
         } finally {

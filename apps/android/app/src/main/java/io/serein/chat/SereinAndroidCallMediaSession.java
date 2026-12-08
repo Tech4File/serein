@@ -53,6 +53,9 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
     private final long membershipEpoch;
     private final Listener listener;
     private final Context appContext;
+    private final int audioProfile;
+    private final int sampleRate;
+    private final int pcmFrameBytes;
     private final ArrayBlockingQueue<SereinCoreNative.CallMediaObject> incoming =
             new ArrayBlockingQueue<>(INCOMING_OBJECT_CAPACITY);
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -76,7 +79,9 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
     SereinAndroidCallMediaSession(SereinCallNativeTransport transport,
             SereinCoreNative.CallMediaHandle outbound, SereinCoreNative.CallMediaHandle inbound,
             UUID callId, UUID localDeviceId, UUID peerDeviceId, long membershipEpoch,
-            Context context, Listener listener) {
+            Context context, int audioProfile, Listener listener) {
+        if (audioProfile != SereinCallAudioProfile.OPUS && audioProfile != SereinCallAudioProfile.PCM16)
+            throw new IllegalArgumentException("The negotiated call audio profile is unsupported.");
         if (transport == null || outbound == null || inbound == null || callId == null
                 || localDeviceId == null || peerDeviceId == null || localDeviceId.equals(peerDeviceId)
                 || membershipEpoch < 1 || membershipEpoch > MAX_MOQT_VARINT || context == null || listener == null) {
@@ -91,7 +96,16 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
         this.membershipEpoch = membershipEpoch;
         this.listener = listener;
         this.appContext = context.getApplicationContext();
+        this.audioProfile = audioProfile;
+        this.sampleRate = audioProfile == SereinCallAudioProfile.PCM16
+                ? SereinCallAudioProfile.PCM16_SAMPLE_RATE : SAMPLE_RATE;
+        this.pcmFrameBytes = audioProfile == SereinCallAudioProfile.PCM16
+                ? SereinCallAudioProfile.PCM16_FRAME_BYTES : PCM_PACKET_BYTES;
     }
+
+    int audioProfile() { return audioProfile; }
+
+    private String profileLabel() { return SereinCallAudioProfile.describe(audioProfile); }
 
     /** Called only after an explicit user action and runtime microphone grant. */
     synchronized void start() {
@@ -103,7 +117,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
         try {
             transport.requestTrack(1, callId, membershipEpoch, localDeviceId, peerDeviceId, 1, PUBLISH_ALIAS);
             transport.requestTrack(2, callId, membershipEpoch, peerDeviceId, localDeviceId, 1, 0);
-            listener.onStatus("Requesting authenticated Opus media tracks; audio is not connected yet.");
+            listener.onStatus("Requesting authenticated " + profileLabel() + " media tracks; audio is not connected yet.");
         } catch (RuntimeException failure) {
             started.set(false);
             throw failure;
@@ -117,7 +131,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
         if ("request_error".equals(kind)) {
             int operation = event.optInt("operation", 0);
             if (operation != 1 && operation != 2) return false;
-            fail("The hub rejected the authenticated Opus track request.");
+            fail("The hub rejected the authenticated " + profileLabel() + " track request.");
             return true;
         }
         long epoch = event.optLong("membership_epoch", -1);
@@ -183,18 +197,19 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
 
     private void startMediaThread() {
         if (closed.get() || !started.get() || !publishAccepted || !subscriptionAccepted || mediaThread != null) return;
-        Thread thread = new Thread(this::runMedia, "serein-call-opus-media");
+        Thread thread = new Thread(this::runMedia, "serein-call-" + (audioProfile == SereinCallAudioProfile.PCM16 ? "pcm" : "opus") + "-media");
         thread.setDaemon(true);
         mediaThread = thread;
         thread.start();
     }
 
     private void runMedia() {
+        if (audioProfile == SereinCallAudioProfile.PCM16) { runPcmMedia(); return; }
         MediaCodec encoder = null;
         MediaCodec decoder = null;
         AudioTrack speaker = null;
         SereinCoreNative.CallPacketReassembler reassembler = null;
-        byte[] pcm = new byte[PCM_PACKET_BYTES];
+        byte[] pcm = new byte[pcmFrameBytes];
         long txPresentationUs = 0;
         try {
             MediaFormat encoderFormat = MediaFormat.createAudioFormat(OPUS_MIME, SAMPLE_RATE, CHANNEL_COUNT);
@@ -215,12 +230,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
             decoder.start();
             reassembler = new SereinCoreNative.CallPacketReassembler();
             speaker = createSpeaker();
-            int minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT);
-            if (minimum <= 0) throw new IllegalStateException("Android audio input format is unavailable.");
-            AudioRecord input = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                    Math.max(minimum * 2, PCM_PACKET_BYTES * 4));
+            AudioRecord input = createMicrophone(SAMPLE_RATE, PCM_PACKET_BYTES);
             recorder = input;
             if (input.getState() != AudioRecord.STATE_INITIALIZED)
                 throw new IllegalStateException("Android microphone could not initialize for this call.");
@@ -273,6 +283,78 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
         }
     }
 
+    /**
+     * Profile 2 path: no codec at all. Microphone PCM16 at 16 kHz is framed into
+     * 320-sample (640-byte, 20 ms) frames, encrypted per frame by the shared core,
+     * packetized into MOQT objects, and the reverse on playback. This is what
+     * makes an Android <-> iOS call possible, because Apple cannot encode Opus.
+     */
+    /**
+     * Capture is created only after the caller has verified OS microphone
+     * permission; both the explicit check and the SecurityException handled here
+     * fail closed instead of recording without consent.
+     */
+    private AudioRecord createMicrophone(int rate, int frameBytes) {
+        if (appContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            throw new IllegalStateException("Microphone permission is not granted on this device.");
+        int minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        if (minimum <= 0) throw new IllegalStateException("Android audio input format is unavailable.");
+        try {
+            return new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                    Math.max(minimum * 2, frameBytes * 4));
+        } catch (SecurityException denied) {
+            throw new IllegalStateException("Android denied microphone access for this call.", denied);
+        }
+    }
+
+    private void runPcmMedia() {
+        AudioTrack speaker = null;
+        SereinCoreNative.CallPacketReassembler reassembler = null;
+        byte[] pcm = new byte[pcmFrameBytes];
+        try {
+            reassembler = new SereinCoreNative.CallPacketReassembler();
+            speaker = createSpeaker(sampleRate, pcmFrameBytes);
+            AudioRecord input = createMicrophone(sampleRate, pcmFrameBytes);
+            recorder = input;
+            if (input.getState() != AudioRecord.STATE_INITIALIZED)
+                throw new IllegalStateException("Android microphone could not initialize for this call.");
+            enterCommunicationAudioMode();
+            input.startRecording();
+            listener.onStatus("Authenticated " + profileLabel() + " tracks are authorized. Microphone capture is active; waiting for bidirectional encrypted audio. NOT CONNECTED.");
+            while (!closed.get()) {
+                int filled = 0;
+                while (filled < pcm.length && !closed.get()) {
+                    int read = input.read(pcm, filled, pcm.length - filled, AudioRecord.READ_BLOCKING);
+                    if (read < 0) throw new IllegalStateException("Android microphone capture stopped unexpectedly.");
+                    filled += read;
+                }
+                if (closed.get()) break;
+                if (filled != pcmFrameBytes) throw new IllegalStateException("Microphone returned a malformed PCM16 frame.");
+                if (muted) Arrays.fill(pcm, (byte) 0);
+                sendEncodedFrame(pcm, pcmFrameBytes);
+                Arrays.fill(pcm, (byte) 0);
+                processIncoming(null, reassembler, null, speaker);
+            }
+        } catch (Exception failure) {
+            if (!closed.get()) fail(message(failure));
+        } finally {
+            Arrays.fill(pcm, (byte) 0);
+            SereinCoreNative.CallPacketReassembler packets = reassembler;
+            if (packets != null) packets.close();
+            if (recorder != null) {
+                try { if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) recorder.stop(); } catch (RuntimeException ignored) {}
+                try { recorder.release(); } catch (RuntimeException ignored) {}
+                recorder = null;
+            }
+            if (speaker != null) {
+                try { speaker.pause(); speaker.flush(); speaker.stop(); } catch (RuntimeException ignored) {}
+                try { speaker.release(); } catch (RuntimeException ignored) {}
+            }
+            restoreAudioMode();
+        }
+    }
+
     private void drainEncoder(MediaCodec encoder, MediaCodec.BufferInfo info) throws Exception {
         while (!closed.get()) {
             int index = encoder.dequeueOutputBuffer(info, 0);
@@ -289,16 +371,16 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
                 if (output != null && info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                     output.position(info.offset); output.limit(info.offset + info.size);
                     byte[] encoded = new byte[info.size]; output.get(encoded);
-                    sendEncodedFrame(encoded);
+                    sendEncodedFrame(encoded, MAX_OPUS_PACKET_BYTES);
                     Arrays.fill(encoded, (byte) 0);
                 }
             } finally { encoder.releaseOutputBuffer(index, false); }
         }
     }
 
-    private void sendEncodedFrame(byte[] opus) throws Exception {
-        if (opus == null || opus.length < 1 || opus.length > MAX_OPUS_PACKET_BYTES)
-            throw new IllegalStateException("Android Opus encoder returned an invalid packet size.");
+    private void sendEncodedFrame(byte[] opus, int maxBytes) throws Exception {
+        if (opus == null || opus.length < 1 || opus.length > maxBytes)
+            throw new IllegalStateException("Android " + profileLabel() + " encoder returned an invalid frame size.");
         byte[] encrypted = outbound.encryptEncodedFrame(opus);
         try {
             long firstObject = nextObjectId;
@@ -331,6 +413,15 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
                 byte[] opus = null;
                 try {
                     opus = inbound.decryptEncodedFrame(complete);
+                    if (decoder == null) {
+                        if (opus.length < 2 || opus.length % 2 != 0
+                                || opus.length > SereinCallAudioProfile.PCM16_FRAME_BYTES * 4)
+                            throw new IllegalStateException("Authenticated audio frame is not a bounded PCM16 frame.");
+                        int played = speaker.write(opus, 0, opus.length, AudioTrack.WRITE_BLOCKING);
+                        if (played < 0) throw new IllegalStateException("Android speaker playback failed.");
+                        if (played > 0) { inboundPlaybackObserved = true; maybeReportReady(); }
+                        continue;
+                    }
                     if (opus.length < 1 || opus.length > MAX_OPUS_PACKET_BYTES)
                         throw new IllegalStateException("Authenticated audio frame is not a bounded Opus packet.");
                     int index = decoder.dequeueInputBuffer(0);
@@ -364,7 +455,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
             throw new IllegalStateException("Android Opus decoder changed the negotiated PCM playback format.");
     }
 
-    private static void drainDecoder(MediaCodec decoder, MediaCodec.BufferInfo info, AudioTrack speaker) throws Exception {
+    private void drainDecoder(MediaCodec decoder, MediaCodec.BufferInfo info, AudioTrack speaker) throws Exception {
         while (true) {
             int index = decoder.dequeueOutputBuffer(info, 0);
             if (index == MediaCodec.INFO_TRY_AGAIN_LATER) return;
@@ -399,17 +490,19 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
         }
     }
 
-    private static AudioTrack createSpeaker() {
-        int minimum = AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO,
+    private static AudioTrack createSpeaker() { return createSpeaker(SAMPLE_RATE, PCM_PACKET_BYTES); }
+
+    private static AudioTrack createSpeaker(int rate, int frameBytes) {
+        int minimum = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT);
         if (minimum <= 0) throw new IllegalStateException("Android audio output format is unavailable.");
         AudioAttributes attributes = new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
-        AudioFormat format = new AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
+        AudioFormat format = new AudioFormat.Builder().setSampleRate(rate)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build();
         AudioTrack track = new AudioTrack.Builder().setAudioAttributes(attributes).setAudioFormat(format)
-                .setBufferSizeInBytes(Math.max(minimum * 2, PCM_PACKET_BYTES * 4))
+                .setBufferSizeInBytes(Math.max(minimum * 2, frameBytes * 4))
                 .setTransferMode(AudioTrack.MODE_STREAM).build();
         if (track.getState() != AudioTrack.STATE_INITIALIZED) {
             track.release();

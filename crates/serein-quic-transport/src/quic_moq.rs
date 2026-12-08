@@ -11,8 +11,14 @@ pub const MOQT_SETUP_STREAM_TYPE: u64 = 0x2f00;
 pub const CLIENT_CONTROL_STREAM_ID: u64 = 2;
 pub const SERVER_CONTROL_STREAM_ID: u64 = 3;
 pub const MAX_MOQT_REQUEST_STREAMS_PER_SESSION: usize = 16;
+/// A finished request stream is retired but stays in `local_request_ids` so a duplicate request ID
+/// is still refused. A long call outlives any small fixed budget of those, so the ID budget is a
+/// multiple of them; the live-request budget above is the real concurrency limit.
+pub const MAX_MOQT_REQUEST_IDS_PER_SESSION: usize = MAX_MOQT_REQUEST_STREAMS_PER_SESSION * 64;
+/// How many finished request streams keep a tombstone so a late QUIC retransmission of their
+/// response is still recognised as a duplicate instead of an unexpected stream.
+pub const MAX_RETIRED_REQUEST_STREAMS: usize = 64;
 pub const MAX_MOQT_REQUEST_STREAM_BYTES: usize = 8 * 1024;
-pub const MAX_MOQT_REQUEST_IDS_PER_SESSION: usize = 256;
 
 #[derive(Debug)]
 pub enum MoqtAdapterError {
@@ -70,6 +76,10 @@ struct IncomingRequestStream {
     request: Option<MoqtRequest>,
     response_sent: bool,
     response_fin_sent: bool,
+    /// Set once this side has answered and ended the stream. Like a retired outgoing stream it is
+    /// kept (for idempotent reassembly of retransmissions) but stops counting against the live
+    /// request-stream budget.
+    retired: bool,
 }
 
 struct OutgoingRequestStream {
@@ -77,6 +87,10 @@ struct OutgoingRequestStream {
     decoder: moqt::ControlStreamDecoder,
     request: MoqtRequest,
     response_seen: bool,
+    /// Set once the response has been received and the stream has ended. A finished stream keeps
+    /// its reassembler so a QUIC retransmission of already-delivered bytes stays idempotent, but it
+    /// no longer counts against the live request-stream budget.
+    retired: bool,
 }
 
 pub struct MoqtControlAdapter {
@@ -87,6 +101,7 @@ pub struct MoqtControlAdapter {
     incoming_requests: HashMap<u64, IncomingRequestStream>,
     outgoing_requests: HashMap<u64, OutgoingRequestStream>,
     outgoing_request_offsets: HashMap<u64, u64>,
+    retired_request_streams: std::collections::VecDeque<u64>,
     request_ids: HashSet<u64>,
     local_request_ids: HashSet<u64>,
     incoming_stream_type: Vec<u8>,
@@ -106,6 +121,7 @@ impl MoqtControlAdapter {
             incoming_requests: HashMap::new(),
             outgoing_requests: HashMap::new(),
             outgoing_request_offsets: HashMap::new(),
+            retired_request_streams: std::collections::VecDeque::new(),
             request_ids: HashSet::new(),
             local_request_ids: HashSet::new(),
             incoming_stream_type: Vec::new(),
@@ -190,7 +206,12 @@ impl MoqtControlAdapter {
             return Err(MoqtAdapterError::Protocol(moqt::MoqtError::SetupRequired));
         }
         if !self.is_local_bidirectional_request_stream(stream_id)
-            || self.outgoing_requests.len() >= MAX_MOQT_REQUEST_STREAMS_PER_SESSION
+            || self
+                .outgoing_requests
+                .values()
+                .filter(|stream| !stream.retired)
+                .count()
+                >= MAX_MOQT_REQUEST_STREAMS_PER_SESSION
             || self.outgoing_requests.contains_key(&stream_id)
         {
             return Err(MoqtAdapterError::InvalidRequestStream);
@@ -217,6 +238,7 @@ impl MoqtControlAdapter {
                 decoder: moqt::ControlStreamDecoder::new(),
                 request,
                 response_seen: false,
+                retired: false,
             },
         );
         self.outgoing_request_offsets
@@ -260,6 +282,9 @@ impl MoqtControlAdapter {
         self.outgoing_request_offsets.insert(stream_id, end);
         request_stream.response_sent = true;
         request_stream.response_fin_sent = fin;
+        // The answer ends the stream from this side; the request slot is free again, while the
+        // stream itself stays known so a retransmission of its request bytes is still idempotent.
+        request_stream.retired = fin;
         Ok(Frame::Stream {
             stream_id,
             offset,
@@ -369,7 +394,15 @@ impl MoqtControlAdapter {
             return Err(MoqtAdapterError::RequestStreamLimit);
         }
         if !self.incoming_requests.contains_key(&stream_id) {
-            if self.incoming_requests.len() >= MAX_MOQT_REQUEST_STREAMS_PER_SESSION {
+            // Only unanswered requests hold a slot: a peer that opens more than the live budget
+            // is still refused, but its earlier, completed requests must not accumulate into a
+            // refusal of new ones.
+            let live = self
+                .incoming_requests
+                .values()
+                .filter(|stream| !stream.retired)
+                .count();
+            if live >= MAX_MOQT_REQUEST_STREAMS_PER_SESSION {
                 return Err(MoqtAdapterError::RequestStreamLimit);
             }
             self.incoming_requests.insert(
@@ -380,6 +413,7 @@ impl MoqtControlAdapter {
                     request: None,
                     response_sent: false,
                     response_fin_sent: false,
+                    retired: false,
                 },
             );
         }
@@ -496,6 +530,24 @@ impl MoqtControlAdapter {
                 .map_err(MoqtAdapterError::Protocol)?;
             if !request_stream.response_seen {
                 return Err(MoqtAdapterError::InvalidRequestStream);
+            }
+        }
+        // A request stream carries exactly one response and QUIC never reuses its identifier, so
+        // a stream whose response has been received and ended is finished for good. Retiring it
+        // keeps the per-session request-stream budget a budget of *live* requests: a call issues
+        // one publish and one subscribe per media kind, and new ones must not be refused once the
+        // first few of those have completed.
+        let complete = request_stream.response_seen && request_stream.reassembler.is_finished();
+        if complete {
+            if let Some(stream) = self.outgoing_requests.get_mut(&stream_id) {
+                stream.retired = true;
+            }
+            self.retired_request_streams.push_back(stream_id);
+            while self.retired_request_streams.len() > MAX_RETIRED_REQUEST_STREAMS {
+                if let Some(oldest) = self.retired_request_streams.pop_front() {
+                    self.outgoing_requests.remove(&oldest);
+                    self.outgoing_request_offsets.remove(&oldest);
+                }
             }
         }
         Ok(events)
@@ -706,6 +758,76 @@ mod tests {
         assert!(
             matches!(events.as_slice(), [MoqtAdapterEvent::Request { stream_id: 4, request: MoqtRequest::Publish(message) }] if message.request_id == 12 && message.track_alias == 99)
         );
+    }
+
+    #[test]
+    fn completed_request_streams_do_not_exhaust_the_session_request_budget() {
+        let mut client =
+            MoqtControlAdapter::new(moqt::EndpointRole::Client, moqt::DRAFT_22_ALPN).unwrap();
+        let mut server =
+            MoqtControlAdapter::new(moqt::EndpointRole::Server, moqt::DRAFT_22_ALPN).unwrap();
+        let c_setup = wire(
+            client
+                .send_setup(&setup(moqt::EndpointRole::Client))
+                .unwrap(),
+        );
+        let s_setup = wire(
+            server
+                .send_setup(&setup(moqt::EndpointRole::Server))
+                .unwrap(),
+        );
+        server
+            .receive_stream(c_setup.0, c_setup.1, c_setup.2, &c_setup.3)
+            .unwrap();
+        client
+            .receive_stream(s_setup.0, s_setup.1, s_setup.2, &s_setup.3)
+            .unwrap();
+
+        // A long call issues one publish and one subscribe per media kind, and every group or
+        // renegotiation adds more. Each completed request must give its stream slot back, or the
+        // session starts refusing real work after the first sixteen of them.
+        let rounds = MAX_MOQT_REQUEST_STREAMS_PER_SESSION * 3;
+        for round in 0..rounds {
+            let stream_id = (round as u64) * 4;
+            let request = MoqtRequest::Subscribe(moqt::SubscribeMessage {
+                request_id: round as u64,
+                track: moqt::FullTrackName::new(vec![b"calls".to_vec()], b"audio".to_vec()).unwrap(),
+                parameters: vec![],
+            });
+            let outbound = wire(client
+                .send_request(stream_id, request, true)
+                .unwrap_or_else(|error| panic!("client refused request {round}: {error:?}")));
+            let received = server
+                .receive_stream(outbound.0, outbound.1, outbound.2, &outbound.3)
+                .unwrap_or_else(|error| panic!("server refused request {round}: {error:?}"));
+            assert_eq!(received.len(), 1, "server accepted request {round} without an event");
+            let reply = server
+                .send_request_response(
+                    stream_id,
+                    moqt::RequestResponse::SubscribeOk(moqt::SubscribeOkMessage {
+                        track_alias: 1,
+                        parameters: vec![],
+                        properties: vec![],
+                    }),
+                    true,
+                )
+                .unwrap();
+            let reply = wire(reply);
+            let events = client
+                .receive_stream(reply.0, reply.1, reply.2, &reply.3)
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(matches!(
+                events.as_slice(),
+                [MoqtAdapterEvent::RequestResponse { stream_id: seen, .. }] if *seen == stream_id
+            ));
+            // A retransmitted response stays a no-op after the stream has been retired.
+            assert!(client
+                .receive_stream(reply.0, reply.1, reply.2, &reply.3)
+                .unwrap()
+                .is_empty());
+        }
+        assert!(client.outgoing_requests.len() <= MAX_RETIRED_REQUEST_STREAMS + 1);
     }
 
     #[test]

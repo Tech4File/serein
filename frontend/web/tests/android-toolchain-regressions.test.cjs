@@ -29,7 +29,7 @@ test('Android media preview lambdas capture a final view and transfer cleanup av
   assert.match(engine, /catch\(Throwable abortError\)\{\}throw new java\.util\.concurrent\.CompletionException/);
 });
 
-test('Android URL query encoding uses a charset-name API available from minSdk 26', () => {
+test('Android URL query encoding uses a charset-name API available from minSdk 28', () => {
   const api = read('apps/android/app/src/main/java/io/serein/chat/SereinApi.java');
   assert.match(api, /private static String encodeQueryValue\(String value\)[\s\S]*?URLEncoder\.encode\(value, StandardCharsets\.UTF_8\.name\(\)\)/);
   assert.doesNotMatch(api, /URLEncoder\.encode\([^\n]*StandardCharsets\.UTF_8\)/);

@@ -1,0 +1,38 @@
+{
+  "certificates": {
+    "alien_server": {
+      "certificate_b64": "U1JJRAGSNOX3BQ5kpKRHReaVgoH6AAAAAAAAAAEEj22m7sIEhfKNEO3GP-udI94o1UOeUPBXUlNoCqmVxeARKWp5mGIBy8q8_5EBEg0eHGdOl4ixaLaZB3CserQnwQSioo-MqKnBp0Hzpmc6k-7JDAeG5S6rgYnyuOiNbX-veDoXo3O_aZaMsRYiX13k1TwkDL8S5bW3K3p9dIkBC7BqRzBFAiA1OAwHjiesQjrjx3IPfOPofC7w98QHlX7xSS56LXu9nQIhAOVR9is005Ci4rq3ksw239dH27UzCNZFDZeYNQIOhQt2",
+      "certificate_bytes": 231,
+      "generation": 1,
+      "name": "alien_server",
+      "pin_b64": "U1JJUAGSNOX3BQ5kpKRHReaVgoH6AAAAAAAAAAEEoqKPjKipwadB86ZnOpPuyQwHhuUuq4GJ8rjojW1_r3g6F6Nzv2mWjLEWIl9d5NU8JAy_EuW1tyt6fXSJAQuwag",
+      "server_id_hex": "9234e5f7050e64a4a44745e6958281fa"
+    },
+    "generation_1": {
+      "certificate_b64": "U1JJRAGgzUZ9yRZldLdZ6FuGw-iKAAAAAAAAAAEEj22m7sIEhfKNEO3GP-udI94o1UOeUPBXUlNoCqmVxeARKWp5mGIBy8q8_5EBEg0eHGdOl4ixaLaZB3CserQnwQTqVQHXEbUI5fijOUz_E6rC2XSkX-MYd8TWC8hSsKJJug_C8nNRiNgpyIMjZPFjeVJgceD6oW3WXlp40JcAG07BRjBEAiBC539MCdCFRz_43ptSJEepdFxH5guZ26AzJlfuie3CpAIgY6iFXBY74bRNKxY_US1PQCYRwhKli8qRb-xtCf8Hlqc",
+      "certificate_bytes": 230,
+      "generation": 1,
+      "name": "generation_1",
+      "pin_b64": "U1JJUAGgzUZ9yRZldLdZ6FuGw-iKAAAAAAAAAAEE6lUB1xG1COX4ozlM_xOqwtl0pF_jGHfE1gvIUrCiSboPwvJzUYjYKciDI2TxY3lSYHHg-qFt1l5aeNCXABtOwQ",
+      "server_id_hex": "a0cd467dc9166574b759e85b86c3e88a"
+    },
+    "generation_2": {
+      "certificate_b64": "U1JJRAGgzUZ9yRZldLdZ6FuGw-iKAAAAAAAAAAIENFh-hr9v2dPMdgxCNXMaT8Xnb_cbwxTvqDloUVj6UjBde-lmFVaVl_DB1da1hOIbMUCjkN55j60XPByWVtQWegTqVQHXEbUI5fijOUz_E6rC2XSkX-MYd8TWC8hSsKJJug_C8nNRiNgpyIMjZPFjeVJgceD6oW3WXlp40JcAG07BRzBFAiEAqu6jScarCz9W6dVolwkTRfTF84_HcokW38QgLAw-c3UCIA4TjkjRildmg4gYCd5BY8LHam4CWy_Aq-dqUM7P6rfm",
+      "certificate_bytes": 231,
+      "generation": 2,
+      "name": "generation_2",
+      "pin_b64": "U1JJUAGgzUZ9yRZldLdZ6FuGw-iKAAAAAAAAAAIE6lUB1xG1COX4ozlM_xOqwtl0pF_jGHfE1gvIUrCiSboPwvJzUYjYKciDI2TxY3lSYHHg-qFt1l5aeNCXABtOwQ",
+      "server_id_hex": "a0cd467dc9166574b759e85b86c3e88a"
+    }
+  },
+  "domain": "Serein/server-identity-certificate/v1\u0000",
+  "foreign_recovery_public_b64": "BKKij4yoqcGnQfOmZzqT7skMB4blLquBifK46I1tf694Ohejc79ployxFiJfXeTVPCQMvxLltbcren10iQELsGo",
+  "malformed": {
+    "future_generation_pin_b64": "U1JJUAGgzUZ9yRZldLdZ6FuGw-iKAAAAAAAAAAkE6lUB1xG1COX4ozlM_xOqwtl0pF_jGHfE1gvIUrCiSboPwvJzUYjYKciDI2TxY3lSYHHg-qFt1l5aeNCXABtOwQ",
+    "short_pin_b64": "U1JJUAGgzUZ9yRZldLdZ6FuGw-iKAAAAAAAAAAEE6lUB1xG1COX4ozlM_xOqwtl0pF_jGHfE1gvIUrCiSboPwvJzUYjYKciDI2TxY3lSYHHg-qFt1l5aeNCXABtO",
+    "wrong_magic_pin_b64": "U1JJWAGgzUZ9yRZldLdZ6FuGw-iKAAAAAAAAAAEE6lUB1xG1COX4ozlM_xOqwtl0pF_jGHfE1gvIUrCiSboPwvJzUYjYKciDI2TxY3lSYHHg-qFt1l5aeNCXABtOwQ",
+    "wrong_recovery_pin_b64": "U1JJUAGgzUZ9yRZldLdZ6FuGw-iKAAAAAAAAAAEEoqKPjKipwadB86ZnOpPuyQwHhuUuq4GJ8rjojW1_r3g6F6Nzv2mWjLEWIl9d5NU8JAy_EuW1tyt6fXSJAQuwag"
+  },
+  "note": "Deterministic, NON-SECRET Serein server-identity fixtures. The private keys are derived from published seeds in scripts/generate_server_identity_fixture.py and must never be used to serve a hub. Regenerate with `python3 scripts/generate_server_identity_fixture.py`.",
+  "recovery_public_b64": "BOpVAdcRtQjl-KM5TP8TqsLZdKRf4xh3xNYLyFKwokm6D8Lyc1GI2CnIgyNk8WN5UmBx4PqhbdZeWnjQlwAbTsE"
+}

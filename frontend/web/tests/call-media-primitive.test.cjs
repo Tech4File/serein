@@ -31,7 +31,8 @@ test('call-media sessions are gated by the shared handshake and are not exposed 
   assert.doesNotMatch(webUi, /runCallMediaSelfTest|Test local encryption/);
   assert.doesNotMatch(androidUi, /showCallReadinessScreen|CALL PREVIEW|minimizedCallPreviewMode/);
   assert.match(androidUi, /audioCallButton\.setEnabled\(enabled\)/);
-  assert.match(androidUi, /videoCallButton\.setEnabled\(enabled\)/);
+  assert.match(androidUi, /videoCallButton\.setEnabled\(false\)/);
+  assert.match(androidUi, /Android video calling is unavailable until camera capture, encoder\/decoder, and video playback are implemented/);
   assert.match(androidUi, /callController\.startConfirmedAudio\(\)/);
   assert.match(androidUi, /Both endpoint key layers are confirmed/);
   assert.match(androidUi, /NOT CONNECTED/);
@@ -39,7 +40,8 @@ test('call-media sessions are gated by the shared handshake and are not exposed 
   assert.match(read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaSession.java'), /MediaCodec/);
   assert.match(read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaSession.java'), /decryptEncodedFrame/);
   assert.doesNotMatch(iosUi, /SereinCallReadinessView|CALL PREVIEW|minimizedCallPreview/);
-  assert.match(iosUi, /authenticated QUIC\/MOQT client is not integrated on iOS/);
+  assert.match(iosUi, /calls\.startCall\(mediaMode: 1\)/);
+  assert.match(iosUi, /Video calling unavailable[^\n]+\.disabled\(true\)/);
   assert.doesNotMatch(androidUi, /Running the local shared-core test|Test local encryption|createCallMedia\(/);
   assert.doesNotMatch(iosUi, /runLocalTest|Test local encryption|createCallMediaSession\(layer1Secret/);
   assert.doesNotMatch(androidJni, /nativeNewCallMedia|serein_core_call_media_new/);
@@ -97,9 +99,16 @@ test('browser audio requests capture only after pinned endpoint confirmation and
   assert.match(readme, /Calling is in incremental implementation/);
   assert.match(readme, /opt-in experimental browser audio path/);
   assert.match(androidManifest, /android\.permission\.RECORD_AUDIO/);
-  assert.doesNotMatch(androidManifest, /android\.permission\.CAMERA/);
+  // The camera is a video-call requirement declared without being required at install time;
+  // an audio call never requests it (see call-permissions.test.cjs for the full table).
+  assert.match(androidManifest, /android\.permission\.CAMERA/);
+  assert.match(androidManifest, /android\.hardware\.camera" android:required="false"/);
   assert.match(read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java'), /requestPermissions\(new String\[\]\{android\.Manifest\.permission\.RECORD_AUDIO\}/);
-  assert.doesNotMatch(iosProject, /NSMicrophoneUsageDescription|NSCameraUsageDescription/);
+  assert.match(iosProject, /INFOPLIST_KEY_NSCameraUsageDescription/);
+  // iOS captures call audio only, so it declares the microphone purpose and the
+  // audio background mode, exactly like Android declares RECORD_AUDIO.
+  assert.match(iosProject, /INFOPLIST_KEY_NSMicrophoneUsageDescription/);
+  assert.match(iosProject, /INFOPLIST_KEY_UIBackgroundModes = audio/);
   assert.match(webUi, /id="profileAudio"[^>]*aria-label="Test audio call readiness"/);
   assert.match(webUi, /id="profileVideo"[^>]*aria-label="Test video call readiness"/);
   assert.match(webUi, /id="callReadinessDialog"/);
@@ -107,14 +116,17 @@ test('browser audio requests capture only after pinned endpoint confirmation and
   assert.match(webUi, /id="callPreviewVideo"[^>]*aria-pressed="false"/);
   assert.match(webUi, /setCallPreviewMode\(2\)/);
   assert.match(webUi, /call-preview-badge/);
-  assert.match(webUi, /class="call-preview-control" disabled/);
-  assert.match(webUi, /Browser audio is an opt-in test path, not a completed calling feature/);
+  assert.match(webUi, /id="callPreviewMute"[^>]*disabled/);
+  // The call surface is a stage with a docked control row, not a preview card.
+  assert.match(webUi, /class="call-stage-dock"/);
+  assert.match(webUi, /id="callPreviewEnd" class="call-stage-end"/);
+  assert.match(webUi, /Browser audio is opt-in and gated by the shared call lifecycle/);
   assert.match(webUi, /Enable encrypted audio/);
   assert.match(webAudio, /getUserMedia\(\{ audio: \{ channelCount: 1, sampleRate: 48000 \}, video: false \}\)/);
   assert.match(webAudio, /handshake\.mediaReady/);
-  assert.match(webAudio, /ENCRYPTED AUDIO FLOW VERIFIED · NOT CONNECTED/);
-  assert.match(webCss, /\.call-preview-mode button\[aria-pressed="true"\]/);
-  assert.match(webCss, /\.call-preview-control:disabled/);
+  assert.match(webAudio, /ENCRYPTED AUDIO FLOW DETECTED · PEER PROOF PENDING/);
+  assert.match(webCss, /\.call-stage-pill\[aria-pressed="true"\]/);
+  assert.match(webCss, /\.call-stage-dock-button:disabled/);
   assert.match(webCss, /@media\(max-width:520px\)\{#callReadinessDialog\.call-preview-dialog/);
   assert.match(webCss, /call-preview-dialog button:focus-visible/);
   assert.doesNotMatch(webUi, /runCallMediaSelfTest|Test local encryption/);
@@ -363,12 +375,12 @@ test('two Web endpoints complete routed signed setup, confirm both layers, and c
   const relayNonce = webcrypto.getRandomValues(new Uint8Array(32));
   const outA = [], outB = [], sentWires = [];
   const a = sandbox.SereinCallHandshakeCoordinator.create({ core, deviceCrypto: device,
-    callId, membershipEpoch: 1, relayNonce, mediaMode: 1, initiator: true,
+    callId, membershipEpoch: 1, relayNonce, mediaMode: 1, mediaProfile: 2, initiator: true,
     localDeviceId: deviceA, peerDeviceId: deviceB, localSigningKeyPair: keyA,
     peerSigningPublicJwk: keyB.publicJwk, sendControl: wire => { outA.push(wire.slice()); sentWires.push(wire); },
   });
   const b = sandbox.SereinCallHandshakeCoordinator.create({ core, deviceCrypto: device,
-    callId, membershipEpoch: 1, relayNonce, mediaMode: 1, initiator: false,
+    callId, membershipEpoch: 1, relayNonce, mediaMode: 1, mediaProfile: 2, initiator: false,
     localDeviceId: deviceB, peerDeviceId: deviceA, localSigningKeyPair: keyB,
     peerSigningPublicJwk: keyA.publicJwk, sendControl: wire => { outB.push(wire.slice()); sentWires.push(wire); },
   });
@@ -467,7 +479,7 @@ test('Android JNI and iOS Swift expose the same handshake-gated opaque media pat
 });
 
 
-test('Android routes confirmed audio through its single QUIC/MOQT poll pump while unsupported video and iOS stay disabled', () => {
+test('Android routes confirmed audio through its single QUIC/MOQT poll pump while unsupported video stays disabled', () => {
   const android = read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java');
   const ios = read('apps/ios/SereinChat/SereinProductView.swift');
   assert.doesNotMatch(android, /CALL PREVIEW|showCallReadinessScreen|minimizedCallPreviewMode|Return to preview/);
@@ -487,12 +499,85 @@ test('Android routes confirmed audio through its single QUIC/MOQT poll pump whil
   assert.match(android, /Android video capture\/playback is not implemented/);
   assert.match(android, /NOT CONNECTED/);
   assert.doesNotMatch(ios, /CALL PREVIEW|SereinCallReadinessView|SereinCallMode|minimizedCallPreview|Audio preview|Video preview/);
-  assert.match(ios, /Audio calling unavailable[^\n]+\.disabled\(true\)/);
+  assert.match(ios, /calls\.startCall\(mediaMode: 1\)/);
   assert.match(ios, /Video calling unavailable[^\n]+\.disabled\(true\)/);
   assert.doesNotMatch(android + ios, /Call connected|Connected · 00:/);
 });
 
-test('iOS QUIC call configuration is bound to the pinned HTTPS identity and a short-lived device ticket', () => {
+test('iOS QUIC connection controller owns one bounded event pump but never claims call/media readiness', () => {
+  const controller = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinCallConnectionController.swift'), 'utf8');
+  const transport = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinCallNativeTransport.swift'), 'utf8');
+  const project = fs.readFileSync(path.join(root, 'apps/ios/SereinChat.xcodeproj/project.pbxproj'), 'utf8');
+  assert.match(controller, /api\.quicCallClientConfig\(\)/);
+  assert.match(controller, /Task\.detached\(priority: \.userInitiated\)/);
+  assert.match(controller, /poll\(timeoutMilliseconds: 250\)/);
+  assert.match(controller, /boundedEventBatch\.count <= 128 \* 1024/);
+  assert.match(controller, /state == \.transportReady/);
+  assert.doesNotMatch(controller, /\.connected|mediaReady\s*=\s*true|call_connected\s*=\s*true/);
+  assert.match(transport, /value\["call_connected"\] as\? Bool == false/);
+  assert.match(transport, /value\["media_ready"\] as\? Bool == false/);
+  assert.match(project, /SereinCallConnectionController\.swift in Sources/);
+});
+
+test('iOS has a registered bounded signed call-session control adapter, but it cannot claim media readiness', () => {
+  const session = read('apps/ios/SereinChat/SereinCallSessionControl.swift');
+  const connection = read('apps/ios/SereinChat/SereinCallConnectionController.swift');
+  const project = read('apps/ios/SereinChat.xcodeproj/project.pbxproj');
+  assert.match(session, /createOneToOne\(callID: UUID, recipientUserID: UUID, recipientDeviceIDs: \[UUID\], mediaMode: UInt8\)/);
+  assert.match(session, /callControlSigningBytes/);
+  assert.match(session, /encodeSignedCallControl/);
+  assert.match(session, /transport\.sendSignedCallControl\(wire\)/);
+  assert.match(session, /decodeCanonicalBase64URL/);
+  assert.match(session, /static func decodeHubEvent/);
+  assert.match(session, /struct SereinCallHubEvent/);
+  assert.match(session, /static let knownKinds: Set<String> = \[/);
+  assert.match(session, /func sendSetupControl\(_ wire: Data\)/);
+  assert.match(session, /func answerInvite\(_ event: SereinCallHubEvent\)/);
+  assert.match(session, /func answerInvite/);
+  assert.match(session, /func declineInvite/);
+  assert.match(session, /func endCall/);
+  assert.doesNotMatch(session, /mediaReady\s*=\s*true|Connected/);
+  assert.match(connection, /func sendSignedCallControl\(_ wire: Data\) async throws/);
+  assert.match(connection, /func requestTrack\(/);
+  assert.match(connection, /func sendMediaObject\(/);
+  assert.match(project, /SereinCallSessionControl\.swift in Sources/);
+});
+
+test('iOS call coordinator drives the signed lifecycle and only reports Connected after verified bidirectional media', () => {
+  const coordinator = read('apps/ios/SereinChat/SereinCallCoordinator.swift');
+  const view = read('apps/ios/SereinChat/SereinCallView.swift');
+  const project = read('apps/ios/SereinChat.xcodeproj/project.pbxproj');
+  assert.match(project, /SereinCallCoordinator\.swift in Sources/);
+  assert.match(project, /SereinCallView\.swift in Sources/);
+  assert.match(coordinator, /SereinCallControlConsumer\(localDeviceID:/);
+  assert.match(coordinator, /SereinCallHandshakeCoordinator\(/);
+  assert.match(coordinator, /resolvePinnedCallDevice/);
+  assert.match(coordinator, /decodeHubEvent/);
+  assert.match(coordinator, /ringDeadlineSeconds: UInt64 = 120/);
+  assert.match(coordinator, /setupDeadlineSeconds: UInt64 = 60/);
+  assert.match(coordinator, /confirmLayer1\(\)/);
+  assert.match(coordinator, /confirmLayer2\(\)/);
+  assert.match(coordinator, /SereinCallAudioMedia\(/);
+  assert.match(read('apps/ios/SereinChat/SereinCallAudioMedia.swift'),
+    /guard sentAny, receivedAny, publishReady, subscribeReady else \{ return \}/);
+  assert.match(coordinator, /try\? lifecycle\?\.mediaReady\(\)/);
+  assert.match(coordinator, /case connected/);
+  assert.match(view, /calls\.mediaConnected \? "Encrypted audio verified in both directions"/);
+  assert.match(view, /calls\.toggleMute\(\)/);
+  assert.match(view, /calls\.toggleSpeaker\(\)/);
+  assert.match(view, /calls\.connectedElapsed/);
+});
+
+test('iOS resolvePinnedCallDevice only returns locally pinned peer signers', () => {
+  const engine = read('apps/ios/SereinChat/SereinChatEngine.swift');
+  assert.match(engine, /func resolvePinnedCallDevice\(userID: UUID, deviceID: UUID\) throws -> SereinPinnedCallDevice\?/);
+  assert.match(engine, /previousSigningPublicKey\(userID: contact\.user_id, deviceID: peer\.id\)/);
+  assert.match(engine, /isPinned: true/);
+  assert.match(engine, /guard userID\.uuidString\.lowercased\(\) == contact\.user_id\.lowercased\(\)/);
+  assert.match(engine, /var callEligiblePeerDeviceIDs/);
+});
+
+test('iOS QUIC call configuration is bound to the pinned HTTPS identity and a short-lived device ticket', () => { 
   const api = read('apps/ios/SereinChat/SereinAPI.swift');
   assert.match(api, /func quicCallClientConfig\(\) async throws -> Data/);
   assert.match(api, /request\("\/api\/v1\/quic\/session-ticket", method: "POST"/);
@@ -504,10 +589,10 @@ test('iOS QUIC call configuration is bound to the pinned HTTPS identity and a sh
   assert.match(api, /verifyServerIdentityProof\(certificate: certificate, challenge: challenge, signature: signature\)/);
   assert.match(api, /initial_destination_cid_b64/);
   assert.match(api, /session_token/);
-  assert.match(read('apps/ios/SereinChat/SereinProductView.swift'), /Audio calling unavailable[^\n]+\.disabled\(true\)/);
+  assert.match(read('apps/ios/SereinChat/SereinProductView.swift'), /calls\.startCall\(mediaMode: 1\)/);
 });
 
-test('Android Opus lifecycle is permission-gated, bounded, and reports connected only after bidirectional playback', () => {
+test('Android audio lifecycle is permission-gated, bounded, and reports connected only after bidirectional playback', () => {
   const activity = read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java');
   const controller = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallController.java');
   const adapter = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaController.java');
@@ -519,7 +604,7 @@ test('Android Opus lifecycle is permission-gated, bounded, and reports connected
   assert.match(controller, /callLifecycle\.confirmLayer2\(\)/);
   assert.match(controller, /hubMemberJoined \|\| !endpointKeysConfirmed/);
   assert.match(controller, /callLifecycle\.verifyMembershipEpoch\(joinedEpoch, joinedEpoch\)/);
-  assert.match(controller, /activeCallId, localDevice, activePeerDeviceId, activeMembershipEpoch, callLifecycle/);
+  assert.match(controller, /activeCallId, localDevice, activePeerDeviceId, activeMembershipEpoch,\s*activeMediaProfile/);
   assert.match(adapter, /lifecycle\.mediaReady\(\)/);
   assert.match(controller, /handshake\.localOutboundMediaSession\(1\)/);
   assert.match(controller, /handshake\.localInboundMediaSession\(1\)/);
@@ -549,7 +634,7 @@ test('Android mute and speaker controls are visible only for a confirmed live au
   const adapter = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaController.java');
   const media = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaSession.java');
   const manifest = read('apps/android/app/src/main/AndroidManifest.xml');
-  assert.match(activity, /message\.startsWith\("Connected: encrypted Opus is flowing in both directions"\)/);
+  assert.match(activity, /text\.startsWith\("Connected: encrypted "\)/);
   assert.match(activity, /boolean visible=callMediaConnected&&activeControlCallId!=null/);
   assert.match(activity, /callActionRow\.setVisibility\(visible\?View\.VISIBLE:View\.GONE\)/);
   assert.match(activity, /muteCallButton\.setOnClickListener\(v->toggleCallMute\(\)\)/);

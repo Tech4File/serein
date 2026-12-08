@@ -1829,6 +1829,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -2043,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "serein-api"
-version = "0.5.43-dev"
+version = "0.6.11-dev"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2060,6 +2061,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serein-core",
+ "serein-quic-core",
  "serein-quic-transport",
  "sha2 0.10.9",
  "sha2 0.11.1",
@@ -2069,12 +2071,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
  "zeroize",
 ]
 
 [[package]]
 name = "serein-call-client"
-version = "0.5.43-dev"
+version = "0.6.11-dev"
 dependencies = [
  "base64 0.22.1",
  "jni",
@@ -2089,12 +2092,15 @@ dependencies = [
 
 [[package]]
 name = "serein-core"
-version = "0.5.43-dev"
+version = "0.6.11-dev"
 dependencies = [
  "aes-gcm",
+ "base64 0.22.1",
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "p256",
+ "rand_core 0.6.4",
+ "serde_json",
  "serein-quic-core",
  "sha2 0.11.1",
  "x25519-dalek",
@@ -2103,15 +2109,15 @@ dependencies = [
 
 [[package]]
 name = "serein-moq-engine"
-version = "0.5.43-dev"
+version = "0.6.11-dev"
 
 [[package]]
 name = "serein-quic-core"
-version = "0.5.43-dev"
+version = "0.6.11-dev"
 
 [[package]]
 name = "serein-quic-transport"
-version = "0.5.43-dev"
+version = "0.6.11-dev"
 dependencies = [
  "base64 0.22.1",
  "p256",

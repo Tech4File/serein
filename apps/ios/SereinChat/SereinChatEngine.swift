@@ -58,6 +58,7 @@ struct SereinPeerKey: Identifiable {
     let publicJWK: [String: Any]
     let layer2PublicJWK: [String: Any]
     let trusted: Bool
+    let platform: String
     let key: SymmetricKey
     let layer2Key: SymmetricKey
 }
@@ -136,6 +137,68 @@ final class SereinChatEngine: ObservableObject {
             await poll()
             notificationsArmed = true
         } catch { status = error.localizedDescription }
+    }
+
+    /// Deterministic, directory-derived call audio profile. Both endpoints
+    /// compute this from the same authenticated directory data, so no extra
+    /// negotiation message is needed: an Apple client cannot encode Opus, so any
+    /// call that involves an iOS device uses the raw PCM profile.
+    static func negotiatedAudioProfile(localPlatform: String, peerPlatforms: [String]) -> UInt16 {
+        // The canonical rule lives in the shared Rust core that ships inside this
+        // app build; this helper only maps platform names to the core's codes and
+        // folds every peer into the single profile the call will use.
+        let local = platformCode(localPlatform)
+        var profile = SereinCoreBridge.callAudioProfile(localPlatform: local, peerPlatform: local)
+        for peer in peerPlatforms {
+            profile = max(profile, SereinCoreBridge.callAudioProfile(localPlatform: local, peerPlatform: platformCode(peer)))
+        }
+        return profile
+    }
+
+    static func platformCode(_ name: String) -> UInt8 {
+        switch name.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "ios", "ipados": return SereinCoreBridge.CallPlatform.ios.rawValue
+        case "android": return SereinCoreBridge.CallPlatform.android.rawValue
+        case "web", "browser": return SereinCoreBridge.CallPlatform.web.rawValue
+        default: return SereinCoreBridge.CallPlatform.unknown.rawValue
+        }
+    }
+
+    var callAudioProfile: UInt16 {
+        SereinChatEngine.negotiatedAudioProfile(localPlatform: "ios",
+            peerPlatforms: callEligiblePeerPlatforms)
+    }
+
+    var callEligiblePeerPlatforms: [String] {
+        peerKeys.filter(\.trusted).map(\.platform)
+    }
+
+    var callLocalUserID: UUID? { api.user.flatMap { UUID(uuidString: $0.id) } }
+    var callLocalDeviceID: UUID? { api.currentDevice.flatMap { UUID(uuidString: $0.id) } }
+    var callPeerUserID: UUID? { UUID(uuidString: contact.user_id) }
+    var callEligiblePeerDeviceIDs: [UUID] {
+        guard ready, !archived, !contact.isReadOnly else { return [] }
+        return peerKeys.filter(\.trusted).compactMap { UUID(uuidString: $0.id) }
+    }
+
+    func callSigningKey() throws -> P256.Signing.PrivateKey {
+        guard ready, !archived, let user = api.user, let device = api.currentDevice else { throw ChatError.deviceUnavailable }
+        return try SereinDeviceCrypto.loadOrCreateSigning(userID: user.id, deviceID: device.id)
+    }
+
+    func resolvePinnedCallDevice(userID: UUID, deviceID: UUID) throws -> SereinPinnedCallDevice? {
+        guard userID.uuidString.lowercased() == contact.user_id.lowercased(),
+              let peer = peerKeys.first(where: { $0.id.lowercased() == deviceID.uuidString.lowercased() && $0.trusted }),
+              let signer = local?.previousSigningPublicKey(userID: contact.user_id, deviceID: peer.id),
+              let xText = signer["x"] as? String, let yText = signer["y"] as? String,
+              let x = SereinDeviceCrypto.base64URLDecode(xText), let y = SereinDeviceCrypto.base64URLDecode(yText),
+              x.count == 32, y.count == 32 else { return nil }
+        let sec1 = Data([4]) + x + y
+        _ = try P256.Signing.PublicKey(x963Representation: sec1)
+        let fingerprint = Data(SHA256.hash(data: sec1))
+        guard fingerprint.count == 32 else { throw ChatError.keyDirectoryMismatch }
+        return SereinPinnedCallDevice(userID: userID, deviceID: deviceID, signingPublicSEC1: sec1,
+                                      signingFingerprint: fingerprint, isPinned: true)
     }
 
     var peerStatus: String {
@@ -217,7 +280,8 @@ final class SereinChatEngine: ObservableObject {
             else if trustedBundle { try local?.trust(userID:contact.user_id,deviceID:target.id,fingerprint:fingerprint,ratchetVersion:ratchetVersion,keyEpoch:keyEpoch,signingPublicJWK:pinnedSigner ?? signingJWK);old=fingerprint;oldVersion=ratchetVersion }
             next.append(SereinPeerKey(id: target.id, name: target.name, fingerprint: fingerprint, previousFingerprint: firstSeen ? "" : old,
                 ratchetVersion: ratchetVersion, previousRatchetVersion: oldVersion, publicJWK: jwk, layer2PublicJWK: layer2JWK,
-                trusted: trustedBundle, key: key, layer2Key: layer2Key))
+                trusted: trustedBundle, platform: (entry["platform"] as? String) ?? "",
+                key: key, layer2Key: layer2Key))
         }
         activeDevices = latestDevices
         peerKeys = next

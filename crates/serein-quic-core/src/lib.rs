@@ -6,19 +6,27 @@
 //! `serein-core::quic_crypto` module also provides QUIC v1 Initial packet
 //! protection/encoding and Retry integrity verification, reusing existing
 //! core crypto dependencies.
-//! The workspace still has no TLS 1.3 handshake, loss recovery, congestion
-//! control, sockets, WebTransport, MOQT wire session, or usable call path. Do
-//! not expose these foundations as a transport or enable call UI on their
-//! strength. This crate itself is dependency-free; implementation proceeds in
-//! small, independently tested milestones.
+//! This crate is the dependency-free protocol core: framing, packet protection,
+//! MOQT codecs, RFC 9002 RTT/loss detection, the RFC 9002 NewReno congestion
+//! controller with its §7.7 pacer, and RFC 9000 §4 flow control in both forms:
+//! connection-level (`flow_control`) and per-stream (`stream_flow`). TLS 1.3 lives in `serein-quic-transport` (`rustls`), the UDP
+//! event loop lives in the backend's `quic_server`, and the call hub is the
+//! backend's `call_hub`. The transport layer above now answers a Retry round,
+//! sends stateless resets, validates a new path before migrating, and re-keys on
+//! the RFC 9001 §6 key phase; what it still lacks is an independent protocol
+//! review and cross-implementation interop, so calls stay
+//! `source_implemented_unverified` everywhere they are described.
 
 #![forbid(unsafe_code)]
 
+pub mod congestion;
+pub mod flow_control;
 pub mod frame;
 pub mod moqt;
 pub mod moqt_datagram;
 pub mod packet;
 pub mod recovery;
+pub mod stream_flow;
 pub mod transport_parameters;
 pub use frame::{decode_frames, encode_frames, Frame, FrameEncodeError, FrameParseError};
 pub use packet::{
@@ -26,6 +34,7 @@ pub use packet::{
     truncate_packet_number, LongHeader, LongPacketType, PacketHeaderError, PacketNumberError,
     ShortHeader, MAX_QUIC_PACKET_NUMBER, QUIC_V1_VERSION,
 };
+pub use congestion::{initial_window_bytes, minimum_window_bytes, CongestionController, CongestionError};
 pub use recovery::{
     ack_frame_ranges, AckOutcome, AckRange, RecoveryError, RecoveryState, SentPacket,
 };

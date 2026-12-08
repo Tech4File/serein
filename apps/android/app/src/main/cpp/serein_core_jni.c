@@ -34,7 +34,10 @@ static jbyteArray copy_to_java(JNIEnv *env, const uint8_t *bytes, size_t length)
 JNIEXPORT jbyteArray JNICALL
 Java_io_serein_chat_SereinCoreNative_nativeEncodeCallSetupBody(JNIEnv *env, jclass ignored, jint kind, jint phase, jbyteArray payload_array) {
     (void)ignored;
-    if ((kind != 1 && kind != 2) || phase < 1 || phase > 255) return NULL;
+    /* Every kind the protocol declares (1,2 key setup; 9 rejoin; 11 readiness) is
+     * accepted here and validated canonically by the shared core, so a binding can
+     * never be narrower than the core it wraps. */
+    if (kind < 1 || kind > 12 || phase < 1 || phase > 255) return NULL;
     jsize payload_len = 0;
     uint8_t *payload = read_array(env, payload_array, -1, &payload_len);
     if (payload == NULL || payload_len < 1 || payload_len > 104) { wipe_free(payload, payload_len > 0 ? (size_t)payload_len : 0); return NULL; }
@@ -49,7 +52,7 @@ Java_io_serein_chat_SereinCoreNative_nativeEncodeCallSetupBody(JNIEnv *env, jcla
 JNIEXPORT jbyteArray JNICALL
 Java_io_serein_chat_SereinCoreNative_nativeDecodeCallSetupBody(JNIEnv *env, jclass ignored, jint kind, jbyteArray body_array) {
     (void)ignored;
-    if (kind != 1 && kind != 2) return NULL;
+    if (kind < 1 || kind > 12) return NULL;
     jsize body_len = 0;
     uint8_t *body = read_array(env, body_array, -1, &body_len);
     if (body == NULL || body_len < 3 || body_len > 110) { wipe_free(body, body_len > 0 ? (size_t)body_len : 0); return NULL; }
@@ -70,7 +73,7 @@ Java_io_serein_chat_SereinCoreNative_nativeDecodeCallSetupBody(JNIEnv *env, jcla
 JNIEXPORT jbyteArray JNICALL
 Java_io_serein_chat_SereinCoreNative_nativeCallControlSigningBytes(JNIEnv *env,jclass ignored,jint kind,jbyteArray call_array,jlong epoch,
     jbyteArray sender_array,jbyteArray recipient_array,jbyteArray nonce_array,jbyteArray body_array){
-    (void)ignored;if(kind<1||kind>8||epoch<=0)return NULL;jsize body_len=0;
+    (void)ignored;if(kind<1||kind>11||epoch<=0)return NULL;jsize body_len=0;
     uint8_t *call=read_array(env,call_array,16,NULL),*sender=read_array(env,sender_array,16,NULL),*recipient=read_array(env,recipient_array,16,NULL);
     uint8_t *nonce=read_array(env,nonce_array,32,NULL),*body=read_array(env,body_array,-1,&body_len);
     if(!call||!sender||!recipient||!nonce||!body||body_len<1||body_len>65536){wipe_free(call,16);wipe_free(sender,16);wipe_free(recipient,16);wipe_free(nonce,32);wipe_free(body,body_len>0?(size_t)body_len:0);return NULL;}
@@ -83,7 +86,7 @@ Java_io_serein_chat_SereinCoreNative_nativeCallControlSigningBytes(JNIEnv *env,j
 JNIEXPORT jbyteArray JNICALL
 Java_io_serein_chat_SereinCoreNative_nativeEncodeCallControl(JNIEnv *env,jclass ignored,jint kind,jbyteArray call_array,jlong epoch,
     jbyteArray sender_array,jbyteArray recipient_array,jbyteArray nonce_array,jbyteArray body_array,jbyteArray signature_array){
-    (void)ignored;if(kind<1||kind>8||epoch<=0)return NULL;jsize body_len=0,signature_len=0;
+    (void)ignored;if(kind<1||kind>11||epoch<=0)return NULL;jsize body_len=0,signature_len=0;
     uint8_t *call=read_array(env,call_array,16,NULL),*sender=read_array(env,sender_array,16,NULL),*recipient=read_array(env,recipient_array,16,NULL);
     uint8_t *nonce=read_array(env,nonce_array,32,NULL),*body=read_array(env,body_array,-1,&body_len),*signature=read_array(env,signature_array,-1,&signature_len);
     if(!call||!sender||!recipient||!nonce||!body||!signature||body_len<1||body_len>65536||signature_len<8||signature_len>72){
@@ -530,6 +533,59 @@ Java_io_serein_chat_SereinCoreNative_nativeCallLifecycleDevice(JNIEnv *env, jcla
     return result;
 }
 
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallMediaRejoinTag(JNIEnv *env, jclass ignored, jlong raw_handle,
+    jbyteArray nonce_array, jbyteArray output_array) {
+    (void)ignored;
+    SereinCallMediaSession *handle = (SereinCallMediaSession *)(uintptr_t)raw_handle;
+    uint8_t *nonce = read_array(env, nonce_array, 32, NULL);
+    if (!handle || !nonce || !output_array || (*env)->GetArrayLength(env, output_array) != 32) {
+        wipe_free(nonce, 32);
+        return -1;
+    }
+    uint8_t tag[32] = {0};
+    int32_t status = serein_core_call_media_rejoin_tag(handle, nonce, tag);
+    wipe_free(nonce, 32);
+    if (status == 1) {
+        (*env)->SetByteArrayRegion(env, output_array, 0, 32, (const jbyte *)tag);
+    }
+    memset(tag, 0, sizeof(tag));
+    return status;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallMediaVerifyRejoin(JNIEnv *env, jclass ignored,
+    jlong raw_handle, jbyteArray nonce_array, jbyteArray peer_tag_array) {
+    (void)ignored;
+    SereinCallMediaSession *handle = (SereinCallMediaSession *)(uintptr_t)raw_handle;
+    uint8_t *nonce = read_array(env, nonce_array, 32, NULL);
+    uint8_t *peer_tag = read_array(env, peer_tag_array, 32, NULL);
+    if (!handle || !nonce || !peer_tag) {
+        wipe_free(nonce, 32);
+        wipe_free(peer_tag, 32);
+        return -1;
+    }
+    int32_t status = serein_core_call_media_verify_rejoin(handle, nonce, peer_tag);
+    wipe_free(nonce, 32);
+    wipe_free(peer_tag, 32);
+    return status;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallAudioProfile(JNIEnv *env, jclass ignored,
+    jint local_platform, jint peer_platform) {
+    (void)env; (void)ignored;
+    if (local_platform < 0 || local_platform > 255 || peer_platform < 0 || peer_platform > 255) return -1;
+    return serein_core_call_audio_profile((uint8_t)local_platform, (uint8_t)peer_platform);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallAudioFrameBytes(JNIEnv *env, jclass ignored, jint profile) {
+    (void)env; (void)ignored;
+    if (profile < 0 || profile > 0xffff) return -1;
+    return (jint)serein_core_call_audio_frame_bytes((uint16_t)profile);
+}
+
 JNIEXPORT jlong JNICALL
 Java_io_serein_chat_SereinCoreNative_nativeCallLifecycleTransition(JNIEnv *env, jclass ignored, jlong raw_handle,
     jint operation, jlong expected_epoch, jlong peer_epoch, jint end_reason, jlong monotonic_ms) {
@@ -548,7 +604,9 @@ Java_io_serein_chat_SereinCoreNative_nativeCallLifecycleTransition(JNIEnv *env, 
         case 3: status = serein_core_call_lifecycle_layer1_confirmed(handle); break;
         case 4: status = serein_core_call_lifecycle_layer2_confirmed(handle); break;
         case 5: status = serein_core_call_lifecycle_media_ready(handle, now); break;
+        case 9: status = serein_core_call_lifecycle_mutual_media_confirmed(handle); break;
         case 6: status = serein_core_call_lifecycle_begin_reconnect(handle, now); break;
+        case 8: status = serein_core_call_lifecycle_resume_connected(handle, now); break;
         case 7:
             if (end_reason >= 1 && end_reason <= 8)
                 status = serein_core_call_lifecycle_end(handle, (uint8_t)end_reason, now);
@@ -556,6 +614,101 @@ Java_io_serein_chat_SereinCoreNative_nativeCallLifecycleTransition(JNIEnv *env, 
         default: break;
     }
     return status;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallLifecycleMutualMediaReady(JNIEnv *env, jclass ignored, jlong raw_handle) {
+    (void)env; (void)ignored;
+    return serein_core_call_lifecycle_mutual_media_ready((const SereinCallLifecycle *)(uintptr_t)raw_handle);
+}
+
+/* Mutual media readiness: declare/profile exchange plus the decoded-frame proof.
+ * Media keys never cross this boundary; only the public profile and nonces do. */
+JNIEXPORT jlong JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeMediaReadinessNew(JNIEnv *env, jclass ignored,
+    jint profile, jint sample_rate, jint frame_bytes, jbyteArray nonce_array) {
+    (void)ignored;
+    if (profile < 1 || profile > 2 || sample_rate <= 0 || sample_rate > 192000
+        || frame_bytes <= 0 || frame_bytes > 4096) return 0;
+    uint8_t *nonce = read_array(env, nonce_array, 32, NULL);
+    if (!nonce) return 0;
+    SereinMediaReadiness *handle = serein_core_media_readiness_new(
+        (uint8_t)profile, (uint32_t)sample_rate, (uint16_t)frame_bytes, nonce);
+    wipe_free(nonce, 32);
+    return (jlong)(uintptr_t)handle;
+}
+
+JNIEXPORT void JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeMediaReadinessFree(JNIEnv *env, jclass ignored, jlong raw_handle) {
+    (void)env; (void)ignored;
+    serein_core_media_readiness_free((SereinMediaReadiness *)(uintptr_t)raw_handle);
+}
+
+static jbyteArray media_readiness_body(JNIEnv *env, SereinMediaReadiness *handle, jint decoded_frames, int declare) {
+    uint8_t body[128] = {0};
+    const intptr_t written = declare
+        ? serein_core_media_readiness_declare_body(handle, body, sizeof(body))
+        : serein_core_media_readiness_proof_body(handle, (uint32_t)decoded_frames, body, sizeof(body));
+    jbyteArray result = (written > 0 && (size_t)written <= sizeof(body))
+        ? copy_to_java(env, body, (size_t)written) : NULL;
+    wipe_bytes(body, sizeof(body));
+    return result;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeMediaReadinessDeclareBody(JNIEnv *env, jclass ignored, jlong raw_handle) {
+    (void)ignored;
+    return media_readiness_body(env, (SereinMediaReadiness *)(uintptr_t)raw_handle, 0, 1);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeMediaReadinessProofBody(JNIEnv *env, jclass ignored,
+    jlong raw_handle, jint decoded_frames) {
+    (void)ignored;
+    if (decoded_frames < 1) return NULL;
+    return media_readiness_body(env, (SereinMediaReadiness *)(uintptr_t)raw_handle, decoded_frames, 0);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeMediaReadinessLocalReady(JNIEnv *env, jclass ignored,
+    jlong raw_handle, jboolean encoder_started, jboolean decoder_ready) {
+    (void)env; (void)ignored;
+    return serein_core_media_readiness_local_ready((SereinMediaReadiness *)(uintptr_t)raw_handle,
+        encoder_started == JNI_TRUE ? 1 : 0, decoder_ready == JNI_TRUE ? 1 : 0);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeMediaReadinessAccept(JNIEnv *env, jclass ignored,
+    jlong raw_handle, jint phase, jbyteArray payload_array) {
+    (void)ignored;
+    if (phase < 1 || phase > 2) return -1;
+    jsize payload_len = 0;
+    uint8_t *payload = read_array(env, payload_array, -1, &payload_len);
+    if (!payload || payload_len < 1 || payload_len > 200) {
+        wipe_free(payload, payload_len > 0 ? (size_t)payload_len : 0);
+        return -1;
+    }
+    const int32_t status = serein_core_media_readiness_accept((SereinMediaReadiness *)(uintptr_t)raw_handle,
+        (uint8_t)phase, payload, (size_t)payload_len);
+    wipe_free(payload, (size_t)payload_len);
+    return status;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeMediaReadinessStatus(JNIEnv *env, jclass ignored, jlong raw_handle) {
+    (void)env; (void)ignored;
+    return serein_core_media_readiness_status((const SereinMediaReadiness *)(uintptr_t)raw_handle);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeMediaReadinessNonce(JNIEnv *env, jclass ignored, jlong raw_handle) {
+    (void)ignored;
+    uint8_t nonce[32] = {0};
+    const intptr_t written = serein_core_media_readiness_nonce(
+        (const SereinMediaReadiness *)(uintptr_t)raw_handle, nonce, sizeof(nonce));
+    jbyteArray result = written == 32 ? copy_to_java(env, nonce, sizeof(nonce)) : NULL;
+    wipe_bytes(nonce, sizeof(nonce));
+    return result;
 }
 
 JNIEXPORT void JNICALL

@@ -15,6 +15,7 @@ final class SereinCallHandshakeCoordinator {
     private let peerDeviceID: UUID
     private let membershipEpoch: UInt64
     private let mediaMode: UInt8
+    private let mediaProfile: UInt16
     private let initiator: Bool
     private let relayNonce: Data
     private let localSigningKey: P256.Signing.PrivateKey
@@ -37,14 +38,15 @@ final class SereinCallHandshakeCoordinator {
     private let lock = NSRecursiveLock()
 
     init(callID: UUID, localDeviceID: UUID, peerDeviceID: UUID, membershipEpoch: UInt64,
-         mediaMode: UInt8, initiator: Bool, relayNonce: Data,
+         mediaMode: UInt8, mediaProfile: UInt16 = 2, initiator: Bool, relayNonce: Data,
          localSigningKey: P256.Signing.PrivateKey, pinnedPeerSigningSEC1: Data) throws {
         guard localDeviceID != peerDeviceID, membershipEpoch > 0, (mediaMode == 1 || mediaMode == 2),
-              relayNonce.count == 32, relayNonce.contains(where: { $0 != 0 }), pinnedPeerSigningSEC1.count == 65 else {
+              mediaProfile > 0, relayNonce.count == 32, relayNonce.contains(where: { $0 != 0 }), pinnedPeerSigningSEC1.count == 65 else {
             throw RatchetError.invalidInput
         }
         self.callID = callID; self.localDeviceID = localDeviceID; self.peerDeviceID = peerDeviceID
-        self.membershipEpoch = membershipEpoch; self.mediaMode = mediaMode; self.initiator = initiator
+        self.membershipEpoch = membershipEpoch; self.mediaMode = mediaMode; self.mediaProfile = mediaProfile
+        self.initiator = initiator
         self.relayNonce = relayNonce; self.localSigningKey = localSigningKey
         self.localSigningPublic = SereinDeviceCrypto.signingPublicSEC1(localSigningKey)
         self.peerSigningPublic = pinnedPeerSigningSEC1
@@ -135,7 +137,7 @@ final class SereinCallHandshakeCoordinator {
         let initiatorID = Self.uuidBytes(initiator ? localDeviceID : peerDeviceID)
         let responderID = Self.uuidBytes(initiator ? peerDeviceID : localDeviceID)
         transcript = try SereinCoreBridge.CallHandshakeTranscript(callID: Self.uuidBytes(callID),
-            membershipEpoch: membershipEpoch, relayNonce: relayNonce, mediaProfile: 1,
+            membershipEpoch: membershipEpoch, relayNonce: relayNonce, mediaProfile: mediaProfile,
             initiatorDeviceID: initiatorID, initiatorLayer1Public: initiator ? localLayer1 : peerLayer1,
             initiatorLayer2Public: initiator ? localLayer2 : peerLayer2,
             initiatorSigningPublicSEC1: initiator ? localSigningPublic : peerSigningPublic,

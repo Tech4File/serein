@@ -10,7 +10,13 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 
-/** Local foreground-sync notifications; there is no background push service yet. */
+/**
+ * Local notifications, plus the call notification a background wake-up posts.
+ *
+ * A push does not draw its own notification: the envelope carries no caller and no call id, so
+ * {@code SereinCallRinger.onWakeUp} posts a category-call notification that opens the app, which
+ * then claims the nonce over its own session. Nothing here talks to a push provider.
+ */
 final class SereinNotifications {
     private static final String CHANNEL_SOUND = "serein_messages_sound_v1";
     private static final String CHANNEL_SILENT = "serein_messages_silent_v1";

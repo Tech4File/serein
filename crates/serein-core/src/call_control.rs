@@ -5,7 +5,7 @@
 //! its authenticated/pinned device-directory policy and pass that exact key
 //! and fingerprint here. The nonce guard is session-local and must be dropped
 //! when the call or membership epoch ends. This module is a shared primitive;
-//! product call controllers and transport integration are not implemented.
+//! product call-controller and transport integration must be verified in the application source; this primitive alone does not establish a working call.
 
 use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -32,12 +32,163 @@ pub enum CallControlKind {
     DeclineCall = 6,
     LeaveCall = 7,
     EndCall = 8,
+    /// Reconnect proof relayed between the two joined endpoint devices while the
+    /// shared call lifecycle is in its bounded `Reconnecting` window. The body is
+    /// `[version, phase=1, nonce32, tag32]`; the tag is the endpoint-only rejoin
+    /// proof derived from both call layers. The hub relays it opaquely and never
+    /// learns a media key.
+    RejoinProof = 9,
+    /// Add one authorized contact to a call that is already live. The body is
+    /// `[version=1, target_user_id 16]`; the recipient device field names the
+    /// first device the hub will ring, and the hub resolves every authorized
+    /// device itself. Adding a member never changes the membership epoch on its
+    /// own — the epoch advances when the new member completes authenticated setup.
+    AddMember = 10,
+    /// Mutual media-readiness handshake between the two joined endpoint devices.
+    /// Phase 1 is a declaration (`codec_mask`, sample rate, frame size, nonce) and
+    /// phase 2 is the signed proof that the sender decoded at least one frame of the
+    /// chosen codec from the peer and echoed the peer's declaration nonce. Both
+    /// proofs must be accepted before either side may report the call as connected;
+    /// see `media_readiness`. The body is an ordinary v1 setup body, so it inherits
+    /// the envelope's call/epoch/device/nonce binding and the pinned-key signature.
+    MediaReady = 11,
+    /// A joined device asks another joined device for a video keyframe.
+    ///
+    /// This is the one message video needs that audio does not: a receiver that started
+    /// mid-GOP, or whose decoder lost its reference frames, must be able to ask for an
+    /// independently decodable frame. The body is `[version, phase=1, profile, reason]`;
+    /// the hub relays the signed envelope opaquely and never sees video data. Relaying is
+    /// only allowed between joined devices of the same call, in the same epoch.
+    KeyframeRequest = 12,
 }
 
 pub const CALL_SETUP_BODY_VERSION: u8 = 1;
 pub const CALL_SETUP_PUBLIC_SHARES_PHASE: u8 = 1;
 pub const CALL_SETUP_TRANSCRIPT_SIGNATURE_PHASE: u8 = 2;
 pub const CALL_SETUP_CONFIRMATION_PHASE: u8 = 1;
+pub const CALL_REJOIN_PROOF_PHASE: u8 = 1;
+/// Payload type tag for a rejoin proof: `[0x52, nonce32, tag32]`. The leading
+/// tag makes the payload structurally distinct from a two-layer public share
+/// body (exactly 64 bytes), so no code path can confuse the two by length.
+pub const CALL_REJOIN_PROOF_TAG: u8 = 0x52;
+/// Version byte for the add-member control body.
+pub const CALL_ADD_MEMBER_BODY_VERSION: u8 = 1;
+/// Exact length of an add-member body: version byte plus one UUID.
+pub const CALL_ADD_MEMBER_BODY_BYTES: usize = 1 + 16;
+/// Phase numbers for the mutual media-readiness handshake.
+pub const CALL_MEDIA_READY_DECLARE_PHASE: u8 = 1;
+pub const CALL_MEDIA_READY_PROOF_PHASE: u8 = 2;
+/// Exact declare payload length: profile(1) zero(1) rate(4) frame(2) nonce(32).
+pub const CALL_MEDIA_READY_DECLARE_BYTES: usize = 40;
+/// Exact proof payload length: profile(1) zero(1) decoded(4) peer_nonce(32) nonce(32).
+pub const CALL_MEDIA_READY_PROOF_BYTES: usize = 70;
+/// Video keyframe request: one joined device asks another for an independently
+/// decodable frame. Phase 1 is the only phase; the payload is `profile, reason`.
+pub const CALL_KEYFRAME_REQUEST_PHASE: u8 = 1;
+/// Exact payload length: profile(1) reason(1).
+pub const CALL_KEYFRAME_REQUEST_BYTES: usize = 2;
+/// Why a keyframe was requested. These mirror the receiver gate's demand codes so a
+/// sender can tell "the stream is starting" from "the decoder just died".
+pub const KEYFRAME_REASON_FIRST_FRAME: u8 = 1;
+pub const KEYFRAME_REASON_AFTER_FAILURE: u8 = 2;
+pub const KEYFRAME_REASON_PERIODIC_REFRESH: u8 = 3;
+/// A local request (the user or the capture path asked), not a peer demand.
+pub const KEYFRAME_REASON_MANUAL: u8 = 4;
+
+/// A video profile number is valid only if the shared video plane defines it. Keeping
+/// this check here means a keyframe request can never name a profile no decoder has.
+pub fn keyframe_profile_is_valid(profile: u8) -> bool {
+    crate::video_plane::VideoProfile::from_wire(profile).is_some()
+}
+
+/// A reason code is valid only if it is one the gate can actually produce, or the
+/// explicit manual value.
+pub fn keyframe_reason_is_valid(reason: u8) -> bool {
+    matches!(
+        reason,
+        KEYFRAME_REASON_FIRST_FRAME
+            | KEYFRAME_REASON_AFTER_FAILURE
+            | KEYFRAME_REASON_PERIODIC_REFRESH
+            | KEYFRAME_REASON_MANUAL
+    )
+}
+
+/// Build the canonical two-byte keyframe request payload.
+pub fn encode_keyframe_request(profile: u8, reason: u8) -> Result<[u8; CALL_KEYFRAME_REQUEST_BYTES], CallControlError> {
+    if !keyframe_profile_is_valid(profile) || !keyframe_reason_is_valid(reason) {
+        return Err(CallControlError::InvalidInput);
+    }
+    Ok([profile, reason])
+}
+
+/// Parse a keyframe request payload, rejecting anything non-canonical.
+pub fn decode_keyframe_request(payload: &[u8]) -> Result<(u8, u8), CallControlError> {
+    match payload {
+        [profile, reason]
+            if keyframe_profile_is_valid(*profile) && keyframe_reason_is_valid(*reason) =>
+        {
+            Ok((*profile, *reason))
+        }
+        _ => Err(CallControlError::InvalidInput),
+    }
+}
+
+/// The audio profile both endpoints already selected from the authenticated
+/// directory rows (`crate::call_profile`) — the readiness handshake *asserts* this
+/// choice, it never renegotiates it. A disagreement fails the call closed instead of
+/// letting two mechanisms pick different codecs.
+/// Canonical sample rate for a profile number, or 0 for an unknown profile.
+pub fn profile_rate(profile: u8) -> u32 {
+    match u16::from(profile) {
+        crate::call_profile::CALL_AUDIO_PROFILE_OPUS => 48_000,
+        crate::call_profile::CALL_AUDIO_PROFILE_PCM16 => crate::call_profile::CALL_PCM16_SAMPLE_RATE,
+        _ => 0,
+    }
+}
+
+/// Canonical frame size for a profile number, or 0 for an unknown profile. Opus
+/// packets are variable length, so its frame size is only checked as a range.
+pub fn profile_frame(profile: u8) -> u16 {
+    match u16::from(profile) {
+        crate::call_profile::CALL_AUDIO_PROFILE_OPUS => 960,
+        crate::call_profile::CALL_AUDIO_PROFILE_PCM16 => {
+            crate::call_profile::CALL_PCM16_FRAME_BYTES as u16
+        }
+        _ => 0,
+    }
+}
+
+pub fn media_profile_is_valid(profile: u8, sample_rate: u32, frame_bytes: u16) -> bool {
+    match u16::from(profile) {
+        crate::call_profile::CALL_AUDIO_PROFILE_OPUS => {
+            sample_rate == 48_000 && (160..=1_920).contains(&frame_bytes)
+        }
+        crate::call_profile::CALL_AUDIO_PROFILE_PCM16 => {
+            sample_rate == crate::call_profile::CALL_PCM16_SAMPLE_RATE
+                && u32::from(frame_bytes) == crate::call_profile::CALL_PCM16_FRAME_BYTES
+        }
+        _ => false,
+    }
+}
+
+/// Encode the add-member body: the contact to invite into the live call.
+pub fn encode_add_member_body(target_user_id: [u8; 16]) -> [u8; CALL_ADD_MEMBER_BODY_BYTES] {
+    let mut body = [0_u8; CALL_ADD_MEMBER_BODY_BYTES];
+    body[0] = CALL_ADD_MEMBER_BODY_VERSION;
+    body[1..].copy_from_slice(&target_user_id);
+    body
+}
+
+/// Decode an add-member body. Rejects wrong versions, wrong lengths and a nil
+/// user id, so a malformed control can never name an invalid target.
+pub fn decode_add_member_body(body: &[u8]) -> Option<[u8; 16]> {
+    if body.len() != CALL_ADD_MEMBER_BODY_BYTES || body[0] != CALL_ADD_MEMBER_BODY_VERSION {
+        return None;
+    }
+    let mut user = [0_u8; 16];
+    user.copy_from_slice(&body[1..]);
+    (!user.iter().all(|byte| *byte == 0)).then_some(user)
+}
 
 /// Versioned endpoint setup body carried inside a SignedCallControl envelope.
 /// Public shares are two independent 32-byte X25519 points. Transcript
@@ -54,6 +205,33 @@ pub enum CallSetupBody {
         signature_der: Vec<u8>,
     },
     KeyConfirmation([u8; 64]),
+    /// One reconnect attempt from one endpoint: the fresh attempt nonce and the
+    /// peer-derived proof tag that only the holder of both call layers can make.
+    RejoinProof {
+        nonce: [u8; 32],
+        tag: [u8; 32],
+    },
+    /// Ask the peer for one independently decodable video frame. The reason is carried
+    /// so a sender can prioritise a decoder recovery over a routine refresh.
+    KeyframeRequest {
+        profile: u8,
+        reason: u8,
+    },
+    /// The profile this endpoint is actually running, plus a fresh per-attempt nonce.
+    MediaReadinessDeclare {
+        profile: u8,
+        sample_rate: u32,
+        frame_bytes: u16,
+        nonce: [u8; 32],
+    },
+    /// "I decoded at least `decoded_frames` frames from you": echoes the peer's
+    /// declaration nonce and carries the sender's own declaration nonce.
+    MediaReadinessProof {
+        profile: u8,
+        decoded_frames: u32,
+        peer_nonce: [u8; 32],
+        nonce: [u8; 32],
+    },
 }
 
 impl CallSetupBody {
@@ -95,6 +273,60 @@ impl CallSetupBody {
                     CallControlKind::KeyConfirmation,
                     CALL_SETUP_CONFIRMATION_PHASE,
                     tags.to_vec(),
+                ))
+            }
+            Self::RejoinProof { nonce, tag }
+                if nonce.iter().any(|byte| *byte != 0)
+                    && tag.iter().any(|byte| *byte != 0) =>
+            {
+                let mut payload = Vec::with_capacity(65);
+                payload.push(CALL_REJOIN_PROOF_TAG);
+                payload.extend_from_slice(nonce);
+                payload.extend_from_slice(tag);
+                Ok((CallControlKind::RejoinProof, CALL_REJOIN_PROOF_PHASE, payload))
+            }
+            Self::MediaReadinessDeclare {
+                profile,
+                sample_rate,
+                frame_bytes,
+                nonce,
+            } if media_profile_is_valid(*profile, *sample_rate, *frame_bytes)
+                && nonce.iter().any(|byte| *byte != 0) =>
+            {
+                let mut payload = Vec::with_capacity(CALL_MEDIA_READY_DECLARE_BYTES);
+                payload.push(*profile);
+                payload.push(0);
+                payload.extend_from_slice(&sample_rate.to_be_bytes());
+                payload.extend_from_slice(&frame_bytes.to_be_bytes());
+                payload.extend_from_slice(nonce);
+                Ok((CallControlKind::MediaReady, CALL_MEDIA_READY_DECLARE_PHASE, payload))
+            }
+            Self::MediaReadinessProof {
+                profile,
+                decoded_frames,
+                peer_nonce,
+                nonce,
+            } if media_profile_is_valid(*profile, profile_rate(*profile), profile_frame(*profile))
+                && *decoded_frames > 0
+                && peer_nonce.iter().any(|byte| *byte != 0)
+                && nonce.iter().any(|byte| *byte != 0)
+                && peer_nonce != nonce =>
+            {
+                let mut payload = Vec::with_capacity(CALL_MEDIA_READY_PROOF_BYTES);
+                payload.push(*profile);
+                payload.push(0);
+                payload.extend_from_slice(&decoded_frames.to_be_bytes());
+                payload.extend_from_slice(peer_nonce);
+                payload.extend_from_slice(nonce);
+                Ok((CallControlKind::MediaReady, CALL_MEDIA_READY_PROOF_PHASE, payload))
+            }
+            Self::KeyframeRequest { profile, reason }
+                if keyframe_profile_is_valid(*profile) && keyframe_reason_is_valid(*reason) =>
+            {
+                Ok((
+                    CallControlKind::KeyframeRequest,
+                    CALL_KEYFRAME_REQUEST_PHASE,
+                    vec![*profile, *reason],
                 ))
             }
             _ => Err(CallControlError::InvalidInput),
@@ -148,6 +380,76 @@ impl CallSetupBody {
                 }
                 Ok(Self::KeyConfirmation(tags))
             }
+            (CallControlKind::RejoinProof, CALL_REJOIN_PROOF_PHASE)
+                if payload.len() == 65 && payload[0] == CALL_REJOIN_PROOF_TAG =>
+            {
+                let nonce: [u8; 32] = payload[1..33]
+                    .try_into()
+                    .map_err(|_| CallControlError::InvalidInput)?;
+                let tag: [u8; 32] = payload[33..]
+                    .try_into()
+                    .map_err(|_| CallControlError::InvalidInput)?;
+                if nonce.iter().all(|byte| *byte == 0) || tag.iter().all(|byte| *byte == 0) {
+                    return Err(CallControlError::InvalidInput);
+                }
+                Ok(Self::RejoinProof { nonce, tag })
+            }
+            (CallControlKind::MediaReady, CALL_MEDIA_READY_DECLARE_PHASE)
+                if payload.len() == CALL_MEDIA_READY_DECLARE_BYTES =>
+            {
+                let profile = payload[0];
+                let sample_rate = u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let frame_bytes = u16::from_be_bytes([payload[6], payload[7]]);
+                let nonce: [u8; 32] = payload[8..40]
+                    .try_into()
+                    .map_err(|_| CallControlError::InvalidInput)?;
+                if payload[1] != 0
+                    || !media_profile_is_valid(profile, sample_rate, frame_bytes)
+                    || nonce.iter().all(|byte| *byte == 0)
+                {
+                    return Err(CallControlError::InvalidInput);
+                }
+                Ok(Self::MediaReadinessDeclare {
+                    profile,
+                    sample_rate,
+                    frame_bytes,
+                    nonce,
+                })
+            }
+            (CallControlKind::MediaReady, CALL_MEDIA_READY_PROOF_PHASE)
+                if payload.len() == CALL_MEDIA_READY_PROOF_BYTES =>
+            {
+                let profile = payload[0];
+                let decoded_frames =
+                    u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let peer_nonce: [u8; 32] = payload[6..38]
+                    .try_into()
+                    .map_err(|_| CallControlError::InvalidInput)?;
+                let nonce: [u8; 32] = payload[38..70]
+                    .try_into()
+                    .map_err(|_| CallControlError::InvalidInput)?;
+                if payload[1] != 0
+                    || !media_profile_is_valid(profile, profile_rate(profile), profile_frame(profile))
+                    || decoded_frames == 0
+                    || peer_nonce.iter().all(|byte| *byte == 0)
+                    || nonce.iter().all(|byte| *byte == 0)
+                    || peer_nonce == nonce
+                {
+                    return Err(CallControlError::InvalidInput);
+                }
+                Ok(Self::MediaReadinessProof {
+                    profile,
+                    decoded_frames,
+                    peer_nonce,
+                    nonce,
+                })
+            }
+            (CallControlKind::KeyframeRequest, CALL_KEYFRAME_REQUEST_PHASE)
+                if payload.len() == CALL_KEYFRAME_REQUEST_BYTES =>
+            {
+                let (profile, reason) = decode_keyframe_request(payload)?;
+                Ok(Self::KeyframeRequest { profile, reason })
+            }
             _ => Err(CallControlError::InvalidInput),
         }
     }
@@ -191,6 +493,10 @@ impl TryFrom<u8> for CallControlKind {
             6 => Ok(Self::DeclineCall),
             7 => Ok(Self::LeaveCall),
             8 => Ok(Self::EndCall),
+            9 => Ok(Self::RejoinProof),
+            10 => Ok(Self::AddMember),
+            11 => Ok(Self::MediaReady),
+            12 => Ok(Self::KeyframeRequest),
             _ => Err(CallControlError::InvalidInput),
         }
     }
@@ -853,7 +1159,7 @@ unsafe fn read_ffi_array<const N: usize>(ptr: *const u8) -> Option<[u8; N]> {
     )
 }
 
-fn copy_ffi_output(bytes: &[u8], output: *mut u8, capacity: usize) -> isize {
+pub(crate) fn copy_ffi_output(bytes: &[u8], output: *mut u8, capacity: usize) -> isize {
     if output.is_null() {
         return -1;
     }
@@ -903,6 +1209,27 @@ mod tests {
     }
 
     #[test]
+fn add_member_body_is_exact_and_rejects_nil_targets() {
+    let user = [0x11_u8; 16];
+    let body = encode_add_member_body(user);
+    assert_eq!(body.len(), CALL_ADD_MEMBER_BODY_BYTES);
+    assert_eq!(body[0], CALL_ADD_MEMBER_BODY_VERSION);
+    assert_eq!(decode_add_member_body(&body), Some(user));
+    assert_eq!(decode_add_member_body(&[]), None);
+    assert_eq!(decode_add_member_body(&body[..16]), None);
+    let mut longer = body.to_vec();
+    longer.push(0);
+    assert_eq!(decode_add_member_body(&longer), None);
+    let mut wrong_version = body;
+    wrong_version[0] = 2;
+    assert_eq!(decode_add_member_body(&wrong_version), None);
+    // A nil user id can never name an invitee.
+    let nil_body = encode_add_member_body([0_u8; 16]);
+    assert_eq!(decode_add_member_body(&nil_body), None);
+    assert_eq!(CallControlKind::AddMember as u8, 10);
+}
+
+#[test]
     fn signed_envelope_round_trips_and_nonce_is_accepted_once() {
         let (envelope, public, fingerprint) = signed_fixture([9; 32]);
         let encoded = envelope.encode().unwrap();
@@ -1100,6 +1427,191 @@ mod tests {
     }
 
     #[test]
+    fn rejoin_proof_kind_and_body_round_trip_with_stable_wire_numbers() {
+        // The wire number is shared with the hub, the Web client, JNI, and Swift.
+        assert_eq!(CallControlKind::try_from(9), Ok(CallControlKind::RejoinProof));
+        assert_eq!(CallControlKind::RejoinProof as u8, 9);
+        // Every declared kind must decode. Kind 10 is AddMember and kind 11 is the
+        // media-readiness handshake; before this rule was fixed, `try_from(10)`
+        // returned InvalidInput, so an add-member envelope could be signed but never
+        // decoded and the hub's AddMember arm was unreachable.
+        assert_eq!(CallControlKind::try_from(10), Ok(CallControlKind::AddMember));
+        assert_eq!(CallControlKind::AddMember as u8, 10);
+        assert_eq!(CallControlKind::try_from(11), Ok(CallControlKind::MediaReady));
+        assert_eq!(CallControlKind::MediaReady as u8, 11);
+        assert_eq!(CallControlKind::try_from(12), Ok(CallControlKind::KeyframeRequest));
+        assert_eq!(CallControlKind::KeyframeRequest as u8, 12);
+        // 13 is the next free number, and an undefined kind must stay undecodable.
+        assert_eq!(CallControlKind::try_from(13), Err(CallControlError::InvalidInput));
+
+        let proof = CallSetupBody::RejoinProof {
+            nonce: [7; 32],
+            tag: [9; 32],
+        };
+        let body = encode_call_setup_body(&proof).unwrap();
+        assert_eq!(body.len(), 67);
+        assert_eq!(body[0], CALL_SETUP_BODY_VERSION);
+        assert_eq!(body[1], CALL_REJOIN_PROOF_PHASE);
+        assert_eq!(body[2], CALL_REJOIN_PROOF_TAG);
+        assert_eq!(body[3..35], [7; 32]);
+        assert_eq!(body[35..67], [9; 32]);
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::RejoinProof, &body),
+            Ok((CALL_REJOIN_PROOF_PHASE, proof))
+        );
+        // The payload type tag keeps the shape unambiguous in both directions:
+        // a proof never decodes as a public share body and vice versa, so even a
+        // path that ignored the signed kind could not treat one as the other.
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::KeyShare, &body),
+            Err(CallControlError::InvalidInput)
+        );
+        let share_body = encode_call_setup_body(&CallSetupBody::PublicShares {
+            layer1: [1; 32],
+            layer2: [2; 32],
+        })
+        .unwrap();
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::RejoinProof, &share_body),
+            Err(CallControlError::InvalidInput)
+        );
+        // A body whose type tag was flipped is rejected.
+        let mut flipped = body.clone();
+        flipped[2] = 0x53;
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::RejoinProof, &flipped),
+            Err(CallControlError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn media_readiness_bodies_round_trip_and_reject_bad_shapes() {
+        let declare = CallSetupBody::MediaReadinessDeclare {
+            profile: 1,
+            sample_rate: 48_000,
+            frame_bytes: 960,
+            nonce: [5; 32],
+        };
+        let body = encode_call_setup_body(&declare).unwrap();
+        assert_eq!(body.len(), 2 + CALL_MEDIA_READY_DECLARE_BYTES);
+        assert_eq!(body[0], CALL_SETUP_BODY_VERSION);
+        assert_eq!(body[1], CALL_MEDIA_READY_DECLARE_PHASE);
+        assert_eq!(body[2], 1, "profile");
+        assert_eq!(body[3], 0, "reserved byte stays zero");
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::MediaReady, &body),
+            Ok((CALL_MEDIA_READY_DECLARE_PHASE, declare.clone()))
+        );
+
+        let proof = CallSetupBody::MediaReadinessProof {
+            profile: 1,
+            decoded_frames: 3,
+            peer_nonce: [6; 32],
+            nonce: [7; 32],
+        };
+        let body = encode_call_setup_body(&proof).unwrap();
+        assert_eq!(body.len(), 2 + CALL_MEDIA_READY_PROOF_BYTES);
+        assert_eq!(body[1], CALL_MEDIA_READY_PROOF_PHASE);
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::MediaReady, &body),
+            Ok((CALL_MEDIA_READY_PROOF_PHASE, proof.clone()))
+        );
+
+        // Profile/frame disagreements, zero nonces, zero frames and a non-zero
+        // reserved byte are all unrepresentable.
+        for bad in [
+            CallSetupBody::MediaReadinessDeclare {
+                profile: 2,
+                sample_rate: 48_000,
+                frame_bytes: 640,
+                nonce: [5; 32],
+            },
+            CallSetupBody::MediaReadinessDeclare {
+                profile: 1,
+                sample_rate: 48_000,
+                frame_bytes: 960,
+                nonce: [0; 32],
+            },
+            CallSetupBody::MediaReadinessDeclare {
+                profile: 3,
+                sample_rate: 48_000,
+                frame_bytes: 960,
+                nonce: [5; 32],
+            },
+        ] {
+            assert!(encode_call_setup_body(&bad).is_err(), "{bad:?}");
+        }
+        for bad in [
+            CallSetupBody::MediaReadinessProof {
+                profile: 1,
+                decoded_frames: 0,
+                peer_nonce: [6; 32],
+                nonce: [7; 32],
+            },
+            CallSetupBody::MediaReadinessProof {
+                profile: 1,
+                decoded_frames: 3,
+                peer_nonce: [6; 32],
+                nonce: [6; 32],
+            },
+        ] {
+            assert!(encode_call_setup_body(&bad).is_err(), "{bad:?}");
+        }
+
+        let mut canonical = encode_call_setup_body(&proof).unwrap();
+        assert!(decode_call_setup_body(CallControlKind::MediaReady, &canonical).is_ok());
+        canonical[3] = 1; // body = [version, phase, profile, reserved, ...]
+        assert!(decode_call_setup_body(CallControlKind::MediaReady, &canonical).is_err());
+        // A readiness body never decodes under another kind.
+        assert!(decode_call_setup_body(CallControlKind::KeyShare, &canonical).is_err());
+    }
+
+    #[test]
+    fn rejoin_proof_rejects_zero_material_and_non_canonical_shapes() {
+        assert_eq!(
+            encode_call_setup_body(&CallSetupBody::RejoinProof {
+                nonce: [0; 32],
+                tag: [1; 32],
+            }),
+            Err(CallControlError::InvalidInput)
+        );
+        assert_eq!(
+            encode_call_setup_body(&CallSetupBody::RejoinProof {
+                nonce: [1; 32],
+                tag: [0; 32],
+            }),
+            Err(CallControlError::InvalidInput)
+        );
+        let mut body = encode_call_setup_body(&CallSetupBody::RejoinProof {
+            nonce: [3; 32],
+            tag: [4; 32],
+        })
+        .unwrap();
+        // Truncated, extended, and wrong-phase bodies all fail closed.
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::RejoinProof, &body[..66]),
+            Err(CallControlError::InvalidInput)
+        );
+        body.push(0);
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::RejoinProof, &body),
+            Err(CallControlError::InvalidInput)
+        );
+        let mut wrong_phase = body[..67].to_vec();
+        wrong_phase[1] = 2;
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::RejoinProof, &wrong_phase),
+            Err(CallControlError::InvalidInput)
+        );
+        let mut zeroed = body[..67].to_vec();
+        zeroed[3..35].fill(0);
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::RejoinProof, &zeroed),
+            Err(CallControlError::InvalidInput)
+        );
+    }
+
+    #[test]
     fn shared_setup_body_codec_round_trips_all_phases_and_rejects_bad_shapes() {
         let share = CallSetupBody::PublicShares {
             layer1: [1; 32],
@@ -1212,5 +1724,66 @@ mod tests {
             ),
             Err(CallControlError::InvalidInput)
         );
+    }
+
+    #[test]
+    fn keyframe_requests_round_trip_and_reject_non_canonical_payloads() {
+        assert_eq!(CallControlKind::try_from(12), Ok(CallControlKind::KeyframeRequest));
+        assert_eq!(CallControlKind::KeyframeRequest as u8, 12);
+        assert_eq!(
+            encode_keyframe_request(1, KEYFRAME_REASON_AFTER_FAILURE),
+            Ok([1, 2])
+        );
+        assert_eq!(decode_keyframe_request(&[1, 2]), Ok((1, 2)));
+        // Every reason the gate can produce is expressible.
+        for reason in [
+            KEYFRAME_REASON_FIRST_FRAME,
+            KEYFRAME_REASON_AFTER_FAILURE,
+            KEYFRAME_REASON_PERIODIC_REFRESH,
+            KEYFRAME_REASON_MANUAL,
+        ] {
+            assert_eq!(decode_keyframe_request(&[1, reason]), Ok((1, reason)));
+        }
+        // An unknown profile, an unknown reason, a short body and a long body all fail.
+        assert_eq!(
+            encode_keyframe_request(9, KEYFRAME_REASON_MANUAL),
+            Err(CallControlError::InvalidInput)
+        );
+        assert_eq!(
+            encode_keyframe_request(1, 0),
+            Err(CallControlError::InvalidInput)
+        );
+        for body in [&[][..], &[1][..], &[1, 1, 1][..], &[9, 1][..], &[1, 0][..], &[1, 5][..]] {
+            assert_eq!(
+                decode_keyframe_request(body),
+                Err(CallControlError::InvalidInput),
+                "payload {body:?} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn a_keyframe_request_is_a_canonical_setup_body() {
+        let body = encode_call_setup_body(&CallSetupBody::KeyframeRequest {
+            profile: 1,
+            reason: KEYFRAME_REASON_PERIODIC_REFRESH,
+        })
+        .unwrap();
+        assert_eq!(body[0], CALL_SETUP_BODY_VERSION);
+        assert_eq!(body[1], CALL_KEYFRAME_REQUEST_PHASE);
+        assert_eq!(&body[2..], &[1, 3]);
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::KeyframeRequest, &body),
+            Ok((
+                CALL_KEYFRAME_REQUEST_PHASE,
+                CallSetupBody::KeyframeRequest { profile: 1, reason: 3 }
+            ))
+        );
+        // The same body under a different kind is a different message and must fail.
+        assert!(decode_call_setup_body(CallControlKind::MediaReady, &body).is_err());
+        // A non-canonical body (extra trailing byte) must fail even for the right kind.
+        let mut padded = body.clone();
+        padded.push(0);
+        assert!(decode_call_setup_body(CallControlKind::KeyframeRequest, &padded).is_err());
     }
 }

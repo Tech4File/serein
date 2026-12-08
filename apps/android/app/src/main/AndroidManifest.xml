@@ -2,7 +2,23 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Video calling needs the camera, and only a video call requests it. Declared here so
+         the runtime request has something to grant; it is NOT part of the audio path. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <!-- READ_PHONE_STATE (API 26-29) became READ_PHONE_NUMBERS/READ_PHONE_STATE split on 30+.
+         Both are optional: a call connects without them, it just cannot pause for a cellular
+         call or use the platform's routing hints. Declared, never required at runtime. -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- An accepted call keeps encrypted audio alive in the background. Android 14+
+         requires the microphone-typed foreground service permission pair. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <application
         android:allowBackup="false"
@@ -18,6 +34,28 @@
             android:authorities="${applicationId}.attachments"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <!-- The Android half of a call wake-up. Exported because the process that delivers a
+             push (a distributor app, or an embedded one) is not this app; it is guarded by the
+             action rather than by a permission, and a payload that is not the 18-byte envelope
+             does nothing at all. No push SDK is linked: the receiver takes bytes. -->
+        <receiver
+            android:name=".SereinRingReceiver"
+            android:exported="true"
+            android:directBootAware="false">
+            <intent-filter>
+                <action android:name="io.serein.chat.RING_PUSH" />
+                <!-- UnifiedPush distributor contract. Declaring these is what makes an installed
+                     distributor discover this app; nothing from its SDK is linked, and the
+                     actions are inert when no distributor is installed. -->
+                <action android:name="org.unifiedpush.android.distributor.REGISTRATION" />
+                <action android:name="org.unifiedpush.android.distributor.MESSAGE" />
+                <action android:name="org.unifiedpush.android.distributor.UNREGISTERED" />
+            </intent-filter>
+        </receiver>
+        <service
+            android:name=".SereinCallForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
         <activity android:name=".SereinConversationActivity" android:exported="false" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>

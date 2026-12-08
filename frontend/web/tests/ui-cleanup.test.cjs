@@ -50,10 +50,19 @@ test('unrelated call preflight demos are retired and Android audio capture stays
   assert.match(android, /RECORD_AUDIO/);
   assert.match(android, /onEndpointKeysConfirmed/);
   assert.match(android, /checkSelfPermission/);
-  assert.doesNotMatch(android, /android\.permission\.CAMERA/);
-  assert.doesNotMatch(ios, /NSMicrophoneUsageDescription|NSCameraUsageDescription/);
+  // Video-call permissions exist now, but only for video: the audio capture gate above is
+  // unchanged, and the camera is never part of the audio permission request.
+  assert.match(android, /android\.permission\.CAMERA/);
+  assert.doesNotMatch(android, /REQUEST_CALL_AUDIO_PERMISSION\s*=\s*8141/);
+  assert.match(ios, /INFOPLIST_KEY_NSCameraUsageDescription/);
+  assert.match(ios, /INFOPLIST_KEY_NSMicrophoneUsageDescription/);
+  assert.match(ios, /INFOPLIST_KEY_UIBackgroundModes = audio/);
   assert.doesNotMatch(read('frontend/web/security.js'), /call-permissions|permission_preflight/);
-  assert.match(read('frontend/web/security.html'), /Calling<\/b><small>Not implemented/);
+  const securityPage = read('frontend/web/security.html');
+  assert.doesNotMatch(securityPage, /Not implemented\. The apps do not request camera or microphone/);
+  assert.match(securityPage, /AUDIO CALLING — SOURCE IMPLEMENTED; LIVE CALLS NOT YET VERIFIED/);
+  assert.match(securityPage, /call-readiness/);
+  assert.match(securityPage, /no WebRTC, WebSocket-media, HTTP-media, P2P, or relay path/);
   for (const source of [read('Cargo.toml'), read('Cargo.lock'), read('.github/workflows/ci.yml'), read('scripts/check_versions.py'), read('scripts/sync_versions.py')]) {
     assert.doesNotMatch(source, /media-transport-spike|serein-wt-spike/);
   }

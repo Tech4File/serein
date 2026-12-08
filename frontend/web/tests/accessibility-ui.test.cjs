@@ -44,7 +44,7 @@ test('security fallback shows a labeled implementation snapshot rather than all 
   assert.match(security, /renderCapabilities\(sourceSnapshot\)/);
   assert.match(security, /bundled source snapshot shown/i);
   assert.match(security, /Bundled source snapshot/);
-  assert.match(security, /android_native: false, ios_native: false/);
+  assert.match(security, /android_native: true, ios_native: true/);
   assert.match(html, /bundled repository source snapshot/);
   assert.match(html, /--font-scale/);
 });

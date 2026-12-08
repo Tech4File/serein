@@ -4,7 +4,7 @@
   const CALL_EVENT_TYPE = 0x3f02;
   const MAX_EVENT_BYTES = 65_536;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  const KIND = Object.freeze({ create_call: 4, accept_call: 5, decline_call: 6, leave_call: 7, end_call: 8 });
+  const KIND = Object.freeze({ create_call: 4, accept_call: 5, decline_call: 6, leave_call: 7, end_call: 8, rejoin_proof: 9, add_member: 10, media_ready: 11, keyframe_request: 12 });
 
   function uuidBytes(value, label) {
     if (typeof value !== 'string' || !UUID_RE.test(value)) throw new TypeError(`${label} must be a canonical UUID.`);
@@ -29,6 +29,31 @@
     return bytes;
   }
 
+  // Every kind the hub can emit. This used to be an inline list that drifted: five
+  // kinds the server actually sends (participant_invited, participant_reconnecting,
+  // participant_reconnected, seat_taken, security_ended) were dropped here, so a
+  // security teardown never reached the client. tests/call-hub-event-kind-parity
+  // pins this set to the server's EventKind enum.
+  const HUB_EVENT_KINDS = new Set([
+    'invite',
+    'calling',
+    'control',
+    'declined',
+    'participant_connecting',
+    'participant_joined',
+    'setup_failed',
+    'participant_left',
+    'participant_invited',
+    'participant_reconnecting',
+    'participant_reconnected',
+    'seat_taken',
+    'invite_withdrawn',
+    'call_refused',
+    'security_ended',
+    'ended',
+    'expired',
+  ]);
+
   function decodeHubEvent(event) {
     if (!event || event.kind !== 'control' || event.message_type !== CALL_EVENT_TYPE || typeof event.body_b64 !== 'string') return null;
     const bytes = decodeBase64Url(event.body_b64, MAX_EVENT_BYTES);
@@ -38,7 +63,7 @@
         || !UUID_RE.test(value.call_id || '') || !UUID_RE.test(value.caller_user_id || '')
         || !UUID_RE.test(value.caller_device_id || '') || !Number.isSafeInteger(value.membership_epoch)
         || value.membership_epoch < 1 || !['audio', 'video'].includes(value.media_mode)
-        || !['invite', 'calling', 'control', 'declined', 'participant_connecting', 'participant_joined', 'setup_failed', 'participant_left', 'ended', 'expired'].includes(value.kind)
+        || !HUB_EVENT_KINDS.has(value.kind)
         || !Array.isArray(value.participants) || value.participants.length < 1 || value.participants.length > 32
         || typeof value.relay_nonce_b64 !== 'string' || value.relay_nonce_b64.length !== 43) {
         throw new TypeError('Authenticated call event has an invalid schema.');
@@ -127,10 +152,19 @@
       } finally { recipientUser.fill(0); recipientDevice.fill(0); call.fill(0); body.fill(0); }
     }
 
-    async function answerInvite(event) {
+    /**
+     * Answer an invite, stating what this device can actually carry.
+     *
+     * `video` is false on this build: the web client has no camera or video codec path,
+     * so it answers a video request as audio-only (intent 2) and the hub turns the call
+     * into an audio call. Answering "as requested" would keep a video label over an
+     * audio stream.
+     */
+    async function answerInvite(event, { video = false } = {}) {
       requireOpen();
       if (!event || event.kind !== 'invite' || !UUID_RE.test(event.call_id || '') || !UUID_RE.test(event.caller_device_id || '')) throw new TypeError('Incoming invite context is invalid.');
-      return send('accept_call', { callId: event.call_id, membershipEpoch: event.membership_epoch, recipientDeviceId: event.caller_device_id, body: new Uint8Array([1]) });
+      const intent = event.media_mode === 'video' && !video ? 2 : 1;
+      return send('accept_call', { callId: event.call_id, membershipEpoch: event.membership_epoch, recipientDeviceId: event.caller_device_id, body: new Uint8Array([intent]) });
     }
     async function declineInvite(event) {
       requireOpen();
@@ -142,6 +176,26 @@
     }
     async function leaveCall({ callId, membershipEpoch = 1, recipientDeviceId }) {
       return send('leave_call', { callId, membershipEpoch, recipientDeviceId, body: new Uint8Array([1]) });
+    }
+    /** Send one mutual media-readiness body (declare or proof) as a signed
+     *  control envelope over the authenticated QUIC/MOQT session. */
+    async function sendMediaReadiness({ callId, membershipEpoch = 1, recipientDeviceId, body }) {
+      requireOpen();
+      if (!(body instanceof Uint8Array) || body.length < 3 || body.length > 200)
+        throw new TypeError('A media-readiness body must be a versioned setup body within its bound.');
+      return send('media_ready', { callId, membershipEpoch, recipientDeviceId, body });
+    }
+    /**
+     * Ask the peer for one video keyframe. The body is the canonical two bytes
+     * `profile | reason`; the shared core validates both on the way out and the hub
+     * validates them again before relaying, so a malformed request never reaches a
+     * decoder and never wastes a round trip.
+     */
+    async function requestVideoKeyframe({ callId, membershipEpoch = 1, recipientDeviceId, profile = 1, reason = 1 }) {
+      requireOpen();
+      if (!Number.isInteger(profile) || profile !== 1) throw new RangeError('Only the VP8 640x480@15 video profile is defined.');
+      if (![1, 2, 3, 4].includes(reason)) throw new RangeError('A keyframe reason must be 1 (first), 2 (after failure), 3 (refresh) or 4 (manual).');
+      return send('keyframe_request', { callId, membershipEpoch, recipientDeviceId, body: new Uint8Array([profile, reason]) });
     }
     async function sendSignedControlWire(wire) {
       requireOpen();
@@ -158,6 +212,8 @@
       endCall,
       leaveCall,
       sendSignedControlWire,
+      sendMediaReadiness,
+      requestVideoKeyframe,
       decodeHubEvent,
       close() { closed = true; localDevice.fill(0); },
     });

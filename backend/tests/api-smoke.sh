@@ -49,7 +49,9 @@ assert x['e2ee']['protocol']=='independent_device_bound_layer2_v2' and x['e2ee']
 assert x['e2ee']['device_key_registry']=='dual_public_key_source_implemented_unverified' and x['e2ee']['web_device_key_enrollment']=='web_android_ios_source_implemented_unverified'
 assert x['e2ee']['client_encrypt_decrypt']=='web_android_ios_source_implemented_unverified' and x['e2ee']['message_delivery']=='enabled' and x['e2ee']['independent_review']=='not_started'
 assert x['file_transfers']['web_client']=='source_implemented_unverified' and x['file_transfers']['native_clients']=='not_implemented'
-assert 'permission_preflight' not in x['calls'] and x['calls']['quic_media_transport']=='not_implemented'
+assert 'permission_preflight' not in x['calls'] and x['calls']['quic_media_transport']=='source_implemented_unverified'
+assert x['calls']['rest_call_routes']=='disabled_fail_closed' and x['calls']['mutual_media_readiness']=='not_verified'
+assert x['calls']['cross_client_interoperability']=='not_verified' and x['calls']['call_data_persistence']=='none_by_design'
 PY
 unknown_resend_status="$(curl -sS -D "$TMP/resend-accepted.headers" -o "$TMP/resend-accepted.json" -w '%{http_code}' -H 'Content-Type: application/json' -d '{"identity":"unknown-account@example.test"}' "$BASE_URL/api/v1/auth/resend-verification")"
 test "$unknown_resend_status" = 202

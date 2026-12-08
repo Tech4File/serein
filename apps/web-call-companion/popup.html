@@ -25,6 +25,7 @@
   <button id="probe" class="secondary" type="button">Check native companion</button>
   <p id="status" role="status" aria-live="polite">The site bridge is not enabled.</p>
   <p class="note">Site access is requested for this exact HTTPS origin only. The companion owns QUIC/MOQT; no browser network fallback is used. Enabling the bridge does not place a call.</p>
+  <p class="note">Extension ID <code id="extensionId">(this browser)</code> — the native host must be installed for exactly this ID, because a native-host manifest may only name one extension origin. Install with <code>serein_call_companion --install-host chrome --extension-manifest apps/web-call-companion/manifest.json</code>, or <code>--install-host firefox</code>.</p>
   <script src="popup.js"></script>
 </body>
 </html>

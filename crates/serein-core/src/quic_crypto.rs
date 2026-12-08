@@ -14,6 +14,7 @@ use aes_gcm::{
     aead::{Aead, AeadInPlace, Payload, Tag},
     Aes128Gcm, Nonce,
 };
+use hmac::{Hmac, KeyInit, Mac};
 use hkdf::Hkdf;
 use serein_quic_core::{
     decode_frames, encode_frames, encode_varint, packet_number_width, parse_long_header,
@@ -22,6 +23,49 @@ use serein_quic_core::{
 };
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
+
+use sha2::Sha256 as HmacSha256;
+type HmacSha256Mac = Hmac<HmacSha256>;
+
+/// Keyed HMAC-SHA256 over an ordered list of byte slices. Used for QUIС stateless
+/// cookies (stateless-reset tokens and Retry tokens) so both live in one place and
+/// share one implementation.
+pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut mac = <HmacSha256Mac as KeyInit>::new_from_slice(key)
+        .expect("HMAC accepts any key length");
+    for part in parts {
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+/// RFC 9000 §10.3 stateless reset token: `HMAC-SHA256(secret, connection_id)`
+/// truncated to 16 bytes. The secret is per-process and volatile, so a token can
+/// never be forged by another party and is worthless after a restart.
+pub fn stateless_reset_token(secret: &[u8; 32], connection_id: &[u8]) -> [u8; 16] {
+    let digest = hmac_sha256(secret, &[connection_id]);
+    let mut token = [0u8; 16];
+    token.copy_from_slice(&digest[..16]);
+    token
+}
+
+/// Verify a peer's stateless reset token in constant time. Used by clients that
+/// chose to detect resets instead of ignoring unknown packets.
+pub fn verify_stateless_reset_token(
+    secret: &[u8; 32],
+    connection_id: &[u8],
+    candidate: &[u8],
+) -> bool {
+    if candidate.len() != 16 {
+        return false;
+    }
+    let expected = stateless_reset_token(secret, connection_id);
+    let mut difference = 0u8;
+    for (left, right) in expected.iter().zip(candidate.iter()) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
 
 pub const QUIC_V1_INITIAL_SALT: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
@@ -36,6 +80,8 @@ const HEADER_PROTECTION_SAMPLE_LEN: usize = 16;
 const MAX_CONNECTION_ID_LEN: usize = 20;
 const MAX_QUIC_PACKET_NUMBER: u64 = (1_u64 << 62) - 1;
 const MAX_UDP_PAYLOAD_BYTES: usize = 65_527;
+/// A Retry token is a cookie the client echoes; keep it small and bounded.
+pub const MAX_RETRY_TOKEN_BYTES: usize = 128;
 const AEAD_TAG_LEN: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +97,7 @@ pub enum QuicCryptoError {
     ReservedBitsSet,
     PacketTooShort,
     PacketTooLarge,
+    InvalidRetryToken,
 }
 
 impl core::fmt::Display for QuicCryptoError {
@@ -62,6 +109,7 @@ impl core::fmt::Display for QuicCryptoError {
             Self::InvalidHkdfInput => f.write_str("invalid TLS 1.3 HKDF label or output length"),
             Self::KdfFailure => f.write_str("QUIC Initial HKDF operation failed"),
             Self::InvalidPacketNumberLength => f.write_str("invalid QUIC packet-number length"),
+            Self::InvalidRetryToken => f.write_str("invalid QUIC Retry token"),
             Self::InvalidPacketNumber => f.write_str("QUIC packet number exceeds the 62-bit limit"),
             Self::AeadFailure => f.write_str("QUIC packet AEAD authentication failed"),
             Self::InvalidHeaderForm => {
@@ -357,6 +405,59 @@ const QUIC_V1_RETRY_INTEGRITY_NONCE: [u8; 12] = [
 /// Verify the QUIC v1 Retry integrity tag against the client's original DCID.
 /// This authenticates only the Retry packet's integrity, not the server identity;
 /// TLS certificate validation and the QUIC handshake remain required.
+/// Encode a QUIC v1 Retry packet (RFC 9000 §17.2.5) with a valid RFC 9001 §5.8
+/// integrity tag.
+///
+/// `original_destination_connection_id` is the client's first DCID and is only
+/// used to compute the tag; `destination_connection_id` must be the client's
+/// source connection ID, and `source_connection_id` is the new CID the client must
+/// adopt as its destination CID on the next Initial.
+pub fn encode_v1_retry_packet(
+    original_destination_connection_id: &[u8],
+    destination_connection_id: &[u8],
+    source_connection_id: &[u8],
+    token: &[u8],
+) -> Result<Vec<u8>, QuicCryptoError> {
+    if !(8..=MAX_CONNECTION_ID_LEN).contains(&original_destination_connection_id.len())
+        || destination_connection_id.is_empty()
+        || destination_connection_id.len() > MAX_CONNECTION_ID_LEN
+        || source_connection_id.is_empty()
+        || source_connection_id.len() > MAX_CONNECTION_ID_LEN
+    {
+        return Err(QuicCryptoError::InvalidDestinationConnectionId);
+    }
+    if token.is_empty() || token.len() > MAX_RETRY_TOKEN_BYTES {
+        return Err(QuicCryptoError::InvalidRetryToken);
+    }
+    let mut packet = Vec::with_capacity(
+        1 + 4 + 1 + destination_connection_id.len() + 1 + source_connection_id.len() + token.len() + 16,
+    );
+    packet.push(0xf0);
+    packet.extend_from_slice(&QUIC_V1_VERSION.to_be_bytes());
+    packet.push(destination_connection_id.len() as u8);
+    packet.extend_from_slice(destination_connection_id);
+    packet.push(source_connection_id.len() as u8);
+    packet.extend_from_slice(source_connection_id);
+    packet.extend_from_slice(token);
+
+    let mut pseudo_packet =
+        Vec::with_capacity(1 + original_destination_connection_id.len() + packet.len());
+    pseudo_packet.push(original_destination_connection_id.len() as u8);
+    pseudo_packet.extend_from_slice(original_destination_connection_id);
+    pseudo_packet.extend_from_slice(&packet);
+    let cipher = Aes128Gcm::new_from_slice(&QUIC_V1_RETRY_INTEGRITY_KEY)
+        .map_err(|_| QuicCryptoError::AeadFailure)?;
+    let tag = cipher
+        .encrypt_in_place_detached(
+            Nonce::from_slice(&QUIC_V1_RETRY_INTEGRITY_NONCE),
+            &pseudo_packet,
+            &mut [],
+        )
+        .map_err(|_| QuicCryptoError::AeadFailure)?;
+    packet.extend_from_slice(&tag);
+    Ok(packet)
+}
+
 pub fn verify_v1_retry_integrity(
     original_destination_connection_id: &[u8],
     retry_packet: &[u8],
@@ -693,6 +794,70 @@ fn header_sample(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn retry_packets_round_trip_through_the_integrity_tag() {
+        let odcid = [0x33_u8; 8];
+        let client_scid = [0x11_u8; 8];
+        let server_cid = [0x22_u8; 8];
+        let token = [0x5a_u8; 40];
+        let retry = encode_v1_retry_packet(&odcid, &client_scid, &server_cid, &token).unwrap();
+        assert!(verify_v1_retry_integrity(&odcid, &retry).is_ok());
+        // Any other original DCID invalidates the tag.
+        assert!(verify_v1_retry_integrity(&[0x34_u8; 8], &retry).is_err());
+        // A single flipped byte invalidates it too.
+        let mut corrupted = retry.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x01;
+        assert!(verify_v1_retry_integrity(&odcid, &corrupted).is_err());
+
+        match parse_long_header(&retry).unwrap() {
+            LongHeader::Retry {
+                version,
+                destination_connection_id,
+                source_connection_id,
+                token: carried,
+                packet_len,
+                ..
+            } => {
+                assert_eq!(version, QUIC_V1_VERSION);
+                assert_eq!(destination_connection_id, client_scid);
+                assert_eq!(source_connection_id, server_cid);
+                assert_eq!(carried, token);
+                assert_eq!(packet_len, retry.len());
+            }
+            other => panic!("expected a Retry header, got {other:?}"),
+        }
+
+        // Malformed inputs fail closed instead of emitting a bogus Retry.
+        assert!(encode_v1_retry_packet(&odcid, &client_scid, &server_cid, &[]).is_err());
+        assert!(encode_v1_retry_packet(&[], &client_scid, &server_cid, &token).is_err());
+        assert!(encode_v1_retry_packet(&odcid, &[], &server_cid, &token).is_err());
+        assert!(encode_v1_retry_packet(&odcid, &client_scid, &[0u8; 21], &token).is_err());
+        assert!(encode_v1_retry_packet(
+            &odcid,
+            &client_scid,
+            &server_cid,
+            &[0u8; MAX_RETRY_TOKEN_BYTES + 1]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn stateless_reset_tokens_are_stable_per_secret_and_connection_id() {
+        let secret = [7u8; 32];
+        let other_secret = [8u8; 32];
+        let token = stateless_reset_token(&secret, &[0x11; 8]);
+        assert_eq!(token, stateless_reset_token(&secret, &[0x11; 8]));
+        assert_ne!(token, stateless_reset_token(&secret, &[0x12; 8]));
+        assert_ne!(token, stateless_reset_token(&other_secret, &[0x11; 8]));
+        assert!(verify_stateless_reset_token(&secret, &[0x11; 8], &token));
+        assert!(!verify_stateless_reset_token(&secret, &[0x11; 8], &[0u8; 16]));
+        assert!(!verify_stateless_reset_token(&secret, &[0x11; 8], &token[..15]));
+        assert!(!verify_stateless_reset_token(&other_secret, &[0x11; 8], &token));
+        // A different connection ID must never verify against this token.
+        assert!(!verify_stateless_reset_token(&secret, &[0x13; 8], &token));
+    }
     use super::*;
 
     fn decode_hex<const N: usize>(hex: &str) -> [u8; N] {

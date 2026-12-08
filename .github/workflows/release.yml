@@ -30,6 +30,9 @@ jobs:
       - uses: ./.github/actions/sync-version
       - name: Enforce tag and app version match
         run: test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -40,8 +43,10 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
-      - name: Install Android SDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+      - name: Install Android SDK, NDK and CMake
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'ndk;27.2.12479018' 'cmake;3.22.1'
+      - name: Build native Rust core for Android ABIs
+        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018" bash scripts/build_native_core.sh android
       - name: Configure signing key
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -79,6 +84,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/sync-version
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
       - name: Enforce tag and app version match
         run: test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
       - name: Check signing secrets
@@ -126,6 +134,8 @@ jobs:
       - name: Install iOS SDK components
         timeout-minutes: 30
         run: sudo xcodebuild -downloadPlatform iOS
+      - name: Build the Rust XCFramework referenced by the Xcode project
+        run: bash scripts/build_native_core.sh ios
       - name: Archive and export App Store IPA
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}

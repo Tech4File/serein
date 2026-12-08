@@ -160,11 +160,30 @@ test('Android call actions send signed invitation and answer controls without cl
   assert.match(activity, /NOT CONNECTED/);
 });
 
-test('iOS call actions stay explicitly unavailable instead of opening a preview-only screen', () => {
+test('iOS call actions are wired to the real QUIC/MOQT coordinator or explicitly unavailable, never a preview screen', () => {
   const root = path.resolve(__dirname, '../../..');
   const product = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinProductView.swift'), 'utf8');
   assert.doesNotMatch(product, /CALL PREVIEW|SereinCallReadinessView|SereinCallMode|minimizedCallPreview|Audio preview|Video preview/);
-  assert.match(product, /authenticated QUIC\/MOQT client is not integrated on iOS/);
-  assert.match(product, /Audio calling unavailable[^\n]+\.disabled\(true\)/);
+  assert.match(product, /calls\.startCall\(mediaMode: 1\)/);
+  assert.match(product, /SereinCallOverlay\(calls: calls\)/);
   assert.match(product, /Video calling unavailable[^\n]+\.disabled\(true\)/);
+});
+
+test('an invite is answered with the intent this build can actually carry', async () => {
+  const { client, signed } = harness();
+  const invited = (mediaMode) => ({
+    kind: 'invite', call_id: CALL_ID, caller_user_id: CALLER, caller_device_id: REMOTE_DEVICE_A,
+    membership_epoch: 1, media_mode: mediaMode, participants: [], relay_nonce_b64: 'A'.repeat(43),
+  });
+  // Audio request: accept as requested (intent 1).
+  await client.answerInvite(invited('audio'));
+  assert.equal(signed.at(-1).kind, 'accept_call');
+  assert.deepEqual(Array.from(signed.at(-1).body), [1]);
+  // Video request: this build has no video path, so it answers audio-only (intent 2)
+  // instead of keeping a video label over an audio stream.
+  await client.answerInvite(invited('video'));
+  assert.deepEqual(Array.from(signed.at(-1).body), [2]);
+  // A build that really has video may still accept as requested.
+  await client.answerInvite(invited('video'), { video: true });
+  assert.deepEqual(Array.from(signed.at(-1).body), [1]);
 });

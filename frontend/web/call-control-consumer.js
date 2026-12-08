@@ -83,13 +83,26 @@
         || verified.recipientDeviceId.some((byte, index) => byte !== localId[index])) {
         throw new Error('Signed call-control envelope does not match the routed event context.');
       }
-      if (!['key_share', 'key_confirmation'].includes(verified.kind))
+      if (!['key_share', 'key_confirmation', 'rejoin_proof', 'media_ready', 'keyframe_request'].includes(verified.kind))
         throw new Error('Unexpected call-control kind in setup event.');
+      if (verified.kind === 'media_ready' && (!Number.isInteger(verified.body?.[1])
+        || ![1, 2].includes(verified.body[1]) || verified.body.length > 200))
+        throw new Error('Media-readiness control has an invalid phase or size.');
       const setup = await core.decodeCallSetupBody({ kind: verified.kind, body: verified.body });
       if (verified.kind === 'key_share' && setup.phase !== 1 && setup.phase !== 2)
         throw new Error('Unsupported call key-share phase.');
       if (verified.kind === 'key_confirmation' && setup.phase !== 1)
         throw new Error('Unsupported call key-confirmation phase.');
+      if (verified.kind === 'rejoin_proof'
+        && (setup.phase !== 1 || setup.payload.length !== 65 || setup.payload[0] !== 0x52))
+        throw new Error('Unsupported reconnect proof shape.');
+      // A keyframe demand is two bytes: a profile the shared video plane defines and a
+      // reason the receive gate can actually produce. Anything else is refused here so a
+      // peer cannot make this device re-key on demand with an arbitrary payload.
+      if (verified.kind === 'keyframe_request'
+        && (setup.phase !== 1 || setup.payload.length !== 2
+          || setup.payload[0] !== 1 || ![1, 2, 3, 4].includes(setup.payload[1])))
+        throw new Error('Unsupported keyframe demand shape.');
       const accepted = Object.freeze({
         callId: event.call_id,
         membershipEpoch: event.membership_epoch,

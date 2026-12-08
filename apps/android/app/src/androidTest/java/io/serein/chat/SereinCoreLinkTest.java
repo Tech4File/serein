@@ -120,10 +120,11 @@ public final class SereinCoreLinkTest extends AndroidTestCase {
         SereinCallControlConsumer consumerB = new SereinCallControlConsumer(deviceB,
                 (user, device) -> user.equals(userA) && device.equals(deviceA)
                         ? new SereinCallControlConsumer.PinnedDevice(userA, deviceA, publicA, fingerprintA, true) : null);
+        // Signature: (callId, localDevice, peerDevice, epoch, mediaMode, mediaProfile, initiator, ...)
         try (SereinCallHandshakeCoordinator a = new SereinCallHandshakeCoordinator(call, deviceA, deviceB,
-                    1, 1, true, relayNonce, publicA, signingA.getPrivate(), publicB);
+                    1, 1, SereinCallAudioProfile.OPUS, true, relayNonce, publicA, signingA.getPrivate(), publicB);
              SereinCallHandshakeCoordinator b = new SereinCallHandshakeCoordinator(call, deviceB, deviceA,
-                    1, 1, false, relayNonce, publicB, signingB.getPrivate(), publicA)) {
+                    1, 1, SereinCallAudioProfile.OPUS, false, relayNonce, publicB, signingB.getPrivate(), publicA)) {
             byte[] shareA = a.start(), shareB = b.start();
             SereinCallHandshakeCoordinator.Result signatureB = b.accept(consumerB.consume(callEvent(call, 1, userA, deviceA, shareA)));
             SereinCallHandshakeCoordinator.Result signatureA = a.accept(consumerA.consume(callEvent(call, 1, userB, deviceB, shareB)));

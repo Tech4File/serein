@@ -70,6 +70,49 @@ int main(int argc, char **argv) {
     if (serein_core_call_lifecycle_end(call, 1, 90) != 1 || serein_core_call_lifecycle_phase(call) != 5) return 38;
     serein_core_call_lifecycle_free(call);
 
+    /* Reconnect resume is fail-closed: gates are cleared by begin_reconnect, so a
+     * bare resume is refused and only a fully re-armed lifecycle may resume. */
+    SereinCallLifecycle *resume = serein_core_call_lifecycle_new(call_id, local_device);
+    if (resume == NULL) return 39;
+    if (serein_core_call_lifecycle_invite_delivered(resume, peer_device) != 1) return 40;
+    if (serein_core_call_lifecycle_answer_won(resume, peer_device) != 1) return 41;
+    if (serein_core_call_lifecycle_peer_identity_verified(resume) != 1) return 42;
+    if (serein_core_call_lifecycle_epoch_verified(resume, 1, 1) != 1) return 43;
+    if (serein_core_call_lifecycle_layer1_confirmed(resume) != 1) return 44;
+    if (serein_core_call_lifecycle_layer2_confirmed(resume) != 1) return 45;
+    if (serein_core_call_lifecycle_media_ready(resume, 10) != 1) return 46;
+    if (serein_core_call_lifecycle_begin_reconnect(resume, 20) != 1) return 47;
+    if (serein_core_call_lifecycle_resume_connected(resume, 30) != -4) return 48;
+    if (serein_core_call_lifecycle_peer_identity_verified(resume) != 1) return 49;
+    if (serein_core_call_lifecycle_epoch_verified(resume, 1, 1) != 1) return 50;
+    if (serein_core_call_lifecycle_layer1_confirmed(resume) != 1) return 51;
+    if (serein_core_call_lifecycle_layer2_confirmed(resume) != 1) return 52;
+    if (serein_core_call_lifecycle_resume_connected(resume, 30) != 1) return 53;
+    if (serein_core_call_lifecycle_phase(resume) != 3) return 54;
+    /* 10 ms of pre-reconnect media plus 10 ms after resume. */
+    if (serein_core_call_lifecycle_connected_elapsed_ms(resume, 40) != 20) return 55;
+    serein_core_call_lifecycle_free(resume);
+
+    /* The shared audio-profile rule every client build consumes. */
+    if (serein_core_call_audio_profile(SEREIN_CALL_PLATFORM_WEB, SEREIN_CALL_PLATFORM_ANDROID) != SEREIN_CALL_AUDIO_PROFILE_OPUS) return 56;
+    if (serein_core_call_audio_profile(SEREIN_CALL_PLATFORM_WEB, SEREIN_CALL_PLATFORM_IOS) != SEREIN_CALL_AUDIO_PROFILE_PCM16) return 57;
+    if (serein_core_call_audio_profile(SEREIN_CALL_PLATFORM_IOS, SEREIN_CALL_PLATFORM_ANDROID) != SEREIN_CALL_AUDIO_PROFILE_PCM16) return 58;
+    if (serein_core_call_audio_profile(200, SEREIN_CALL_PLATFORM_WEB) != SEREIN_CALL_AUDIO_PROFILE_OPUS) return 59;
+    if (serein_core_call_audio_frame_bytes(SEREIN_CALL_AUDIO_PROFILE_PCM16) != SEREIN_CALL_PCM16_FRAME_BYTES) return 60;
+    if (serein_core_call_audio_frame_bytes(SEREIN_CALL_AUDIO_PROFILE_OPUS) != 0) return 61;
+
+    /* Reconnect proof verification: the symbol must resolve and link from the
+       static library the Android/iOS clients consume, and it must fail closed
+       without a session handle. Tag generation and the matching compare are
+       covered by Rust unit tests and by the WebAssembly export test. */
+    {
+        const uint8_t rejoin_nonce[32] = {5};
+        const uint8_t rejoin_tag[32] = {6};
+        if (serein_core_call_media_verify_rejoin(NULL, rejoin_nonce, rejoin_tag) != -1) return 62;
+        if (serein_core_call_media_verify_rejoin(NULL, NULL, rejoin_tag) != -1) return 63;
+        if (serein_core_call_media_verify_rejoin(NULL, rejoin_nonce, NULL) != -1) return 64;
+    }
+
     /* Media-session creation deliberately has no raw-secret C ABI. Rust unit
        tests exercise frame encryption; this smoke verifies fail-closed setup. */
 

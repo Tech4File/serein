@@ -22,40 +22,74 @@ dialog{width:min(410px,calc(100% - 28px));border:1px solid var(--border-strong);
 .request-list{display:grid;gap:8px;max-height:min(55vh,440px);overflow:auto}.request-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2)}.request-row>div:first-child{min-width:0}.request-row b,.request-row span{display:block;overflow-wrap:anywhere}.request-row b{font-size:max(calc(var(--type-size-floor,0.8125rem) * var(--font-scale,1)),calc(0.625rem * var(--font-scale, 1)))}.request-row span{margin-top:4px;color:var(--muted);font-size:max(calc(var(--type-size-floor,0.8125rem) * var(--font-scale,1)),calc(0.5rem * var(--font-scale, 1)))}.request-actions{display:flex;gap:5px;flex:none}.list-heading>div{display:flex;align-items:center;gap:2px}.select-row select{min-width:130px}
 
 /* Serein call-screen preview: familiar one-screen controls, with every nonimplemented call action clearly unavailable. */
-#callReadinessDialog.call-preview-dialog{width:min(460px,calc(100% - 24px));height:min(790px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);padding:0;overflow:auto;border:1px solid #ffffff24;border-radius:26px;background:#103a3a;color:#f4f8f6;box-shadow:0 28px 90px #061d1d88}
-.call-preview-shell{min-height:100%;display:flex;flex-direction:column;background:radial-gradient(ellipse at 50% 37%,#245451 0,#103a3a 62%)}
-.call-preview-header{display:grid;grid-template-columns:44px 1fr 44px;align-items:center;min-height:64px;padding:calc(8px + env(safe-area-inset-top)) 16px 8px}
-.call-preview-close{width:42px;height:42px;border:0;border-radius:50%;background:#ffffff12;color:#e8f1ee;font-size:25px;line-height:1}
-.call-preview-brand{display:flex;align-items:center;justify-content:center;gap:9px;color:#b8ccc7;font-size:12px;font-weight:800;letter-spacing:.16em}
-.call-preview-mark{width:26px;height:26px;display:grid;place-items:center;border:1px solid #a9d5c455;border-radius:9px;color:#b6e2cd;font-size:15px;letter-spacing:0}
-.call-preview-spacer{width:42px}
-.call-preview-main{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:16px 24px 18px;text-align:center}
-.call-preview-badge{padding:6px 10px;border:1px solid #edc36a55;border-radius:99px;background:#edc36a14;color:#f5d891;font-size:10px;font-weight:800;letter-spacing:.09em}
-.call-preview-main h2{margin:8px 0 0;color:#f4f8f6;font-size:clamp(22px,6vw,28px);line-height:1.2;letter-spacing:-.03em}
-.call-preview-contact{max-width:100%;margin:0;color:#d7e3df;font-size:17px;font-weight:650;overflow-wrap:anywhere}
-.call-preview-time{margin:0;color:#a7c2bb;font-size:14px}
-.call-preview-avatar{width:132px;height:132px;display:grid;place-items:center;margin:16px 0 6px;border:3px solid #c3e1d944;border-radius:50%;background:linear-gradient(145deg,#7bb6a4,#27524f 72%);box-shadow:0 12px 36px #061d1d55;color:white}
-.call-preview-avatar span{font-size:39px;font-weight:700;letter-spacing:.04em}
-.call-preview-note{min-height:22px;margin:0;color:#b9d1ca;font-size:12px}
-.call-preview-mode{display:flex;gap:4px;margin:3px 0 8px;padding:4px;border:1px solid #c7e0d833;border-radius:99px;background:#061f1e55}
-.call-preview-mode button{min-width:92px;min-height:38px;border:0;border-radius:99px;background:transparent;color:#c2d5d0;font-size:13px;font-weight:700}
-.call-preview-mode button[aria-pressed="true"]{background:#c4e5d5;color:#123c37;box-shadow:0 2px 9px #061d1d66}
-.call-preview-controls{width:min(100%,330px);display:flex;justify-content:space-between;gap:12px;margin:0 0 6px}
-.call-preview-control{width:84px;min-height:78px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;border:1px solid #d5e8e533;border-radius:18px;background:#ffffff0a;color:#e4efeb}
-.call-preview-control span{font-size:23px;line-height:1}
-.call-preview-control small{font-size:11px;font-weight:650}
-.call-preview-control:disabled{opacity:.52}
-.call-preview-end{min-width:172px;min-height:48px;display:flex;align-items:center;justify-content:center;gap:10px;margin:10px 0 3px;padding:10px 20px;border:0;border-radius:999px;background:#d7293e;color:white;font-size:14px;font-weight:750;box-shadow:0 8px 22px #061d1d44}
-.call-preview-end span{font-size:22px;line-height:1}
-.call-preview-limit{max-width:370px;margin:4px 0 0;color:#bed1cc;font-size:11px;line-height:1.55}
-.call-preview-limit b{color:#f1d58d}
-.call-preview-security{padding:12px 20px calc(14px + env(safe-area-inset-bottom));border-top:1px solid #d5e8e522;background:#092c2b66;color:#dce9e4}
-.call-preview-security summary{cursor:pointer;color:#c3e5d5;font-size:12px;font-weight:750}
-.call-preview-security p{margin:8px 0;color:#b9cec8;font-size:11px;line-height:1.5}
-.call-preview-security button{min-height:38px}
-.call-preview-dialog button:focus-visible{outline:3px solid #a8e0c7;outline-offset:3px}
-@media(max-width:520px){#callReadinessDialog.call-preview-dialog{width:100%;height:100dvh;max-height:100dvh;margin:0;border:0;border-radius:0}.call-preview-shell{min-height:100dvh}.call-preview-header{padding-top:calc(8px + env(safe-area-inset-top))}.call-preview-main{gap:7px;padding:12px 22px 14px}.call-preview-avatar{width:120px;height:120px;margin:10px 0 4px}.call-preview-controls{max-width:310px}.call-preview-control{width:80px;min-height:72px}}
-@media(prefers-reduced-motion:no-preference){.call-preview-control,.call-preview-end{transition:transform .16s ease,background .16s ease}.call-preview-end:active{transform:scale(.98)}}
+/* ---- the call stage ----------------------------------------------------------------
+   The call surface is the primary screen during a call, and it follows the shape of a
+   phone call rather than a web dialog: a dark stage, one large portrait, the peer's name,
+   a timer, and a docked row of round controls with the red end button in the middle-right.
+   Every colour comes from the theme tokens so the light theme gets a light stage rather
+   than a dark rectangle pasted onto it. */
+#callReadinessDialog.call-preview-dialog,#callIncomingDialog.call-preview-dialog{width:min(460px,calc(100% - 24px));height:min(820px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);padding:0;overflow:hidden;border:1px solid var(--call-border);border-radius:26px;background:var(--call-bg);color:var(--call-text);box-shadow:0 28px 90px #06101d55}
+.call-preview-shell{position:relative;display:flex;flex-direction:column;min-height:100%;background:var(--call-bg);background-image:var(--call-pattern);color:var(--call-text)}
+.call-stage-header{display:grid;grid-template-columns:auto 1fr auto;align-items:start;gap:10px;min-height:56px;padding:calc(10px + env(safe-area-inset-top)) 14px 6px}
+.call-stage-identity{min-width:0;display:grid;gap:2px;justify-items:start;padding-top:2px}
+.call-stage-label{padding:0;border:0;background:none;color:var(--call-muted);font-size:10px;font-weight:800;letter-spacing:.13em;text-transform:uppercase}
+.call-stage-timer{margin:0;color:var(--call-text);font-size:13px;font-variant-numeric:tabular-nums;letter-spacing:.02em}
+.call-stage-header-actions{display:flex;gap:8px}
+.call-stage-icon{width:38px;height:38px;display:grid;place-items:center;padding:0;border:0;border-radius:50%;background:var(--call-controlbg);color:var(--call-text)}
+.call-stage-icon svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.call-stage-body{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:4px 22px 10px;text-align:center}
+.call-stage-security{display:flex;align-items:center;justify-content:center;gap:6px;margin:0 0 14px;color:var(--call-muted);font-size:11px}
+.call-stage-security svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.call-stage-avatar{width:min(190px,44vw);aspect-ratio:1;display:grid;place-items:center;border-radius:50%;background:var(--call-avatar);color:var(--call-avatartext);box-shadow:0 16px 48px #00000030}
+.call-stage-avatar span{font-size:clamp(38px,11vw,54px);font-weight:600;letter-spacing:.03em}
+.call-stage-name{max-width:100%;margin:16px 0 2px;color:var(--call-text);font-size:clamp(21px,5.6vw,25px);font-weight:600;letter-spacing:-.01em;overflow-wrap:anywhere}
+.call-stage-substatus{margin:0;color:var(--call-muted);font-size:13px;line-height:1.45}
+.call-stage-status{max-width:340px;min-height:0;margin:10px 0 0;color:var(--call-muted);font-size:11px;line-height:1.5}
+.call-stage-status:empty{display:none}
+.call-stage-body-incoming{justify-content:center;padding-bottom:24px}
+.call-stage-avatar-ringing{animation:call-stage-ring 2.4s ease-in-out infinite}
+@keyframes call-stage-ring{0%,100%{box-shadow:0 16px 48px #00000030,0 0 0 0 var(--call-ring)}50%{box-shadow:0 16px 48px #00000030,0 0 0 16px transparent}}
+.call-stage-more{width:min(100%,330px);display:grid;gap:6px;margin:12px 0 0;padding:12px;border-radius:16px;background:var(--call-controlbg);text-align:left}
+.call-stage-more-title{margin:0;color:var(--call-muted);font-size:10px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}
+.call-stage-more-line{margin:0;color:var(--call-text);font-size:12px;line-height:1.45}
+.call-stage-more-action{min-height:38px;padding:0 12px;border:0;border-radius:10px;background:var(--call-pillbg);color:var(--call-text);font-size:12px;font-weight:650;text-align:left}
+.call-stage-more[hidden]{display:none!important}
+.call-stage-answer{min-width:190px;min-height:48px;margin-top:16px;padding:0 26px;border:0;border-radius:999px;background:var(--call-green);color:var(--call-ongreen);font-size:14px;font-weight:750}
+.call-stage-answer:disabled{opacity:.55}
+.call-stage-answer-audio{background:var(--call-controlbg);color:var(--call-text);border:1px solid var(--call-border)}
+.call-stage-answer[hidden]{display:none!important}
+.call-stage-dock{display:flex;align-items:center;justify-content:center;gap:10px;padding:12px 12px calc(14px + env(safe-area-inset-bottom));border-radius:26px 26px 0 0;background:var(--call-dockbg)}
+.call-stage-dock-button,.call-stage-pill{display:grid;place-items:center;gap:3px;width:56px;height:56px;padding:0;border:0;border-radius:50%;background:var(--call-controlbg);color:var(--call-text)}
+.call-stage-dock-button svg{width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.call-stage-dock-button small{font-size:8px;font-weight:650;letter-spacing:.02em;opacity:.85}
+.call-stage-dock-button[aria-pressed="true"]{background:var(--call-toggleon);color:var(--call-toggleontext)}
+.call-stage-dock-button:disabled{opacity:.42}
+.call-stage-dock-hidden{display:none!important}
+.call-stage-pill{width:auto;min-width:64px;height:34px;padding:0 12px;border-radius:999px;font-size:12px;font-weight:700}
+.call-stage-pill[aria-pressed="true"]{background:var(--call-toggleon);color:var(--call-toggleontext)}
+.call-stage-pill[hidden]{display:none!important}
+.call-stage-mode{display:contents}
+.call-stage-mode[hidden]{display:none!important}
+.call-stage-end{width:64px;height:56px;display:grid;place-items:center;padding:0;border:0;border-radius:999px;background:var(--call-red);color:var(--call-onred);box-shadow:0 8px 22px #d7293e44}
+.call-stage-end svg{width:26px;height:26px;fill:currentColor;stroke:none;transform:rotate(135deg)}
+.call-stage-dock-incoming{justify-content:space-around;gap:8px}
+.call-stage-incoming-action{display:grid;place-items:center;gap:6px;width:84px;padding:0;border:0;background:none;color:var(--call-text)}
+.call-stage-incoming-action svg{width:58px;height:58px;padding:16px;border-radius:50%;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;background:var(--call-controlbg)}
+.call-stage-incoming-action small{font-size:10px;font-weight:650;opacity:.9}
+.call-stage-incoming-decline svg{background:var(--call-red);color:var(--call-onred);stroke:none;fill:var(--call-onred)}
+.call-stage-incoming-answer svg{background:var(--call-green);color:var(--call-ongreen);stroke:none;fill:var(--call-ongreen)}
+.call-stage-incoming-answer svg path{fill:var(--call-ongreen)}
+.call-stage-incoming-action:disabled{opacity:.42}
+.call-terminal{display:grid;justify-items:center;gap:8px;padding:10px 22px 16px;text-align:center}
+.call-terminal[hidden]{display:none!important}
+.call-terminal-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+.call-stage-limit{max-height:0;overflow:hidden;margin:0;padding:0 20px;color:var(--call-muted);font-size:10px;line-height:1.55;background:var(--call-dockbg);transition:max-height .2s ease,padding .2s ease}
+.call-stage-limit b{color:var(--call-text)}
+.call-preview-shell:focus-within .call-stage-limit,.call-stage-limit:focus,.call-stage-limit:hover{max-height:220px;overflow:auto;padding:10px 20px calc(12px + env(safe-area-inset-bottom))}
+.call-preview-dialog button:focus-visible{outline:3px solid var(--call-focus);outline-offset:3px}
+.call-preview-dialog::backdrop{background:#04121fcc}
+@media(max-width:520px){#callReadinessDialog.call-preview-dialog,#callIncomingDialog.call-preview-dialog{width:100%;height:100dvh;max-height:100dvh;margin:0;border:0;border-radius:0}.call-preview-shell{min-height:100dvh}.call-stage-dock{gap:6px;padding:10px 8px calc(12px + env(safe-area-inset-bottom))}.call-stage-dock-button,.call-stage-pill{width:50px;height:50px}.call-stage-end{width:58px;height:50px}.call-stage-avatar{width:min(160px,42vw)}}
+@media(prefers-reduced-motion:reduce){.call-stage-avatar-ringing{animation:none}}
 
 /* Accessible password controls and live registration guidance. */
 .password-control{position:relative;margin-top:6px}
@@ -268,19 +302,26 @@ dialog{font-size:max(.9rem,calc(.9rem * var(--font-scale,1)));padding:24px;max-h
 /* The caller surface remains explicitly a preview. Minimize/restore preserves only UI state. */
 .call-preview-action svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .call-preview-action{color:var(--accent)}
-.call-preview-minimize{min-height:38px;padding:0 10px;border:1px solid #ffffff30;border-radius:999px;background:#ffffff10;color:#edf6f2;font-size:12px;font-weight:700;white-space:nowrap}
-.call-preview-minimize:hover{background:#ffffff1b}
-.call-preview-minibar{width:min(850px,calc(100% - 24px));min-height:68px;display:flex;align-items:center;gap:12px;margin:8px auto 2px;padding:9px 12px;border:1px solid color-mix(in srgb,var(--accent) 36%,var(--border));border-radius:14px;background:color-mix(in srgb,var(--accent-soft) 58%,var(--surface));box-shadow:0 5px 18px #10251a12}
+.call-preview-minibar{width:min(850px,calc(100% - 24px));display:flex;align-items:center;gap:8px;margin:8px auto 2px;padding:0 8px 0 0;border:0;border-radius:12px;background:var(--call-bar);box-shadow:0 3px 14px #10251a14;overflow:hidden}
 .call-preview-minibar[hidden]{display:none!important}
-.call-preview-mini-copy{min-width:0;flex:1;display:grid;gap:3px}
-.call-preview-mini-copy strong{overflow:hidden;color:var(--text);font-size:12px;text-overflow:ellipsis;white-space:nowrap}
-.call-preview-mini-copy small{color:var(--muted);font-size:10px;line-height:1.3}
-.call-preview-mini-badge{color:var(--notice-text);font-size:9px;font-weight:800;letter-spacing:.06em}
-.call-preview-minibar .btn{flex:none}
-.call-preview-minibar .icon-btn{flex:none}
-@media(prefers-reduced-motion:no-preference){.call-preview-minibar:not([hidden]){animation:call-preview-bar-in .18s ease-out both}.call-preview-shell{animation:call-preview-screen-in .22s cubic-bezier(.2,.75,.25,1) both}.call-preview-minimize,.call-preview-action{transition:background .16s ease,transform .16s ease}.call-preview-action:active,.call-preview-minimize:active{transform:scale(.96)}}
+.call-preview-minibar-return{flex:1;min-width:0;display:flex;align-items:center;gap:10px;min-height:46px;padding:6px 4px 6px 12px;border:0;background:none;color:var(--call-bartext);text-align:left}
+.call-preview-minibar-return svg{width:17px;height:17px;flex:none;fill:currentColor}
+.call-preview-mini-copy{min-width:0;flex:1;display:grid;gap:1px}
+.call-preview-mini-badge{color:var(--call-bartext);font-size:12px;font-weight:700;letter-spacing:.01em}
+.call-preview-mini-detail{overflow:hidden;color:color-mix(in srgb,var(--call-bartext) 82%,transparent);font-size:10px;line-height:1.3;text-overflow:ellipsis;white-space:nowrap}
+.call-preview-mini-title{flex:none;color:var(--call-bartext);font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+.call-preview-dismiss{flex:none;width:36px;height:36px;border-radius:50%;background:color-mix(in srgb,var(--call-bartext) 12%,transparent);color:var(--call-bartext);font-size:19px;line-height:1}
+.call-preview-minibar button:focus-visible{outline:3px solid var(--call-focus);outline-offset:-3px}
+@media(prefers-reduced-motion:no-preference){.call-preview-minibar:not([hidden]){animation:call-preview-bar-in .18s ease-out both}.call-preview-shell{animation:call-preview-screen-in .22s cubic-bezier(.2,.75,.25,1) both}.call-stage-icon,.call-stage-dock-button,.call-stage-end,.call-stage-pill{transition:background .16s ease,transform .12s ease}.call-stage-dock-button:active,.call-stage-end:active,.call-stage-icon:active{transform:scale(.95)}}
 @keyframes call-preview-bar-in{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:translateY(0)}}
 @keyframes call-preview-screen-in{from{opacity:.7;transform:translateY(10px) scale(.99)}to{opacity:1;transform:translateY(0) scale(1)}}
-@media(max-width:520px){.call-preview-minibar{gap:7px;padding:8px}.call-preview-minibar .btn{min-height:40px;padding:7px 9px;font-size:11px}.call-preview-mini-copy strong{font-size:11px}.call-preview-minimize{padding:0 8px;font-size:11px}.call-preview-minimize span{display:none}}
+@media(max-width:520px){.call-preview-minibar{gap:4px;border-radius:10px}.call-preview-minibar-return{gap:8px;min-height:44px;padding:6px 2px 6px 10px}.call-preview-mini-title{font-size:11px}.call-preview-mini-detail{display:none}}
 @media(max-width:360px){.call-preview-minibar .call-preview-dismiss{display:none}}
-@media(prefers-reduced-motion:reduce){.call-preview-minibar,.call-preview-shell,.call-preview-action,.call-preview-minimize{animation:none!important;transition:none!important}}
+@media(prefers-reduced-motion:reduce){.call-preview-minibar,.call-preview-shell,.call-preview-action{animation:none!important;transition:none!important}}
+
+/* Call terminal state: shown after a call ends, with an explicit retry path. */
+.call-terminal { display: grid; gap: 0.75rem; justify-items: center; padding: 1rem; border-radius: 18px; background: var(--surface-raised, rgba(15, 23, 42, 0.06)); text-align: center; }
+.call-terminal[hidden] { display: none; }
+.call-terminal-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; justify-content: center; }
+.call-incoming-avatar { margin: 0 auto 0.5rem; }
+.call-preview-control[disabled], .call-preview-mode button[disabled] { opacity: 0.55; cursor: not-allowed; }

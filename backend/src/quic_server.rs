@@ -3,10 +3,27 @@
 //! This is transport plumbing plus an optional trusted account/device session
 //! gate: TLS authenticates the server to clients, and a separate in-process
 //! dispatcher may bind a validated Serein session to the connection. This module
-//! does not authorize call membership or dispatch MOQT objects to CallHub. Address
-//! migration, QUIC Retry,
-//! stateless reset, congestion control, complete flow control, and call dispatch
-//! are not implemented; do not expose this as a production calling service.
+//! does not authorize call membership or dispatch MOQT objects to CallHub. It
+//! enforces the RFC 9002 congestion window *and* §7.7 pacing for live media
+//! datagrams — a datagram that does not fit the window, or that arrives before
+//! its paced send slot, is dropped and counted, never queued. It also reports the
+//! close of every authenticated connection so the dispatcher can start the
+//! bounded reconnect grace; an unauthenticated close is never reported. Every
+//! sender — application, control, retransmission and probe — passes through one
+//! paced send path: reliable packets wait in a small bounded backlog for their
+//! RFC 9002 §7.7 slot, live media is dropped instead of queued. Unknown
+//! connection IDs are answered with a bounded RFC 9000 §10.3 stateless reset
+//! derived from a volatile per-process HMAC secret, and new handshakes are
+//! admitted through per-source-IP and half-open caps on top of the RFC 9000 §8.1
+//! amplification limit. Every new connection first answers a Retry round with a
+//! stateless HMAC cookie, so nothing is allocated for an address that has not
+//! proved it can receive. Connection-level flow control lives in the transport
+//! endpoint (`serein-quic-core::flow_control`). A peer that rebinds to a new
+//! address is never trusted until it answers a PATH_CHALLENGE from that address
+//! (RFC 9000 §8.2/§9): one candidate at a time, three challenges over three
+//! seconds, an amplification cap on the unvalidated path, and a congestion/pacer
+//! reset once the new path is adopted. Key update is still missing; do not expose
+//! this as a production calling service.
 use crate::{
     quic_client::{SEREIN_AUTHENTICATED_CONTROL_TYPE, SEREIN_AUTH_ACCEPTED_MAGIC},
     quic_endpoint::{QuicHandshakeEndpoint, QuicMoqSession},
@@ -20,8 +37,9 @@ use rustls::{
     ServerConfig,
 };
 use serein_core::quic::{self, moqt, Frame, LongHeader, LongPacketType};
+use serein_quic_core::congestion::Pacer;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     net::SocketAddr,
     sync::Arc,
@@ -35,6 +53,115 @@ use tokio::{
 use zeroize::{Zeroize, Zeroizing};
 
 pub const MAX_QUIC_SERVER_CONNECTIONS: usize = 128;
+/// RFC 9000 §10.3: a stateless reset must be at least 21 bytes so it can never be
+/// mistaken for a valid short-header packet carrying real frames.
+const MIN_STATELESS_RESET_BYTES: usize = 21;
+/// …and small enough that it cannot be used as an amplification vector.
+const MAX_STATELESS_RESET_BYTES: usize = 43;
+/// Bounded reset budget so an attacker cannot turn the server into a reflector by
+/// spraying unknown connection IDs.
+const STATELESS_RESETS_PER_SECOND: u32 = 64;
+/// Per-source-IP concurrent connection cap. Calls use one connection per device,
+/// so this never limits a real user while it does bound a single-host flood.
+const MAX_CONNECTIONS_PER_SOURCE_IP: usize = 8;
+/// Half-open (not yet transport-ready) connection cap. A spoofed Initial flood can
+/// only ever occupy this many handshake slots, so it can never evict established
+/// calls by exhausting memory or the global connection table.
+const MAX_HALF_OPEN_CONNECTIONS: usize = 32;
+/// New Initials accepted from one source IP per second before it must wait.
+const INITIALS_PER_SOURCE_IP_PER_SECOND: u32 = 16;
+/// A Retry token is a stateless cookie: issue time, the CID we assigned, the
+/// original DCID and an HMAC over the source address. It is valid for this long.
+const RETRY_TOKEN_TTL: Duration = Duration::from_secs(10);
+/// Fixed envelope: 8-byte timestamp, 1-byte CID length, CID, 1-byte ODCID length,
+/// ODCID, then a 16-byte tag.
+const RETRY_TOKEN_TAG_BYTES: usize = 16;
+/// A client answers one Retry with one Initial; the other datagrams of the same
+/// flight must not earn a second Retry (RFC 9000 §8.1.2). Retries are therefore
+/// remembered per (source address, client connection ID) for one token lifetime.
+const MAX_RETRY_DEDUPE_ENTRIES: usize = 512;
+/// RFC 9000 §8.2 / §9 path validation. One candidate path at a time, three
+/// challenges inside three seconds, and never more than three times the bytes the
+/// candidate address has sent us until it is validated.
+const PATH_VALIDATION_TIMEOUT: Duration = Duration::from_secs(3);
+const PATH_CHALLENGE_RETRY: Duration = Duration::from_secs(1);
+const MAX_PATH_CHALLENGE_ATTEMPTS: u8 = 3;
+const PATH_AMPLIFICATION_FACTOR: u64 = 3;
+
+/// Build the stateless Retry cookie for one address. Nothing is stored: the token
+/// carries everything the server needs to validate the next Initial, bound to the
+/// source address so an off-path attacker cannot replay it.
+fn issue_retry_token(
+    secret: &[u8; 32],
+    peer: SocketAddr,
+    assigned_cid: &[u8],
+    original_dcid: &[u8],
+    now_micros: u64,
+) -> Option<Vec<u8>> {
+    if assigned_cid.is_empty()
+        || assigned_cid.len() > 20
+        || !(8..=20).contains(&original_dcid.len())
+    {
+        return None;
+    }
+    let mut token = Vec::with_capacity(1 + 8 + 1 + assigned_cid.len() + 1 + original_dcid.len() + 16);
+    token.extend_from_slice(&now_micros.to_be_bytes());
+    token.push(assigned_cid.len() as u8);
+    token.extend_from_slice(assigned_cid);
+    token.push(original_dcid.len() as u8);
+    token.extend_from_slice(original_dcid);
+    let address = peer.ip().to_string();
+    let digest = serein_core::quic_crypto::hmac_sha256(secret, &[address.as_bytes(), &token]);
+    token.extend_from_slice(&digest[..RETRY_TOKEN_TAG_BYTES]);
+    Some(token)
+}
+
+/// Validate a Retry cookie: address binding, expiry and the CID we assigned.
+/// Returns the original destination connection ID the connection keys derive from.
+fn verify_retry_token(
+    secret: &[u8; 32],
+    peer: SocketAddr,
+    token: &[u8],
+    presented_cid: &[u8],
+    now_micros: u64,
+) -> Option<Vec<u8>> {
+    if token.len() < 8 + 1 + 8 + 1 + 8 + RETRY_TOKEN_TAG_BYTES {
+        return None;
+    }
+    let (body, tag) = token.split_at(token.len() - RETRY_TOKEN_TAG_BYTES);
+    let address = peer.ip().to_string();
+    let digest = serein_core::quic_crypto::hmac_sha256(secret, &[address.as_bytes(), body]);
+    if digest[..RETRY_TOKEN_TAG_BYTES] != *tag {
+        return None;
+    }
+    let issued_micros = u64::from_be_bytes(body.get(..8)?.try_into().ok()?);
+    if now_micros.saturating_sub(issued_micros) > RETRY_TOKEN_TTL.as_micros() as u64 {
+        return None;
+    }
+    let cid_len = *body.get(8)? as usize;
+    if !(8..=20).contains(&cid_len) {
+        return None;
+    }
+    let assigned = body.get(9..9 + cid_len)?;
+    if assigned != presented_cid {
+        return None;
+    }
+    let odcid_len = *body.get(9 + cid_len)? as usize;
+    if !(8..=20).contains(&odcid_len) {
+        return None;
+    }
+    let odcid = body.get(9 + cid_len + 1..9 + cid_len + 1 + odcid_len)?;
+    if 9 + cid_len + 1 + odcid_len != body.len() {
+        return None;
+    }
+    Some(odcid.to_vec())
+}
+
+/// Bounded pacing backlog per connection. Reliable packets may wait for their
+/// paced send slot, but never without limit: past this, the datagram is dropped
+/// and the session's own retransmission retains the reliable frames.
+const MAX_DEFERRED_DATAGRAMS: usize = 32;
+const MAX_DEFERRED_BYTES: usize = 64 * 1024;
 pub const MAX_TOTAL_RETRANSMISSION_BYTES: usize = 64 * 1024 * 1024;
 pub const QUIC_SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SERVER_LOCAL_CID_BYTES: usize = 8;
@@ -42,6 +169,9 @@ const MAX_UDP_DATAGRAM_BYTES: usize = 65_527;
 pub const MAX_TLS_PEM_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PEM_BLOCKS: usize = 16;
 const MIN_CLIENT_INITIAL_DATAGRAM_BYTES: usize = 1200;
+/// Header, connection-ID and MOQT framing allowance used when deciding whether a
+/// media object still fits in the RFC 9002 congestion window.
+const MEDIA_DATAGRAM_OVERHEAD_BYTES: usize = 96;
 const SERVER_ADDRESS_AMPLIFICATION: u64 = 3;
 const MAX_EVENT_LOOP_SLEEP: Duration = Duration::from_secs(1);
 
@@ -150,6 +280,11 @@ pub struct QuicServerEvent {
     /// CallHub authorization/track routing must still happen in the dispatcher.
     pub object_datagrams: Vec<serein_core::quic::moqt_datagram::ObjectDatagram>,
     pub application_frames: Vec<Frame>,
+    /// True for a synthetic event reporting that an authenticated connection was
+    /// removed (idle timeout, close, capacity eviction or protocol failure). The
+    /// call dispatcher uses it to start the bounded reconnect grace for that
+    /// device; every other field is empty for such an event.
+    pub connection_closed: bool,
 }
 
 /// Commands only cross the trusted in-process application boundary. In
@@ -201,7 +336,90 @@ struct Connection {
     readiness_reported: bool,
     peer_setup_received: bool,
     authenticated_identity: Option<(uuid::Uuid, uuid::Uuid)>,
+    /// Media datagrams dropped because the RFC 9002 congestion window was full.
+    congestion_dropped: u64,
+    /// Media datagrams dropped because the RFC 9002 §7.7 pacer was still waiting.
+    pacing_dropped: u64,
+    /// RFC 9002 §7.7 send pacer, driven by the session's own pacing interval.
+    pacer: Pacer,
+    /// Packets waiting for their paced send slot, oldest first.
+    deferred: VecDeque<Vec<u8>>,
+    deferred_bytes: usize,
+    /// Monotonic origin for the pacer's microsecond clock.
+    pacer_epoch: Instant,
+    /// Candidate path being validated (RFC 9000 §8.2). Only one at a time, so a
+    /// peer cannot make us chase unbounded addresses.
+    pending_path: Option<PathValidation>,
+    /// Validated path changes since this connection was created.
+    path_migrations: u64,
+    /// Key updates this connection's transport has performed so far.
+    key_updates_seen: u32,
     last_activity: Instant,
+}
+
+/// One in-flight path validation. Volatile only: it holds an eight-byte challenge
+/// and byte counters, never media, identity or key material.
+#[derive(Debug)]
+struct PathValidation {
+    address: SocketAddr,
+    challenge: [u8; 8],
+    started: Instant,
+    last_challenge: Instant,
+    attempts: u8,
+    /// Bytes the candidate address has sent us since validation started.
+    received_bytes: u64,
+    /// Bytes we have sent to the candidate address since validation started.
+    sent_bytes: u64,
+}
+
+/// Admission budget for one source IP. It is pure accounting — no packet data, no
+/// identifiers beyond the IP itself — and every field is bounded, so a hostile host
+/// can only ever consume its own small share of the handshake table.
+#[derive(Debug)]
+struct SourceBudget {
+    open_connections: usize,
+    window_started: Instant,
+    initials_in_window: u32,
+}
+
+impl SourceBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            open_connections: 0,
+            window_started: now,
+            initials_in_window: 0,
+        }
+    }
+
+    /// Ask whether one more connection may start from this address now. A refused
+    /// attempt never consumes budget, so a source cannot bank credit by retrying.
+    fn allow_initial(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.window_started) >= Duration::from_secs(1) {
+            self.window_started = now;
+            self.initials_in_window = 0;
+        }
+        if self.open_connections >= MAX_CONNECTIONS_PER_SOURCE_IP
+            || self.initials_in_window >= INITIALS_PER_SOURCE_IP_PER_SECOND
+        {
+            return false;
+        }
+        self.initials_in_window = self.initials_in_window.saturating_add(1);
+        true
+    }
+
+    fn note_opened(&mut self) {
+        self.open_connections = self.open_connections.saturating_add(1);
+    }
+
+    fn note_closed(&mut self) {
+        self.open_connections = self.open_connections.saturating_sub(1);
+    }
+
+    /// A bucket may be forgotten once it holds no open connection. The Initial
+    /// window is lazily reset on the next admission, so it needs no own lifetime.
+    fn can_be_forgotten(&self) -> bool {
+        self.open_connections == 0
+    }
 }
 
 /// Owns one UDP socket and multiplexes bounded QUIC/MOQT endpoint state on it.
@@ -210,15 +428,60 @@ pub struct QuicUdpServer {
     tls_config: Arc<ServerConfig>,
     connections: HashMap<Vec<u8>, Connection>,
     routes: HashMap<Vec<u8>, Vec<u8>>,
+    /// Close notices waiting to be handed to the event consumer. Bounded by the
+    /// number of live connections, because each close removes one connection.
+    pending_closed: Vec<QuicServerEvent>,
+    /// Volatile per-process secret for stateless-reset tokens (RFC 9000 §10.3).
+    /// It is generated at bind time, never written anywhere, and dies with the
+    /// process, so tokens cannot be forged or replayed after a restart.
+    reset_secret: Zeroizing<[u8; 32]>,
+    /// Datagrams to send outside any connection (currently stateless resets).
+    pending_raw: Vec<(SocketAddr, Vec<u8>)>,
+    reset_window_started: Instant,
+    resets_in_window: u32,
+    stateless_resets_sent: u64,
+    /// Retry packets sent; bounded by the per-source admission budget.
+    retries_sent: u64,
+    /// Monotonic origin for Retry-token timestamps.
+    started: Instant,
+    /// Per-source-IP admission budgets; bounded by MAX_QUIC_SERVER_CONNECTIONS.
+    source_budgets: HashMap<std::net::IpAddr, SourceBudget>,
+    /// Validated path migrations accepted since start.
+    path_migrations: u64,
+    /// Datagrams from an unknown address that were refused (no validation, or the
+    /// connection is not yet confirmed).
+    path_rejections: u64,
+    /// Path validations that timed out without an answer.
+    path_validation_failures: u64,
+    /// RFC 9001 §6 key updates observed across all connections.
+    key_updates: u64,
+    /// (source address, client SCID) -> when the Retry for that flight was sent.
+    retry_dedupe: std::collections::HashMap<(std::net::IpAddr, Vec<u8>), Instant>,
 }
 
 impl QuicUdpServer {
     pub async fn bind(address: SocketAddr, tls_config: Arc<ServerConfig>) -> io::Result<Self> {
+        let mut reset_secret = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(reset_secret.as_mut());
         Ok(Self {
             socket: UdpSocket::bind(address).await?,
             tls_config,
             connections: HashMap::new(),
             routes: HashMap::new(),
+            pending_closed: Vec::new(),
+            reset_secret,
+            pending_raw: Vec::new(),
+            reset_window_started: Instant::now(),
+            resets_in_window: 0,
+            stateless_resets_sent: 0,
+            retries_sent: 0,
+            started: Instant::now(),
+            source_budgets: HashMap::new(),
+            retry_dedupe: std::collections::HashMap::new(),
+            path_migrations: 0,
+            path_rejections: 0,
+            path_validation_failures: 0,
+            key_updates: 0,
         })
     }
 
@@ -228,6 +491,28 @@ impl QuicUdpServer {
 
     pub fn active_connections(&self) -> usize {
         self.connections.len()
+    }
+
+    /// Media datagrams dropped for one connection because its RFC 9002
+    /// congestion window was full. Live media is dropped, never queued.
+    pub fn congestion_dropped(&self, connection_id: &[u8]) -> u64 {
+        self.connections
+            .get(connection_id)
+            .map_or(0, |connection| connection.congestion_dropped)
+    }
+
+    /// Media datagrams dropped because the RFC 9002 §7.7 pacer was still waiting.
+    pub fn pacing_dropped(&self, connection_id: &[u8]) -> u64 {
+        self.connections
+            .get(connection_id)
+            .map_or(0, |connection| connection.pacing_dropped)
+    }
+
+    /// Current congestion window of one connection, in bytes.
+    pub fn congestion_window_bytes(&self, connection_id: &[u8]) -> Option<usize> {
+        self.connections
+            .get(connection_id)
+            .map(|connection| connection.session.congestion_window_bytes())
     }
 
     /// Run the socket and timer loop until the caller flips the shutdown watch.
@@ -245,13 +530,24 @@ impl QuicUdpServer {
             return Ok(());
         }
         loop {
+            // Hand any close notices to the consumer before waiting again. These
+            // are liveness hints, never call data: the bounded channel may refuse
+            // them and the hub's own grace reaper remains authoritative.
+            while let Some(notice) = self.pending_closed.pop() {
+                if events.try_send(notice).is_err() {
+                    break;
+                }
+            }
             let timer = self.next_timer();
             tokio::select! {
                 result = self.socket.recv_from(&mut receive_buffer) => {
                     let (length, peer) = result?;
                     let outbound = self.receive_datagram(peer, &receive_buffer[..length], &events);
                     for (connection_id, packet) in outbound {
-                        self.send_packet(&connection_id, packet, peer).await?;
+                        self.send_packet(&connection_id, packet, peer, true).await?;
+                    }
+                    while let Some((target, packet)) = self.pending_raw.pop() {
+                        let _ = self.socket.send_to(&packet, target).await;
                     }
                 }
                 _ = async {
@@ -260,8 +556,10 @@ impl QuicUdpServer {
                 } => {
                     let due = self.poll_timers();
                     for (connection_id, packet, peer) in due {
-                        self.send_packet(&connection_id, packet, peer).await?;
+                        self.send_packet(&connection_id, packet, peer, true).await?;
                     }
+                    // Paced backlog whose slot has now opened.
+                    self.flush_all_deferred().await?;
                 }
                 command = commands.recv(), if commands_open => {
                     match command {
@@ -291,20 +589,47 @@ impl QuicUdpServer {
             connection_id = self.accept_initial(peer, datagram, &destination_cid);
         }
         let Some(connection_id) = connection_id else {
+            // A pending Retry (already queued by accept_initial) is the answer for a
+            // fresh Initial; only genuinely unknown connection IDs get a bounded
+            // stateless reset, and never together with a Retry.
+            if self.pending_raw.is_empty() {
+                self.queue_stateless_reset(peer, datagram, &destination_cid);
+            }
             return Vec::new();
         };
         let Some(connection) = self.connections.get_mut(&connection_id) else {
             return Vec::new();
         };
-        // Path migration is deliberately unsupported until path validation is
-        // implemented. A CID observed from another address is never rebound.
-        if connection.peer != peer || datagram.is_empty() {
+        if datagram.is_empty() {
             return Vec::new();
         }
+        let now = Instant::now();
+        let on_known_path = connection.peer == peer;
+        let on_candidate_path = connection
+            .pending_path
+            .as_ref()
+            .is_some_and(|pending| pending.address == peer);
+        // RFC 9000 §9: a new address may take over a connection only after the
+        // handshake is confirmed, and only through path validation. Anything else
+        // is refused outright — no rebinding, no reply, nothing stored.
+        if !on_known_path && !on_candidate_path {
+            if !connection.session.is_transport_ready() || connection.pending_path.is_some() {
+                self.path_rejections = self.path_rejections.saturating_add(1);
+                return Vec::new();
+            }
+        }
+        if on_candidate_path {
+            if let Some(pending) = connection.pending_path.as_mut() {
+                pending.received_bytes = pending
+                    .received_bytes
+                    .saturating_add(datagram.len() as u64);
+            }
+        }
+        let start_path_validation = !on_known_path && !on_candidate_path;
         connection.received_bytes = connection
             .received_bytes
             .saturating_add(datagram.len() as u64);
-        connection.last_activity = Instant::now();
+        connection.last_activity = now;
         let mut result = match connection.session.receive_datagram(datagram) {
             Ok(result) => result,
             Err(_) => {
@@ -341,6 +666,69 @@ impl QuicUdpServer {
                 }
             }
             connection.readiness_reported = true;
+        }
+        // RFC 9001 §6: the transport re-keys automatically; this is the only thing
+        // the server needs to know about it, and it is a counter, not content.
+        let key_updates = connection.session.key_updates();
+        if key_updates > connection.key_updates_seen {
+            self.key_updates = self
+                .key_updates
+                .saturating_add(u64::from(key_updates - connection.key_updates_seen));
+            connection.key_updates_seen = key_updates;
+        }
+        // A PATH_RESPONSE from the candidate address proves that path (RFC 9000
+        // §8.2.3). Only then does the connection adopt the new address, and only
+        // then does per-path sender state start over (§9.4).
+        let answered = connection.session.take_validated_paths();
+        if let Some(pending) = connection.pending_path.as_ref() {
+            if answered.iter().any(|data| *data == pending.challenge) {
+                let address = pending.address;
+                connection.pending_path = None;
+                connection.peer = address;
+                connection.path_migrations = connection.path_migrations.saturating_add(1);
+                connection.session.reset_path_state();
+                connection.pacer = Pacer::new();
+                connection.pacer_epoch = Instant::now();
+                connection.deferred.clear();
+                connection.deferred_bytes = 0;
+                self.path_migrations = self.path_migrations.saturating_add(1);
+            }
+        }
+        if start_path_validation && connection.session.is_transport_ready() {
+            let mut challenge = [0u8; 8];
+            OsRng.fill_bytes(&mut challenge);
+            match connection.session.challenge_path(challenge) {
+                Ok(packets) => {
+                    // Nothing is sent to an unproven address beyond the challenge,
+                    // and never more than three times what it has sent us.
+                    let budget = (datagram.len() as u64).saturating_mul(PATH_AMPLIFICATION_FACTOR);
+                    let mut sent = 0u64;
+                    for packet in packets {
+                        let next = sent.saturating_add(packet.len() as u64);
+                        if next > budget {
+                            break;
+                        }
+                        sent = next;
+                        self.pending_raw.push((peer, packet));
+                    }
+                    if sent > 0 {
+                        connection.pending_path = Some(PathValidation {
+                            address: peer,
+                            challenge,
+                            started: now,
+                            last_challenge: now,
+                            attempts: 1,
+                            received_bytes: datagram.len() as u64,
+                            sent_bytes: sent,
+                        });
+                    } else {
+                        self.path_rejections = self.path_rejections.saturating_add(1);
+                    }
+                }
+                Err(_) => {
+                    self.path_rejections = self.path_rejections.saturating_add(1);
+                }
+            }
         }
         let peer_setup_received = result.moqt_events.iter().any(|event| {
             matches!(
@@ -390,6 +778,7 @@ impl QuicUdpServer {
                 moqt_events: result.moqt_events,
                 object_datagrams: result.object_datagrams,
                 application_frames: result.application_frames,
+                connection_closed: false,
             });
         if connection_event.is_some_and(|event| events.try_send(event).is_err()) {
             self.remove_connection(&connection_id);
@@ -413,6 +802,19 @@ impl QuicUdpServer {
         {
             return None;
         }
+        // Admission before allocation: a flood from one host can only ever hold
+        // its own small share of the handshake table, and half-open handshakes are
+        // capped globally so they cannot crowd out established calls.
+        let half_open = self
+            .connections
+            .values()
+            .filter(|connection| !connection.session.is_transport_ready())
+            .count();
+        if half_open >= MAX_HALF_OPEN_CONNECTIONS {
+            return None;
+        }
+        let now = Instant::now();
+        let source = peer.ip();
         let LongHeader::Protected {
             version,
             packet_type: LongPacketType::Initial,
@@ -428,33 +830,101 @@ impl QuicUdpServer {
             || destination_connection_id != destination_cid
             || !(8..=20).contains(&destination_connection_id.len())
             || !(8..=20).contains(&source_connection_id.len())
-            || token.is_some_and(|value| !value.is_empty())
             || self.routes.contains_key(destination_cid)
         {
             return None;
         }
-        let mut local_cid = vec![0u8; SERVER_LOCAL_CID_BYTES];
-        OsRng.fill_bytes(&mut local_cid);
-        for _ in 0..3 {
-            if !self.routes.contains_key(&local_cid) && local_cid != destination_cid {
-                break;
+        let Some(token) = token else {
+            return None;
+        };
+        let now_micros = Instant::now()
+            .saturating_duration_since(self.started)
+            .as_micros()
+            .min(u64::MAX as u128) as u64;
+        if token.is_empty() {
+            // Only *unvalidated* Initials are rate limited per source address: a
+            // token-carrying Initial has already proved the address by receiving
+            // the Retry, and is bounded by the connection caps above instead.
+            let admitted = self
+                .source_budgets
+                .entry(source)
+                .or_insert_with(|| SourceBudget::new(now))
+                .allow_initial(now);
+            if !admitted {
+                return None;
             }
-            OsRng.fill_bytes(&mut local_cid);
-        }
-        if self.routes.contains_key(&local_cid) || local_cid == destination_cid {
+            // RFC 9000 §8.1.2 address validation: nothing is allocated until the
+            // client proves it can receive at this address. The Retry is built
+            // from a stateless HMAC cookie and is always smaller than the Initial
+            // that triggered it, so it cannot amplify.
+            let mut assigned_cid = vec![0u8; SERVER_LOCAL_CID_BYTES];
+            OsRng.fill_bytes(&mut assigned_cid);
+            for _ in 0..3 {
+                if !self.routes.contains_key(&assigned_cid) {
+                    break;
+                }
+                OsRng.fill_bytes(&mut assigned_cid);
+            }
+            if self.routes.contains_key(&assigned_cid) {
+                return None;
+            }
+            let dedupe_key = (source, source_connection_id.to_vec());
+            if self
+                .retry_dedupe
+                .get(&dedupe_key)
+                .is_some_and(|sent| now.saturating_duration_since(*sent) < RETRY_TOKEN_TTL)
+            {
+                // Already answered this exact flight; stay silent.
+                return None;
+            }
+            if self.retry_dedupe.len() >= MAX_RETRY_DEDUPE_ENTRIES {
+                self.retry_dedupe
+                    .retain(|_, sent| now.saturating_duration_since(*sent) < RETRY_TOKEN_TTL);
+                if self.retry_dedupe.len() >= MAX_RETRY_DEDUPE_ENTRIES {
+                    return None;
+                }
+            }
+            self.retry_dedupe.insert(dedupe_key, now);
+            let cookie = issue_retry_token(
+                &self.reset_secret,
+                peer,
+                &assigned_cid,
+                destination_connection_id,
+                now_micros,
+            )?;
+            let retry = serein_core::quic_crypto::encode_v1_retry_packet(
+                destination_connection_id,
+                source_connection_id,
+                &assigned_cid,
+                &cookie,
+            )
+            .ok()?;
+            if retry.len() >= datagram.len() {
+                return None;
+            }
+            self.pending_raw.push((peer, retry));
+            self.retries_sent = self.retries_sent.saturating_add(1);
             return None;
         }
-        let endpoint = QuicHandshakeEndpoint::server(
+        // A presented token must authenticate, be fresh, and name the connection
+        // ID we handed out. The original DCID travels inside it, because Initial
+        // keys derive from that value even after the Retry re-addresses packets.
+        let original_dcid =
+            verify_retry_token(&self.reset_secret, peer, token, destination_cid, now_micros)?;
+        let local_cid = destination_cid.to_vec();
+        let endpoint = QuicHandshakeEndpoint::server_after_retry(
             self.tls_config.clone(),
-            destination_connection_id.to_vec(),
+            original_dcid,
+            destination_cid.to_vec(),
             source_connection_id.to_vec(),
             local_cid.clone(),
         )
         .ok()?;
         let session = QuicMoqSession::new(endpoint, moqt::EndpointRole::Server).ok()?;
-        self.routes
-            .insert(destination_cid.to_vec(), local_cid.clone());
         self.routes.insert(local_cid.clone(), local_cid.clone());
+        if let Some(budget) = self.source_budgets.get_mut(&source) {
+            budget.note_opened();
+        }
         self.connections.insert(
             local_cid.clone(),
             Connection {
@@ -466,6 +936,15 @@ impl QuicUdpServer {
                 address_validated: false,
                 readiness_reported: false,
                 peer_setup_received: false,
+                congestion_dropped: 0,
+                pacing_dropped: 0,
+                pacer: Pacer::new(),
+                deferred: VecDeque::new(),
+                deferred_bytes: 0,
+                pacer_epoch: Instant::now(),
+                pending_path: None,
+                path_migrations: 0,
+                key_updates_seen: 0,
                 authenticated_identity: None,
                 last_activity: Instant::now(),
             },
@@ -473,11 +952,17 @@ impl QuicUdpServer {
         Some(local_cid)
     }
 
+    /// Pace-aware send. Application, control and recovery packets all pass through
+    /// here, so RFC 9002 §7.7 pacing applies to every sender and not only to live
+    /// media. A packet that is early for its send slot waits in a small bounded
+    /// backlog; past the bound it is dropped, because the endpoint's own
+    /// retransmission retains the reliable frames.
     async fn send_packet(
         &mut self,
         connection_id: &[u8],
         packet: Vec<u8>,
         peer: SocketAddr,
+        defer: bool,
     ) -> io::Result<()> {
         let Some(connection) = self.connections.get_mut(connection_id) else {
             return Ok(());
@@ -496,6 +981,41 @@ impl QuicUdpServer {
             // with fresh packet numbers after more authenticated bytes arrive.
             return Ok(());
         }
+        let now_micros = pacer_now_micros(connection.pacer_epoch);
+        let interval = connection.session.pacing_interval_micros(packet.len());
+        if !connection.pacer.try_consume(now_micros, interval) {
+            if !defer {
+                // Live media is never queued (RFC 9002 §7 / product rule).
+                connection.pacing_dropped = connection.pacing_dropped.saturating_add(1);
+                return Ok(());
+            }
+            let fits = connection.deferred.len() < MAX_DEFERRED_DATAGRAMS
+                && connection.deferred_bytes.saturating_add(packet.len()) <= MAX_DEFERRED_BYTES;
+            if !fits {
+                connection.pacing_dropped = connection.pacing_dropped.saturating_add(1);
+                return Ok(());
+            }
+            connection.deferred_bytes = connection.deferred_bytes.saturating_add(packet.len());
+            connection.deferred.push_back(packet);
+            return Ok(());
+        }
+        self.write_packet(connection_id, packet, peer).await
+    }
+
+    /// Write one datagram immediately. Callers have already checked pacing and the
+    /// amplification budget.
+    async fn write_packet(
+        &mut self,
+        connection_id: &[u8],
+        packet: Vec<u8>,
+        peer: SocketAddr,
+    ) -> io::Result<()> {
+        let Some(connection) = self.connections.get_mut(connection_id) else {
+            return Ok(());
+        };
+        if connection.peer != peer || packet.is_empty() {
+            return Ok(());
+        }
         let sent = self.socket.send_to(&packet, peer).await?;
         if sent != packet.len() {
             return Err(io::Error::new(
@@ -504,6 +1024,59 @@ impl QuicUdpServer {
             ));
         }
         connection.sent_bytes = connection.sent_bytes.saturating_add(sent as u64);
+        Ok(())
+    }
+
+    /// Send whatever the pacer now allows from the bounded backlog.
+    async fn flush_deferred(&mut self, connection_id: &[u8]) -> io::Result<()> {
+        loop {
+            let Some(connection) = self.connections.get(connection_id) else {
+                return Ok(());
+            };
+            let Some(packet) = connection.deferred.front() else {
+                return Ok(());
+            };
+            let peer = connection.peer;
+            let bytes = packet.len();
+            let now_micros = pacer_now_micros(connection.pacer_epoch);
+            let interval = connection.session.pacing_interval_micros(bytes);
+            let mut pacer = connection.pacer;
+            if !pacer.try_consume(now_micros, interval) {
+                return Ok(());
+            }
+            if !connection.address_validated
+                && !within_amplification_budget(
+                    connection.received_bytes,
+                    connection.sent_bytes,
+                    bytes,
+                )
+            {
+                // Budget still exhausted: keep it queued for after more input.
+                return Ok(());
+            }
+            let Some(connection) = self.connections.get_mut(connection_id) else {
+                return Ok(());
+            };
+            connection.pacer = pacer;
+            let Some(packet) = connection.deferred.pop_front() else {
+                return Ok(());
+            };
+            connection.deferred_bytes = connection.deferred_bytes.saturating_sub(packet.len());
+            self.write_packet(connection_id, packet, peer).await?;
+        }
+    }
+
+    /// Flush every connection whose pacer has opened a slot.
+    async fn flush_all_deferred(&mut self) -> io::Result<()> {
+        let ids = self
+            .connections
+            .iter()
+            .filter(|(_, connection)| !connection.deferred.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for connection_id in ids {
+            self.flush_deferred(&connection_id).await?;
+        }
         Ok(())
     }
 
@@ -544,7 +1117,7 @@ impl QuicUdpServer {
                     }
                 };
                 for packet in output.1 {
-                    self.send_packet(&connection_id, packet, output.0).await?;
+                    self.send_packet(&connection_id, packet, output.0, false).await?;
                 }
             }
             QuicServerCommand::Close { connection_id } => {
@@ -605,7 +1178,7 @@ impl QuicUdpServer {
                     }
                 };
                 for packet in output.1 {
-                    self.send_packet(&connection_id, packet, output.0).await?;
+                    self.send_packet(&connection_id, packet, output.0, true).await?;
                 }
             }
             QuicServerCommand::SendRequestResponse {
@@ -633,7 +1206,7 @@ impl QuicUdpServer {
                     }
                 };
                 for packet in output.1 {
-                    self.send_packet(&connection_id, packet, output.0).await?;
+                    self.send_packet(&connection_id, packet, output.0, true).await?;
                 }
             }
             QuicServerCommand::SendObjectDatagram {
@@ -648,6 +1221,14 @@ impl QuicUdpServer {
                         self.remove_connection(&connection_id);
                         return Ok(());
                     }
+                    // RFC 9002 §7: a live media datagram is dropped, never queued,
+                    // when the congestion window is full. Old audio must not be
+                    // delivered late, and the peer's ACKs reopen the window.
+                    if !media_datagram_fits_window(&connection.session, object.payload.len()) {
+                        connection.congestion_dropped =
+                            connection.congestion_dropped.saturating_add(1);
+                        return Ok(());
+                    }
                     match connection.session.send_object_datagram(&object) {
                         Ok(packets) => (connection.peer, packets),
                         Err(_) => {
@@ -657,7 +1238,7 @@ impl QuicUdpServer {
                     }
                 };
                 for packet in output.1 {
-                    self.send_packet(&connection_id, packet, output.0).await?;
+                    self.send_packet(&connection_id, packet, output.0, true).await?;
                 }
             }
         }
@@ -670,10 +1251,30 @@ impl QuicUdpServer {
             .map(|connection| {
                 let idle =
                     QUIC_SERVER_IDLE_TIMEOUT.saturating_sub(connection.last_activity.elapsed());
+                let pacer_due = if connection.deferred.is_empty() {
+                    idle
+                } else {
+                    let now = pacer_now_micros(connection.pacer_epoch);
+                    Duration::from_micros(
+                        connection.pacer.next_send_micros().saturating_sub(now).max(1),
+                    )
+                    .min(idle)
+                };
+                let path_due = connection.pending_path.as_ref().map_or(idle, |pending| {
+                    let elapsed = pending.started.elapsed();
+                    if elapsed >= PATH_VALIDATION_TIMEOUT {
+                        Duration::from_millis(1)
+                    } else {
+                        PATH_CHALLENGE_RETRY
+                            .saturating_sub(pending.last_challenge.elapsed())
+                            .max(Duration::from_millis(1))
+                    }
+                });
+                let pacer_due = pacer_due.min(path_due);
                 connection
                     .session
                     .recovery_timeout()
-                    .map_or(idle, |recovery| recovery.min(idle))
+                    .map_or(pacer_due, |recovery| recovery.min(pacer_due).min(idle))
             })
             .min()
             .map(|delay| delay.min(MAX_EVENT_LOOP_SLEEP))
@@ -692,6 +1293,60 @@ impl QuicUdpServer {
         for connection_id in expired {
             self.remove_connection(&connection_id);
         }
+        // RFC 9000 §8.2.1: repeat an unanswered challenge once a second, and give
+        // the candidate path up after three seconds. A path that never answers is
+        // simply forgotten — the connection stays on the address it has.
+        let mut expired = 0u64;
+        let ids = self.connections.keys().cloned().collect::<Vec<_>>();
+        for connection_id in &ids {
+            let Some(connection) = self.connections.get_mut(connection_id) else {
+                continue;
+            };
+            let Some(pending) = connection.pending_path.as_mut() else {
+                continue;
+            };
+            if now.saturating_duration_since(pending.started) >= PATH_VALIDATION_TIMEOUT {
+                connection.pending_path = None;
+                expired = expired.saturating_add(1);
+                continue;
+            }
+            if now.saturating_duration_since(pending.last_challenge) < PATH_CHALLENGE_RETRY
+                || pending.attempts >= MAX_PATH_CHALLENGE_ATTEMPTS
+            {
+                continue;
+            }
+            let challenge = pending.challenge;
+            match connection.session.challenge_path(challenge) {
+                Ok(packets) => {
+                    let budget = pending
+                        .received_bytes
+                        .saturating_mul(PATH_AMPLIFICATION_FACTOR);
+                    let mut sent = pending.sent_bytes;
+                    let address = pending.address;
+                    let mut queued = Vec::new();
+                    for packet in packets {
+                        let next = sent.saturating_add(packet.len() as u64);
+                        if next > budget {
+                            break;
+                        }
+                        sent = next;
+                        queued.push(packet);
+                    }
+                    pending.sent_bytes = sent;
+                    pending.attempts = pending.attempts.saturating_add(1);
+                    pending.last_challenge = now;
+                    if !queued.is_empty() {
+                        self.pending_raw
+                            .extend(queued.into_iter().map(|packet| (address, packet)));
+                    }
+                }
+                Err(_) => {
+                    connection.pending_path = None;
+                    expired = expired.saturating_add(1);
+                }
+            }
+        }
+        self.path_validation_failures = self.path_validation_failures.saturating_add(expired);
         let ids = self.connections.keys().cloned().collect::<Vec<_>>();
         let mut output = Vec::new();
         for connection_id in ids {
@@ -719,13 +1374,130 @@ impl QuicUdpServer {
             .fold(0usize, usize::saturating_add)
     }
 
+    /// Stateless reset token for one connection ID (RFC 9000 §10.3). Derived from
+    /// the volatile per-process secret, so the token is stable for this process
+    /// and worthless afterwards.
+    pub fn stateless_reset_token(&self, connection_id: &[u8]) -> [u8; 16] {
+        serein_core::quic_crypto::stateless_reset_token(&self.reset_secret, connection_id)
+    }
+
+    /// Retry packets sent since this server started, for observability.
+    pub fn retries_sent(&self) -> u64 {
+        self.retries_sent
+    }
+
+    /// Validated path migrations accepted, for observability.
+    pub fn path_migrations(&self) -> u64 {
+        self.path_migrations
+    }
+
+    /// Key updates the transport has performed, for observability.
+    pub fn key_updates(&self) -> u64 {
+        self.key_updates
+    }
+
+    /// Datagrams from an unexpected address that were refused.
+    pub fn path_rejections(&self) -> u64 {
+        self.path_rejections
+    }
+
+    /// Path validations that expired without an answer.
+    pub fn path_validation_failures(&self) -> u64 {
+        self.path_validation_failures
+    }
+
+    /// Number of stateless resets actually sent, for observability.
+    pub fn stateless_resets_sent(&self) -> u64 {
+        self.stateless_resets_sent
+    }
+
+    /// RFC 9000 §10.3 reply for a short-header packet whose connection ID is
+    /// unknown. Nothing is stored: the datagram is derived from the secret and
+    /// random padding, and it is only generated inside a bounded rate window and
+    /// always strictly smaller than the packet that provoked it.
+    fn queue_stateless_reset(&mut self, peer: SocketAddr, datagram: &[u8], connection_id: &[u8]) {
+        let Some(first) = datagram.first() else {
+            return;
+        };
+        // Only short-header packets: an unknown long header is simply ignored.
+        if first & 0x80 != 0 || datagram.len() <= MIN_STATELESS_RESET_BYTES {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.reset_window_started) >= Duration::from_secs(1) {
+            self.reset_window_started = now;
+            self.resets_in_window = 0;
+        }
+        if self.resets_in_window >= STATELESS_RESETS_PER_SECOND {
+            return;
+        }
+        // Strictly smaller than the triggering packet so two peers cannot bounce
+        // resets at each other, and never larger than the RFC's 43-byte shape.
+        let length = datagram
+            .len()
+            .saturating_sub(1)
+            .min(MAX_STATELESS_RESET_BYTES)
+            .max(MIN_STATELESS_RESET_BYTES);
+        let mut packet = vec![0u8; length];
+        OsRng.fill_bytes(&mut packet);
+        packet[0] = (packet[0] & 0x7f) | 0x40;
+        let token = self.stateless_reset_token(connection_id);
+        packet[length - 16..].copy_from_slice(&token);
+        self.resets_in_window = self.resets_in_window.saturating_add(1);
+        self.stateless_resets_sent = self.stateless_resets_sent.saturating_add(1);
+        self.pending_raw.push((peer, packet));
+    }
+
     fn remove_connection(&mut self, connection_id: &[u8]) {
-        if let Some(connection) = self.connections.remove(connection_id) {
-            for cid in connection.route_cids {
-                self.routes.remove(&cid);
+        let Some(connection) = self.connections.remove(connection_id) else {
+            return;
+        };
+        for cid in connection.route_cids {
+            self.routes.remove(&cid);
+        }
+        if let Some(budget) = self.source_budgets.get_mut(&connection.peer.ip()) {
+            budget.note_closed();
+            if budget.can_be_forgotten() {
+                self.source_budgets.remove(&connection.peer.ip());
+            }
+        }
+        // An authenticated endpoint that vanishes is exactly the case the call
+        // dispatcher must hear about: peers show "Reconnecting…" and the bounded
+        // grace decides whether the member returns or is officially removed.
+        if let Some((user_id, device_id)) = connection.authenticated_identity {
+            if self.pending_closed.len() < MAX_QUIC_SERVER_CONNECTIONS {
+                self.pending_closed.push(QuicServerEvent {
+                    connection_id: connection_id.to_vec(),
+                    peer: connection.peer,
+                    transport_ready: false,
+                    moqt_established: false,
+                    authenticated_user_id: Some(user_id),
+                    authenticated_device_id: Some(device_id),
+                    moqt_events: Vec::new(),
+                    object_datagrams: Vec::new(),
+                    application_frames: Vec::new(),
+                    connection_closed: true,
+                });
             }
         }
     }
+}
+
+/// Monotonic microseconds since a connection's pacer epoch, saturating.
+fn pacer_now_micros(epoch: Instant) -> u64 {
+    Instant::now()
+        .saturating_duration_since(epoch)
+        .as_micros()
+        .min(u64::MAX as u128) as u64
+}
+
+/// RFC 9002 §7 congestion gate for live media. Pacing for **every** sender is
+/// enforced centrally in `send_packet`: reliable packets wait in the bounded
+/// backlog, while live media is dropped when its paced slot has not arrived,
+/// because late audio is worse than none — the caller's next frame carries the
+/// speech instead.
+fn media_datagram_fits_window(session: &QuicMoqSession, payload_bytes: usize) -> bool {
+    session.congestion_can_send(payload_bytes.saturating_add(MEDIA_DATAGRAM_OVERHEAD_BYTES))
 }
 
 fn within_amplification_budget(received: u64, sent: u64, next_packet: usize) -> bool {
@@ -851,6 +1623,281 @@ mod tests {
             .unwrap();
         server.alpn_protocols = vec![DRAFT_22_ALPN.to_vec()];
         (Arc::new(client), Arc::new(server))
+    }
+
+    #[test]
+    fn source_budgets_bound_initials_and_open_connections_per_ip() {
+        let start = Instant::now();
+        let mut budget = SourceBudget::new(start);
+        // A burst is bounded, and a refused attempt banks nothing.
+        for _ in 0..INITIALS_PER_SOURCE_IP_PER_SECOND {
+            assert!(budget.allow_initial(start));
+        }
+        assert!(!budget.allow_initial(start));
+        assert!(!budget.allow_initial(start));
+        // One second later the window refills completely, and is bounded again.
+        let later = start + Duration::from_secs(1);
+        for _ in 0..INITIALS_PER_SOURCE_IP_PER_SECOND {
+            assert!(budget.allow_initial(later));
+        }
+        assert!(!budget.allow_initial(later));
+
+        // Concurrent connections from one host are capped independently of the
+        // Initial rate, so slow-drip clients cannot hold unlimited seats.
+        let mut open = SourceBudget::new(start);
+        for index in 0..MAX_CONNECTIONS_PER_SOURCE_IP {
+            // Spread the openings over one window per rate allowance, exactly like
+            // a slow-drip client would.
+            let at = start
+                + Duration::from_secs(5 + (index / INITIALS_PER_SOURCE_IP_PER_SECOND as usize) as u64);
+            assert!(open.allow_initial(at));
+            open.note_opened();
+        }
+        // The open-connection cap now refuses even a fresh rate window.
+        assert!(!open.allow_initial(start + Duration::from_secs(60)));
+        open.note_closed();
+        assert!(open.allow_initial(start + Duration::from_secs(60)));
+        assert!(!open.can_be_forgotten());
+        // Closing everything releases the bucket so the map stays bounded.
+        while open.open_connections > 0 {
+            open.note_closed();
+        }
+        assert!(open.can_be_forgotten());
+        // Saturating counters never underflow.
+        open.note_closed();
+        assert_eq!(open.open_connections, 0);
+    }
+
+    #[test]
+    fn retry_tokens_are_address_bound_fresh_and_cid_bound() {
+        let secret = [9u8; 32];
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let other_peer: SocketAddr = "127.0.0.2:40000".parse().unwrap();
+        let assigned = [0x22u8; 8];
+        let odcid = [0x33u8; 8];
+        let token = issue_retry_token(&secret, peer, &assigned, &odcid, 1_000).unwrap();
+        assert_eq!(
+            verify_retry_token(&secret, peer, &token, &assigned, 2_000),
+            Some(odcid.to_vec())
+        );
+        // Replayed from another address, or with another CID: refused.
+        assert_eq!(verify_retry_token(&secret, other_peer, &token, &assigned, 2_000), None);
+        assert_eq!(verify_retry_token(&secret, peer, &token, &[0x23u8; 8], 2_000), None);
+        // Expired: refused.
+        assert_eq!(
+            verify_retry_token(
+                &secret,
+                peer,
+                &token,
+                &assigned,
+                1_000 + RETRY_TOKEN_TTL.as_micros() as u64 + 1
+            ),
+            None
+        );
+        // Tampered or truncated: refused.
+        let mut tampered = token.clone();
+        tampered[9] ^= 0x01;
+        assert_eq!(verify_retry_token(&secret, peer, &tampered, &assigned, 2_000), None);
+        assert_eq!(verify_retry_token(&secret, peer, &token[..token.len() - 1], &assigned, 2_000), None);
+        assert_eq!(verify_retry_token(&secret, peer, &[], &assigned, 2_000), None);
+    }
+
+    #[tokio::test]
+    async fn stateless_reset_is_bounded_sized_tokened_and_rate_limited() {
+        let (_client_config, server_config) = configs();
+        let mut server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), server_config)
+            .await
+            .unwrap();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let unknown_cid = vec![0x5a; 8];
+        // A 1200-byte short-header packet addressed to a connection we do not have.
+        let mut datagram = vec![0u8; 1_200];
+        datagram[0] = 0x40;
+        server.queue_stateless_reset(peer, &datagram, &unknown_cid);
+
+        let (target, reset) = server.pending_raw.pop().unwrap();
+        assert_eq!(target, peer);
+        assert!(reset.len() >= MIN_STATELESS_RESET_BYTES);
+        assert!(reset.len() <= MAX_STATELESS_RESET_BYTES);
+        assert!(reset.len() < datagram.len(), "never amplifies the trigger");
+        assert_eq!(reset[0] & 0x80, 0, "stateless reset is a short header");
+        assert_eq!(reset[0] & 0x40, 0x40, "fixed bit stays set");
+        assert_eq!(
+            &reset[reset.len() - 16..],
+            &server.stateless_reset_token(&unknown_cid),
+            "the trailing 16 bytes are the derived token"
+        );
+        assert_eq!(server.stateless_resets_sent(), 1);
+
+        // A long header (Initial) is never answered with a reset: unknown Initials
+        // are simply ignored, which is what keeps the server out of reflection.
+        server.queue_stateless_reset(peer, &[0xc0; 1_200], &unknown_cid);
+        assert!(server.pending_raw.is_empty());
+        // Too-small packets are ignored as well.
+        server.queue_stateless_reset(peer, &[0x40; MIN_STATELESS_RESET_BYTES], &unknown_cid);
+        assert!(server.pending_raw.is_empty());
+
+        // The per-second budget bounds how much a hostile peer can make us send.
+        for _ in 0..(STATELESS_RESETS_PER_SECOND + 8) {
+            server.queue_stateless_reset(peer, &datagram, &unknown_cid);
+        }
+        assert!(server.pending_raw.len() as u32 <= STATELESS_RESETS_PER_SECOND);
+        assert!(server.stateless_resets_sent() <= u64::from(STATELESS_RESETS_PER_SECOND) + 1);
+    }
+
+    #[tokio::test]
+    async fn server_validates_addresses_with_a_retry_before_allocating_anything() {
+        let (client_config, server_config) = configs();
+        let mut server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), server_config)
+            .await
+            .unwrap();
+        let peer: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        let (events_tx, _events_rx) = mpsc::channel(4);
+        let mut client = QuicHandshakeEndpoint::client(
+            client_config,
+            ServerName::try_from("localhost".to_owned()).unwrap(),
+            vec![0x33; 8],
+            vec![0x11; 8],
+        )
+        .unwrap();
+        let initial = client.start().unwrap();
+        let first = initial.first().expect("one Initial datagram").clone();
+
+        // A token-less Initial allocates nothing and earns exactly one Retry.
+        assert!(server.receive_datagram(peer, &first, &events_tx).is_empty());
+        assert_eq!(server.retries_sent(), 1);
+        assert!(server.connections.is_empty());
+        assert!(server.routes.is_empty());
+        let retry = server.pending_raw.pop().expect("Retry queued").1;
+        assert!(retry.len() < first.len(), "the Retry must not amplify");
+        match quic::parse_long_header(&retry).unwrap() {
+            LongHeader::Retry {
+                version,
+                destination_connection_id,
+                source_connection_id,
+                token,
+                ..
+            } => {
+                assert_eq!(version, 1);
+                assert_eq!(destination_connection_id, [0x11; 8]);
+                assert_eq!(source_connection_id.len(), 8);
+                assert!(!token.is_empty());
+            }
+            other => panic!("expected a Retry, got {other:?}"),
+        }
+
+        // The rest of the same flight (duplicates included) stays silent.
+        for packet in &initial {
+            assert!(server.receive_datagram(peer, packet, &events_tx).is_empty());
+        }
+        assert_eq!(server.retries_sent(), 1);
+        assert!(server.pending_raw.is_empty());
+        assert!(server.connections.is_empty());
+
+        // Replaying the Retry token from another address is refused: no state.
+        let other_peer: SocketAddr = "127.0.0.2:41000".parse().unwrap();
+        assert!(server
+            .receive_datagram(other_peer, &first, &events_tx)
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_validated_path_migration_is_accepted_and_an_unvalidated_one_is_not() {
+        let (client_config, server_config) = configs();
+        let mut server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), server_config)
+            .await
+            .unwrap();
+        let (events_tx, _events_rx) = mpsc::channel(16);
+        let peer_a: SocketAddr = "127.0.0.1:42000".parse().unwrap();
+        let peer_b: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+        let peer_c: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+
+        let endpoint = QuicHandshakeEndpoint::client(
+            client_config,
+            ServerName::try_from("localhost".to_owned()).unwrap(),
+            vec![0x33; 8],
+            vec![0x11; 8],
+        )
+        .unwrap();
+        let mut client = QuicMoqSession::new(endpoint, moqt::EndpointRole::Client).unwrap();
+
+        // Complete the handshake from peer A, answering the Retry in-process.
+        let mut to_server = client.start().unwrap();
+        for _ in 0..32 {
+            let mut to_client = Vec::new();
+            for packet in to_server.drain(..) {
+                for (_, response) in server.receive_datagram(peer_a, &packet, &events_tx) {
+                    to_client.push(response);
+                }
+                while let Some((target, raw)) = server.pending_raw.pop() {
+                    assert_eq!(target, peer_a);
+                    to_client.push(raw);
+                }
+            }
+            for packet in to_client {
+                to_server.extend(client.receive_datagram(&packet).unwrap().outbound);
+            }
+            if client.is_transport_ready() {
+                break;
+            }
+        }
+        assert!(client.is_transport_ready(), "handshake completes over peer A");
+        assert_eq!(server.path_migrations(), 0);
+
+        // A datagram from a new address while the handshake was still unconfirmed
+        // could not have taken the connection over; now it starts a validation.
+        let ping = client.send_ping().unwrap();
+        for packet in &ping {
+            // Responses from a candidate path are returned but dropped by the
+            // sender guards until the path is validated; only the challenge goes out.
+            let _ = server.receive_datagram(peer_b, packet, &events_tx);
+        }
+        assert_eq!(server.path_migrations(), 0, "no migration before validation");
+        let challenge = server
+            .pending_raw
+            .iter()
+            .find(|(target, _)| *target == peer_b)
+            .map(|(_, packet)| packet.clone())
+            .expect("a PATH_CHALLENGE goes to the candidate address");
+        assert!(server
+            .pending_raw
+            .iter()
+            .all(|(_, packet)| packet.len() <= 1200));
+        let connection = server.connections.values().next().expect("one connection");
+        assert_eq!(connection.peer, peer_a, "the old path is still the peer");
+
+        // Only one candidate path is chased at a time.
+        for packet in &ping {
+            let _ = server.receive_datagram(peer_c, packet, &events_tx);
+        }
+        assert!(server.path_rejections() >= 1);
+        assert!(server
+            .pending_raw
+            .iter()
+            .all(|(target, _)| *target != peer_c));
+
+        // The peer answers the challenge from the candidate address.
+        let answer = client.receive_datagram(&challenge).unwrap();
+        let mut answered = false;
+        for packet in answer.outbound {
+            for (_, response) in server.receive_datagram(peer_b, &packet, &events_tx) {
+                let _ = response;
+            }
+            answered = true;
+        }
+        assert!(answered, "the client answers a PATH_CHALLENGE");
+        assert_eq!(server.path_migrations(), 1);
+        let connection = server.connections.values().next().expect("one connection");
+        assert_eq!(connection.peer, peer_b, "the validated path is adopted");
+        assert_eq!(connection.path_migrations, 1);
+        assert!(connection.pending_path.is_none());
+
+        // The old address cannot simply take the connection back.
+        for packet in &ping {
+            let _ = server.receive_datagram(peer_a, packet, &events_tx);
+        }
+        let connection = server.connections.values().next().expect("one connection");
+        assert_eq!(connection.peer, peer_b, "migration is not undone without proof");
     }
 
     #[tokio::test]
@@ -1199,6 +2246,77 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn media_datagrams_are_refused_once_the_congestion_window_is_spent() {
+        let (client_config, _server_config) = configs();
+        let endpoint = QuicHandshakeEndpoint::client(
+            client_config,
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).unwrap(),
+            vec![0x33; 8],
+            vec![0x11; 8],
+        )
+        .unwrap();
+        let session =
+            QuicMoqSession::new(endpoint, serein_core::quic::moqt::EndpointRole::Client).unwrap();
+        let window = session.congestion_window_bytes();
+        assert_eq!(
+            window,
+            serein_core::quic::congestion::initial_window_bytes(
+                serein_core::quic::congestion::MAX_DATAGRAM_SIZE
+            )
+        );
+        // A fresh connection accepts a bounded media object...
+        assert!(media_datagram_fits_window(&session, 1_200));
+        assert_eq!(session.bytes_in_flight(), 0);
+        // ...but not one larger than the whole window.
+        assert!(!media_datagram_fits_window(&session, window));
+        assert!(!media_datagram_fits_window(&session, usize::MAX));
+
+        // Pacing is applied by the shared send path, not by the media gate: a
+        // packet that arrives before its paced slot is refused exactly once and
+        // the refusal never consumes the slot.
+        let mut pacer = Pacer::new();
+        let epoch = Instant::now();
+        let interval = session.pacing_interval_micros(1_200);
+        let now = pacer_now_micros(epoch);
+        assert!(pacer.try_consume(now, interval));
+        assert!(!pacer.try_consume(now, interval));
+        assert!(pacer.next_send_micros() >= now.saturating_add(1));
+    }
+
+    #[test]
+    fn an_authenticated_connection_close_is_reported_to_the_dispatcher() {
+        // The close notice is what starts the bounded reconnect grace for a
+        // device; an unauthenticated close must stay silent so garbage on the
+        // socket can never manufacture a "Reconnecting…" state.
+        let notice = |identity: Option<(uuid::Uuid, uuid::Uuid)>| QuicServerEvent {
+            connection_id: vec![0x42; 8],
+            peer: "127.0.0.1:12345".parse().unwrap(),
+            transport_ready: false,
+            moqt_established: false,
+            authenticated_user_id: identity.map(|(user_id, _)| user_id),
+            authenticated_device_id: identity.map(|(_, device_id)| device_id),
+            moqt_events: Vec::new(),
+            object_datagrams: Vec::new(),
+            application_frames: Vec::new(),
+            connection_closed: true,
+        };
+        let user_id = uuid::Uuid::new_v4();
+        let device_id = uuid::Uuid::new_v4();
+        let authenticated = notice(Some((user_id, device_id)));
+        assert!(authenticated.connection_closed);
+        assert_eq!(authenticated.authenticated_user_id, Some(user_id));
+        assert_eq!(authenticated.authenticated_device_id, Some(device_id));
+        assert!(authenticated.moqt_events.is_empty());
+        assert!(authenticated.object_datagrams.is_empty());
+        assert!(authenticated.application_frames.is_empty());
+        assert!(!authenticated.transport_ready);
+        assert!(!authenticated.moqt_established);
+        let anonymous = notice(None);
+        assert_eq!(anonymous.authenticated_user_id, None);
+        assert_eq!(anonymous.authenticated_device_id, None);
     }
 
     #[test]

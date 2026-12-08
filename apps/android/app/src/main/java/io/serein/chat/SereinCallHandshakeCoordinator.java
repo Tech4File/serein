@@ -26,6 +26,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
     private final UUID peerDeviceId;
     private final long membershipEpoch;
     private final int mediaMode;
+    private final int mediaProfile;
     private final boolean initiator;
     private final PrivateKey localSigningPrivateKey;
     private final byte[] localSigningPublicSec1;
@@ -47,11 +48,12 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
     private boolean closed;
 
     SereinCallHandshakeCoordinator(UUID callId, UUID localDeviceId, UUID peerDeviceId,
-            long membershipEpoch, int mediaMode, boolean initiator,
+            long membershipEpoch, int mediaMode, int mediaProfile, boolean initiator,
             byte[] relayNonce, byte[] localSigningPublicSec1,
             PrivateKey localSigningPrivateKey, byte[] peerSigningPublicSec1) {
         if (callId == null || localDeviceId == null || peerDeviceId == null || localDeviceId.equals(peerDeviceId)
                 || membershipEpoch <= 0 || (mediaMode != 1 && mediaMode != 2)
+                || mediaProfile <= 0 || mediaProfile > 65535
                 || relayNonce == null || relayNonce.length != 32 || allZero(relayNonce)
                 || localSigningPublicSec1 == null || localSigningPublicSec1.length != 65
                 || peerSigningPublicSec1 == null || peerSigningPublicSec1.length != 65
@@ -63,6 +65,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         this.peerDeviceId = peerDeviceId;
         this.membershipEpoch = membershipEpoch;
         this.mediaMode = mediaMode;
+        this.mediaProfile = mediaProfile;
         this.initiator = initiator;
         this.relayNonce = relayNonce.clone();
         this.localSigningPublicSec1 = localSigningPublicSec1.clone();
@@ -188,7 +191,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         byte[] initiatorL2 = initiator ? localLayer2 : peerLayer2;
         byte[] responderL1 = initiator ? peerLayer1 : localLayer1;
         byte[] responderL2 = initiator ? peerLayer2 : localLayer2;
-        transcript = SereinCoreNative.createCallHandshakeTranscript(callIdBytes, membershipEpoch, relayNonce, 1,
+        transcript = SereinCoreNative.createCallHandshakeTranscript(callIdBytes, membershipEpoch, relayNonce, mediaProfile,
                 initiatorId, initiatorL1, initiatorL2,
                 initiator ? localSigningPublicSec1 : peerSigningPublicSec1,
                 responderId, responderL1, responderL2,

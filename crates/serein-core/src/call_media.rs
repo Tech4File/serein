@@ -10,6 +10,8 @@ use aes_gcm::{
     Aes256Gcm, KeyInit,
 };
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use hmac::digest::KeyInit as HmacKeyInit;
 use sha2::Sha256;
 use std::{slice, sync::Mutex};
 use zeroize::{Zeroize, Zeroizing};
@@ -24,6 +26,8 @@ pub const CALL_MEDIA_REPLAY_WINDOW: u64 = 64;
 const MAGIC: &[u8; 4] = b"SCMF";
 const LAYER1_INFO: &[u8] = b"Serein/call-media/v1/layer1\0";
 const LAYER2_INFO: &[u8] = b"Serein/call-media/v1/layer2\0";
+const REJOIN_LABEL: &[u8] = b"Serein/call-media/v1/rejoin\0";
+const REJOIN_KEY_LABEL: &[u8] = b"Serein/call-media/v1/rejoin-key\0";
 const LAYER1_AAD: &[u8] = b"Serein/call-frame/v1/layer1\0";
 const LAYER2_AAD: &[u8] = b"Serein/call-frame/v1/layer2\0";
 
@@ -255,6 +259,21 @@ impl ReplayWindow {
     }
 }
 
+/// Canonical, domain-separated encoding of a media context, used by the rejoin
+/// proof so a tag can never be replayed into another call, direction, media
+/// kind, codec profile, or device pair.
+fn rejoin_context_bytes(context: &CallMediaContext) -> [u8; 53] {
+    let mut out = [0u8; 53];
+    out[..16].copy_from_slice(&context.call_id);
+    out[16..32].copy_from_slice(&context.sender_device_id);
+    out[32..48].copy_from_slice(&context.recipient_device_id);
+    out[48] = context.direction;
+    out[49] = context.media_kind as u8;
+    out[50..52].copy_from_slice(&context.codec_profile.to_be_bytes());
+    out[52] = CALL_MEDIA_VERSION;
+    out
+}
+
 /// A sender or receiver's single direction/track state. Construct one instance
 /// per call ID, direction, media kind, codec profile, and device pair.
 pub struct CallMediaSession {
@@ -397,6 +416,126 @@ impl CallMediaSession {
 
     pub fn context(&self) -> CallMediaContext {
         self.context
+    }
+
+    /// Reconnect ("rejoin") proof for this direction/track.
+    ///
+    /// The shared core derives it from both endpoint media keys, so a peer can
+    /// only produce a matching tag while it still holds the same pair of call
+    /// keys. The tag is bound to the full media context and to a caller-supplied
+    /// fresh nonce, which makes it useless as a recorded token in any other call,
+    /// direction, media kind, profile, or reconnect attempt.
+    ///
+    /// Clients verify a peer tag with the matching peer-side session (same
+    /// context) before letting the call lifecycle leave `Reconnecting`.
+    pub fn rejoin_tag(&self, nonce: &[u8; 32]) -> Result<[u8; 32], CallMediaError> {
+        let mac = self.rejoin_mac(nonce)?;
+        let mut tag = [0u8; 32];
+        tag.copy_from_slice(&mac.finalize().into_bytes());
+        Ok(tag)
+    }
+
+    /// Verify a peer reconnect proof against this session's own derived key.
+    ///
+    /// This is the only place a rejoin tag is compared. The comparison is a
+    /// constant-time HMAC verification performed in shared core, so no client
+    /// (WebAssembly, JNI, or Swift) can introduce a timing leak or a weaker
+    /// string comparison of its own.
+    pub fn verify_rejoin_tag(
+        &self,
+        nonce: &[u8; 32],
+        peer_tag: &[u8; 32],
+    ) -> Result<bool, CallMediaError> {
+        let mac = self.rejoin_mac(nonce)?;
+        Ok(mac.verify_slice(peer_tag).is_ok())
+    }
+
+    fn rejoin_mac(&self, nonce: &[u8; 32]) -> Result<Hmac<Sha256>, CallMediaError> {
+        if nonce.iter().all(|byte| *byte == 0) {
+            return Err(CallMediaError::InvalidSecrets);
+        }
+        let mut subkey = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(&self.layer2.key)
+            .map_err(|_| CallMediaError::EncryptionFailed)?;
+        subkey.update(REJOIN_KEY_LABEL);
+        subkey.update(&self.layer1.key);
+        let derived = subkey.finalize().into_bytes();
+        let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(&derived)
+            .map_err(|_| CallMediaError::EncryptionFailed)?;
+        mac.update(REJOIN_LABEL);
+        mac.update(&rejoin_context_bytes(&self.context));
+        mac.update(nonce);
+        Ok(mac)
+    }
+}
+
+/// Compute the reconnect rejoin proof for a media session.
+///
+/// Returns 1 on success, -1 for a null/invalid argument, -2 if the session lock is
+/// poisoned, and -3 if the nonce is all-zero. The 32-byte tag is written to
+/// `output`; callers must compare it in constant time against the peer tag.
+///
+/// # Safety
+/// `handle` must be live, `nonce` must reference 32 readable bytes, and `output`
+/// must reference 32 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_media_rejoin_tag(
+    handle: *mut SereinCallMediaSession,
+    nonce: *const u8,
+    output: *mut u8,
+) -> i32 {
+    if handle.is_null() || nonce.is_null() || output.is_null() {
+        return -1;
+    }
+    let session = unsafe { &*handle };
+    let session = match session.0.lock() {
+        Ok(value) => value,
+        Err(_) => return -2,
+    };
+    let nonce_bytes: [u8; 32] = unsafe { std::ptr::read(nonce as *const [u8; 32]) };
+    match session.rejoin_tag(&nonce_bytes) {
+        Ok(tag) => {
+            unsafe { std::ptr::copy_nonoverlapping(tag.as_ptr(), output, 32) };
+            1
+        }
+        Err(CallMediaError::InvalidSecrets) => -3,
+        Err(_) => -2,
+    }
+}
+
+/// Verify a peer reconnect rejoin proof against this session's derived key.
+///
+/// Returns 1 when the tag matches, 0 when it does not, -1 for a null argument,
+/// -2 if the session lock is poisoned, and -3 for an all-zero nonce. The comparison happens here in constant time so every client shares one
+/// verification path.
+///
+/// # Safety
+/// `handle` must be live, and `nonce` and `peer_tag` must each reference 32
+/// readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_media_verify_rejoin(
+    handle: *mut SereinCallMediaSession,
+    nonce: *const u8,
+    peer_tag: *const u8,
+) -> i32 {
+    if handle.is_null() || nonce.is_null() || peer_tag.is_null() {
+        return -1;
+    }
+    let session = unsafe { &*handle };
+    let session = match session.0.lock() {
+        Ok(value) => value,
+        Err(_) => return -2,
+    };
+    let nonce_bytes: [u8; 32] = unsafe { core::slice::from_raw_parts(nonce, 32) }
+        .try_into()
+        .expect("fixed-length rejoin nonce");
+    let peer_bytes: [u8; 32] = unsafe { core::slice::from_raw_parts(peer_tag, 32) }
+        .try_into()
+        .expect("fixed-length rejoin tag");
+    match session.verify_rejoin_tag(&nonce_bytes, &peer_bytes) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(CallMediaError::InvalidSecrets) => -3,
+        Err(_) => -2,
     }
 }
 
@@ -561,6 +700,130 @@ mod tests {
             assert_eq!(&frame[..4], MAGIC);
             assert_eq!(receiver.decrypt(&frame).unwrap(), payload);
         }
+    }
+
+
+    #[test]
+    fn rejoin_tags_match_only_for_the_same_context_and_nonce() {
+        let nonce = [0x5a; 32];
+        let (sender, receiver) = pair(MediaKind::Audio);
+        // Both endpoints construct identical sessions for a given direction, so a
+        // rejoin tag proves the peer still holds the same pair of call keys.
+        assert_eq!(sender.rejoin_tag(&nonce).unwrap(), receiver.rejoin_tag(&nonce).unwrap());
+
+        // A different nonce (another reconnect attempt) yields a different tag.
+        let other_nonce = [0x5b; 32];
+        assert_ne!(sender.rejoin_tag(&nonce).unwrap(), sender.rejoin_tag(&other_nonce).unwrap());
+
+        // A different direction is a different context, so the tag cannot be
+        // replayed from the opposite direction's session.
+        let (layer1, layer2) = secrets();
+        let mut opposite_context = context(MediaKind::Audio);
+        opposite_context.direction = 1;
+        let opposite = CallMediaSession::new(&layer1, &layer2, opposite_context).unwrap();
+        assert_ne!(sender.rejoin_tag(&nonce).unwrap(), opposite.rejoin_tag(&nonce).unwrap());
+
+        // A different codec profile is also a different context.
+        let mut pcm_context = context(MediaKind::Audio);
+        pcm_context.codec_profile = 2;
+        let pcm = CallMediaSession::new(&layer1, &layer2, pcm_context).unwrap();
+        assert_ne!(sender.rejoin_tag(&nonce).unwrap(), pcm.rejoin_tag(&nonce).unwrap());
+
+        // A different call is a different context.
+        let mut other_call_context = context(MediaKind::Audio);
+        other_call_context.call_id = [9; 16];
+        let other_call = CallMediaSession::new(&layer1, &layer2, other_call_context).unwrap();
+        assert_ne!(sender.rejoin_tag(&nonce).unwrap(), other_call.rejoin_tag(&nonce).unwrap());
+    }
+
+    #[test]
+    fn rejoin_tag_rejects_a_zero_nonce_and_foreign_key_material() {
+        let (sender, _) = pair(MediaKind::Audio);
+        assert!(sender.rejoin_tag(&[0; 32]).is_err());
+        let mut same_context = context(MediaKind::Audio);
+        same_context.call_id = [1; 16];
+        let foreign = CallMediaSession::new(&[0x33; 32], &[0x44; 32], same_context).unwrap();
+        assert_ne!(sender.rejoin_tag(&[7; 32]).unwrap(), foreign.rejoin_tag(&[7; 32]).unwrap());
+    }
+
+    #[test]
+    fn rejoin_verification_accepts_only_the_peer_side_of_the_same_context() {
+        let (sender, receiver) = pair(MediaKind::Audio);
+        let nonce = [0x5a; 32];
+        let sender_tag = sender.rejoin_tag(&nonce).unwrap();
+        let receiver_tag = receiver.rejoin_tag(&nonce).unwrap();
+        // Each endpoint accepts the peer's tag for the same attempt nonce.
+        assert!(sender.verify_rejoin_tag(&nonce, &receiver_tag).unwrap());
+        assert!(receiver.verify_rejoin_tag(&nonce, &sender_tag).unwrap());
+        // A tag from another reconnect attempt does not verify.
+        let other_nonce = [0x5b; 32];
+        let stale = sender.rejoin_tag(&other_nonce).unwrap();
+        assert!(!sender.verify_rejoin_tag(&nonce, &stale).unwrap());
+        // A single flipped bit is rejected.
+        let mut tampered = sender_tag;
+        tampered[31] ^= 0x01;
+        assert!(!sender.verify_rejoin_tag(&nonce, &tampered).unwrap());
+        // A zero nonce is refused instead of verified.
+        assert!(sender.verify_rejoin_tag(&[0; 32], &sender_tag).is_err());
+    }
+
+    #[test]
+    fn rejoin_verification_ffi_reports_match_mismatch_and_errors() {
+        let (layer1, layer2) = secrets();
+        let session = SereinCallMediaSession::from_session(
+            CallMediaSession::new(&layer1, &layer2, context(MediaKind::Audio)).unwrap(),
+        );
+        let handle = &session as *const SereinCallMediaSession as *mut SereinCallMediaSession;
+        let nonce = [0x11; 32];
+        let tag = session.0.lock().unwrap().rejoin_tag(&nonce).unwrap();
+        assert_eq!(
+            unsafe { serein_core_call_media_verify_rejoin(handle, nonce.as_ptr(), tag.as_ptr()) },
+            1
+        );
+        let mut wrong = tag;
+        wrong[0] ^= 0xff;
+        assert_eq!(
+            unsafe { serein_core_call_media_verify_rejoin(handle, nonce.as_ptr(), wrong.as_ptr()) },
+            0
+        );
+        let zero = [0u8; 32];
+        assert_eq!(
+            unsafe { serein_core_call_media_verify_rejoin(handle, zero.as_ptr(), tag.as_ptr()) },
+            -3
+        );
+        assert_eq!(
+            unsafe {
+                serein_core_call_media_verify_rejoin(
+                    std::ptr::null_mut(),
+                    nonce.as_ptr(),
+                    tag.as_ptr(),
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                serein_core_call_media_verify_rejoin(handle, nonce.as_ptr(), std::ptr::null())
+            },
+            -1
+        );
+    }
+
+    #[test]
+    fn rejoin_ffi_writes_a_tag_and_rejects_invalid_arguments() {
+        let (layer1, layer2) = secrets();
+        let session = SereinCallMediaSession::from_session(
+            CallMediaSession::new(&layer1, &layer2, context(MediaKind::Audio)).unwrap(),
+        );
+        let handle = &session as *const SereinCallMediaSession as *mut SereinCallMediaSession;
+        let nonce = [0x11; 32];
+        let mut tag = [0u8; 32];
+        assert_eq!(unsafe { serein_core_call_media_rejoin_tag(handle, nonce.as_ptr(), tag.as_mut_ptr()) }, 1);
+        assert_eq!(tag, session.0.lock().unwrap().rejoin_tag(&nonce).unwrap());
+        let zero = [0u8; 32];
+        assert_eq!(unsafe { serein_core_call_media_rejoin_tag(handle, zero.as_ptr(), tag.as_mut_ptr()) }, -3);
+        assert_eq!(unsafe { serein_core_call_media_rejoin_tag(std::ptr::null_mut(), nonce.as_ptr(), tag.as_mut_ptr()) }, -1);
+        assert_eq!(unsafe { serein_core_call_media_rejoin_tag(handle, nonce.as_ptr(), std::ptr::null_mut()) }, -1);
     }
 
     #[test]

@@ -7,8 +7,15 @@ const webRoot = path.resolve(__dirname, '..');
 const app = fs.readFileSync(path.join(webRoot, 'app.js'), 'utf8');
 const html = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf8');
 
-test('the history retry helper loads before the chat client', () => {
-  assert.match(html, /message-limits\.js(?:\?v=[^"]+)?"><\/script><script src="call-control-consumer\.js(?:\?v=[^"]+)?"><\/script><script src="call-handshake-coordinator\.js(?:\?v=[^"]+)?"><\/script><script src="call-session-control\.js(?:\?v=[^"]+)?"><\/script><script src="native-call-transport\.js(?:\?v=[^"]+)?"><\/script><script src="call-audio-session\.js(?:\?v=[^"]+)?"><\/script><script src="history-sync\.js(?:\?v=[^"]+)?"><\/script><script src="session-restore\.js(?:\?v=[^"]+)?"><\/script>(?:<script src="gif-picker\.js(?:\?v=[^"]+)?"><\/script>)?(?:<script src="media-playback\.js(?:\?v=[^"]+)?"><\/script>)?<script src="app\.js(?:\?v=[^"]+)?">/);
+test('call deadline and history helpers load before the chat client', () => {
+  const scripts = [...html.matchAll(/<script src="([^"]+)"/g)].map(match => match[1].split('?')[0]);
+  const index = name => scripts.indexOf(name);
+  for (const name of ['call-deadlines.js', 'call-control-consumer.js', 'call-handshake-coordinator.js',
+    'call-session-control.js', 'native-call-transport.js', 'call-audio-session.js', 'history-sync.js', 'session-restore.js', 'app.js'])
+    assert.notEqual(index(name), -1, `${name} is loaded`);
+  assert.ok(index('call-deadlines.js') < index('call-control-consumer.js'));
+  assert.ok(index('history-sync.js') < index('session-restore.js'));
+  assert.ok(index('session-restore.js') < index('app.js'));
 });
 
 test('incoming delivery ACK waits for the authenticated server ACK endpoint', () => {

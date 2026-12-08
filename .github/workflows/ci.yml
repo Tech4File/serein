@@ -22,7 +22,17 @@ jobs:
         run: |
           python3 -m py_compile scripts/*.py
           python3 -m unittest discover -s scripts/tests -p 'test_*.py'
-          bash -n scripts/build_native_core.sh scripts/test_core_ffi.sh
+          bash -n scripts/build_native_core.sh scripts/test_core_ffi.sh scripts/codespaces-check.sh \
+            scripts/codespaces-call-check.sh scripts/test_android_java_syntax.sh \
+            backend/tests/api-smoke.sh start.sh
+      - name: Check the local call-relay tooling
+        # The Codespaces entry point now configures the QUIC relay itself; the certificate
+        # generator and the call-readiness script are the two pieces it depends on, so both
+        # are exercised here rather than discovered broken in a Codespace.
+        run: |
+          python3 scripts/dev_quic_tls.py --out /tmp/serein-ci-tls --force
+          python3 scripts/dev_quic_tls.py --out /tmp/serein-ci-tls --check
+          openssl x509 -in /tmp/serein-ci-tls/cert.pem -noout -text | grep -q 'DNS:localhost'
 
   web:
     needs: version-consistency
@@ -40,15 +50,14 @@ jobs:
           cp target/wasm32-unknown-unknown/release/serein_core.wasm frontend/web/serein_core.wasm
       - name: Check browser scripts
         run: |
-          node --check frontend/web/app.js
-          node --check frontend/web/config.js
-          node --check frontend/web/core-bridge.js
-          node --check frontend/web/device-crypto.js
-          node --check frontend/web/message-limits.js
-          node --check frontend/web/security.js
-          node --check frontend/web/status.js
+          set -euo pipefail
+          # Every shipped browser script, so a new call module cannot slip past the gate.
+          shopt -s nullglob
+          files=(frontend/web/*.js frontend/web/components/*.js)
+          test "${#files[@]}" -gt 0
+          for file in "${files[@]}"; do node --check "$file"; done
+          echo "syntax-checked ${#files[@]} browser scripts"
           node --test frontend/web/tests/*.test.cjs
-          node --check frontend/web/components/serein-ui.js
       - name: Upload static web client
         uses: actions/upload-artifact@v4
         with:
@@ -65,11 +74,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --manifest-path backend/Cargo.toml
-      - run: cargo test --manifest-path backend/Cargo.toml
-      - run: cargo test --manifest-path Cargo.toml -p serein-core
+      - run: cargo test --workspace --locked
       - name: Link and exercise the shared core C ABI
         run: bash scripts/test_core_ffi.sh
-      - run: cargo test --manifest-path Cargo.toml -p serein-moq-engine
       # The manual auth smoke test needs two real inboxes and live mail-provider credentials.
       # Keep it out of CI so test messages and secrets are never sent to a fake endpoint.
 
@@ -92,8 +99,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Cross-check the shared Rust core target
-        run: cargo check --manifest-path crates/serein-core/Cargo.toml --target ${{ matrix.target }}
+      - name: Cross-check the native call-client and shared-core target
+        run: cargo check --manifest-path crates/serein-call-client/Cargo.toml --locked --target ${{ matrix.target }}
 
   android:
     needs: version-consistency
@@ -120,9 +127,11 @@ jobs:
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'ndk;27.2.12479018' 'cmake;3.22.1'
       - name: Build native Rust crypto core for Android ABIs
         run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018" bash scripts/build_native_core.sh android
-      - name: Build APKs
+      - name: Compile-check the pure-Java call classes
+        run: bash scripts/test_android_java_syntax.sh
+      - name: Build APKs, instrumented-test sources, and lint
         working-directory: apps/android
-        run: gradle --no-daemon :app:assembleDebug :app:assembleRelease
+        run: gradle --no-daemon :app:assembleDebug :app:assembleRelease :app:compileDebugAndroidTestJavaWithJavac :app:lintDebug
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -137,7 +146,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api-level: [26, 35]
+        api-level: [28, 35]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

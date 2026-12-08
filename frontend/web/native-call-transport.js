@@ -103,16 +103,18 @@
         return result;
       },
       connectFromWebSession({ serverOrigin, deviceId, apiRequest, identityProvider = global.SereinServerIdentity }) {
-        if (typeof apiRequest !== 'function' || typeof identityProvider?.createNativeCallIdentityHandoff !== 'function')
-          return Promise.reject(new TypeError('Authenticated Serein API and pinned server-identity services are required.'));
+        if (typeof apiRequest !== 'function' || typeof identityProvider?.createNativeCallIdentityHandoff !== 'function'
+          || typeof identityProvider?.adoptVerifiedPin !== 'function')
+          return Promise.reject(new TypeError('Authenticated Serein API and the single-owner server-identity service are required.'));
         return this.connectAuthenticated({
           origin: serverOrigin,
           deviceId,
           obtainTicket: () => apiRequest('/api/v1/quic/session-ticket', { method: 'POST', body: '{}' }),
           createIdentityHandoff: origin => identityProvider.createNativeCallIdentityHandoff(origin),
+          adoptIdentity: (origin, evidence) => identityProvider.adoptVerifiedPin(origin, evidence),
         });
       },
-      async connectAuthenticated({ origin: serverOrigin, deviceId, obtainTicket, createIdentityHandoff }) {
+      async connectAuthenticated({ origin: serverOrigin, deviceId, obtainTicket, createIdentityHandoff, adoptIdentity = null }) {
         await waitUntilReady();
         let url;
         try { url = new URL(serverOrigin); } catch { throw new TypeError('Call server origin is invalid.'); }
@@ -124,15 +126,22 @@
         if (!ticket || typeof ticket.ticket !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(ticket.ticket)
           || !Number.isInteger(ticket.quic_port) || ticket.quic_port < 1 || ticket.quic_port > 65535
           || ticket.device_id?.toLowerCase() !== deviceId.toLowerCase()
-          || !Number.isInteger(ticket.expires_in_seconds) || ticket.expires_in_seconds < 1 || ticket.expires_in_seconds > 30)
-          throw new Error('Call-session ticket was invalid, expired, or bound to another device.');
+          || !Number.isInteger(ticket.expires_in_seconds) || ticket.expires_in_seconds < 1 || ticket.expires_in_seconds > 30
+          || (ticket.quic_host !== undefined && (typeof ticket.quic_host !== 'string'
+            || ticket.quic_host.length === 0 || ticket.quic_host.length > 253
+            || /[\s:/?#@\[\]]/.test(ticket.quic_host))))
+          throw new Error('Call-session ticket with its relay endpoint was invalid, expired, or bound to another device.');
         const identity = await createIdentityHandoff(serverOrigin);
         if (!identity || ![identity.certificateB64, identity.pinB64, identity.proofChallengeB64, identity.proofSignatureB64]
           .every(value => typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value)))
           throw new Error('Fresh pinned server identity proof is unavailable.');
-        return this.connect({
+        // A relay behind a UDP tunnel is reachable at another host. The server states it in
+        // the ticket; this page never guesses one. Trust is unaffected: the companion still
+        // verifies the certificate against the origin's host and the pin this page adopted.
+        const result = await this.connect({
           origin: serverOrigin,
           quic_port: ticket.quic_port,
+          ...(typeof ticket.quic_host === 'string' && ticket.quic_host.length > 0 ? { quic_host: ticket.quic_host } : {}),
           device_id: deviceId,
           session_token: ticket.ticket,
           identity_certificate_b64: identity.certificateB64,
@@ -141,15 +150,39 @@
           identity_proof_signature_b64: identity.proofSignatureB64,
           timeout_ms: 10_000,
         });
+        // The companion answers with the pin it actually accepted for this session. A
+        // missing or malformed answer is a refusal: this page will not carry media on a
+        // session whose server identity it cannot reconcile with its own store.
+        const reportedPin = result?.server_identity_pin_b64;
+        if (typeof reportedPin !== 'string' || !/^[A-Za-z0-9_-]{126}$/.test(reportedPin)) {
+          await this.close().catch(() => {});
+          throw new Error('The native companion did not report the server identity pin it authenticated; refusing the session.');
+        }
+        if (typeof adoptIdentity !== 'function') {
+          await this.close().catch(() => {});
+          throw new Error('The native companion pinned a server identity this page cannot adopt; refusing to split origin trust.');
+        }
+        try {
+          // Always re-derived by the browser through the shared WASM core: equality with
+          // the companion's pin is proven here, not assumed, and a rollback throws.
+          await adoptIdentity(serverOrigin, { certificateB64: identity.certificateB64, pinB64: reportedPin });
+        } catch (error) {
+          await this.close().catch(() => {});
+          throw error;
+        }
+        return Object.freeze({ ...result, server_identity_pin_b64: reportedPin });
       },
       sendCallControl(wireB64) { return request('send_call_control', { wire_b64: wireB64 }); },
       requestTrack(params) { return request('request_track', params); },
       sendMediaObject(wireB64) { return request('send_media_object', { wire_b64: wireB64 }); },
       sendMediaPacket({ trackAlias, groupId, objectId, payload }) {
+        // Bound is `SRMO` header (46 B) + one sealed fragment (max 900 B): the relay refuses an
+        // object that does not carry the authorized track header, so the header is part of the
+        // packet the page hands to the companion.
         if (!Number.isSafeInteger(trackAlias) || trackAlias < 1 || trackAlias > 0xffffffffffff
           || !Number.isSafeInteger(groupId) || groupId < 0 || groupId > 0xffffffffffff
           || !Number.isSafeInteger(objectId) || objectId < 1 || objectId > 0xffffffffffff
-          || !(payload instanceof Uint8Array) || payload.length < 90 || payload.length > 900)
+          || !(payload instanceof Uint8Array) || payload.length < 90 || payload.length > 946)
           return Promise.reject(new TypeError('MOQT media packet context or payload is invalid.'));
         let binary = '';
         for (let offset = 0; offset < payload.length; offset += 0x8000)

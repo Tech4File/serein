@@ -63,6 +63,22 @@ final class SereinApi {
                 if(ticket==null||!deviceId.equalsIgnoreCase(ticket.optString("device_id"))||ticket.optInt("expires_in_seconds",0)<1||ticket.optInt("expires_in_seconds",0)>30
                         ||!ticket.optString("ticket").matches("[A-Za-z0-9_-]{43}")||ticket.optInt("quic_port",0)<1||ticket.optInt("quic_port",0)>65535)
                     throw new SecurityException("QUIC session ticket is invalid or not bound to this device.");
+                // The server may publish the relay behind a UDP tunnel, on a host of its own
+                // choosing. It is a destination only: `origin` stays the TLS server name and the
+                // identity pin is still verified against the origin's HTTPS document, so a
+                // hostile tunnel cannot impersonate the relay. A malformed value is refused
+                // rather than repaired, because a silently "fixed" host is a wrong destination.
+                String quicHost=null;
+                if(ticket.has("quic_host")){
+                    Object raw=ticket.opt("quic_host");
+                    if(!(raw instanceof String))throw new SecurityException("QUIC relay host is malformed.");
+                    String candidate=((String)raw).trim();
+                    if(!candidate.isEmpty()){
+                        if(candidate.length()>253||!candidate.matches("[A-Za-z0-9._:\\-]+"))
+                            throw new SecurityException("QUIC relay host is malformed.");
+                        quicHost=candidate;
+                    }
+                }
                 JSONObject identity=identityRequest(new URL(origin+"/.well-known/serein/server-identity"),"GET",null);
                 String certText=identity.optString("certificate","");
                 certificate=android.util.Base64.decode(certText,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING);
@@ -74,11 +90,13 @@ final class SereinApi {
                 if(!challengeText.equals(proof.optString("challenge",""))||!identity.optString("server_id","").equals(proof.optString("server_id",""))
                         ||!SereinCoreNative.verifyServerIdentityProof(certificate,challenge,signature))throw new SecurityException("Fresh QUIC server-identity proof is invalid.");
                 cid=new byte[12];localCid=new byte[12];SecureRandom random=new SecureRandom();random.nextBytes(cid);random.nextBytes(localCid);
-                return new JSONObject().put("version",1).put("origin",origin).put("quic_port",ticket.getInt("quic_port")).put("device_id",deviceId.toLowerCase(java.util.Locale.ROOT))
+                JSONObject config=new JSONObject().put("version",1).put("origin",origin).put("quic_port",ticket.getInt("quic_port")).put("device_id",deviceId.toLowerCase(java.util.Locale.ROOT))
                         .put("session_token",ticket.getString("ticket")).put("identity_certificate_b64",certText).put("identity_pin_b64",android.util.Base64.encodeToString(pin,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING))
                         .put("identity_proof_challenge_b64",challengeText).put("identity_proof_signature_b64",signatureText)
                         .put("initial_destination_cid_b64",android.util.Base64.encodeToString(cid,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING))
                         .put("local_cid_b64",android.util.Base64.encodeToString(localCid,android.util.Base64.URL_SAFE|android.util.Base64.NO_WRAP|android.util.Base64.NO_PADDING)).put("timeout_ms",10000);
+                if(quicHost!=null)config.put("quic_host",quicHost);
+                return config;
             } catch(Exception error) { throw new java.util.concurrent.CompletionException(error); }
             finally { for(byte[] value:new byte[][]{certificate,pin,challenge,signature,cid,localCid})if(value!=null)Arrays.fill(value,(byte)0); }
         },worker);
@@ -180,6 +198,16 @@ final class SereinApi {
         try { URL origin = new URL(baseUrl); String token = sessionVault.load(origin(origin)); return token != null && !token.isEmpty(); }
         catch (Exception ignored) { return false; }
     }
+    /**
+     * The session cookie for the configured origin, for the one caller that cannot go through
+     * {@link #request}: a woken phone claiming a ring nonce from a background thread with no
+     * Activity. Null when this device holds no session, which is a legitimate state — the claim
+     * then answers 401 and the nonce is held until after sign-in.
+     */
+    String sessionCookieForClaims() {
+        try { return sessionVault.load(origin(new URL(baseUrl))); }
+        catch (Exception unavailable) { return null; }
+    }
     void me(Callback cb) { request("GET", "/api/v1/me", null, cb); }
     void contacts(Callback cb) { request("GET", "/api/v1/contacts", null, cb); }
     void devices(Callback cb) { request("GET", "/api/v1/devices", null, cb); }
@@ -194,6 +222,19 @@ final class SereinApi {
         request("POST", "/api/v1/messages", json("id", id, "to", deviceId, "iv", iv, "ciphertext", ciphertext), cb);
     }
 
+    /** Upload a distributor endpoint. The body is built by SereinRingReceiver.subscriptionJson. */
+    CompletableFuture<Object> registerPushSubscription(String body) {
+        CompletableFuture<Object> result = new CompletableFuture<>();
+        JSONObject parsed;
+        try { parsed = body == null ? null : new JSONObject(body); }
+        catch (Exception malformed) { result.completeExceptionally(new java.io.IOException("The push subscription body is malformed.")); return result; }
+        if (parsed == null) { result.completeExceptionally(new java.io.IOException("No push subscription has been issued yet.")); return result; }
+        request("POST", "/api/v1/devices/push", parsed, (value, error) -> {
+            if (error != null) result.completeExceptionally(new java.io.IOException(error));
+            else result.complete(value);
+        });
+        return result;
+    }
     CompletableFuture<Object> future(String method, String path, JSONObject body) {
         CompletableFuture<Object> result = new CompletableFuture<>();
         request(method, path, body, (value, error) -> {

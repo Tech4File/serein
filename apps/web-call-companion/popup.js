@@ -11,6 +11,20 @@ const runtime = api?.runtime;
 
 function show(message) { status.textContent = message; }
 
+// Show this build's own extension ID. It is derived from the committed manifest key, so it is
+// the same on every machine — but only if the browser actually loaded that manifest. Printing
+// the live ID here means an operator comparing it with `--extension-id` can see immediately
+// whether the native host was registered for the extension that is installed.
+(function showExtensionIdentity() {
+  const target = document.getElementById('extensionId');
+  if (!target) return;
+  try {
+    const id = runtime?.id;
+    target.textContent = typeof id === 'string' && id ? id : '(unavailable)';
+  } catch { target.textContent = '(unavailable)'; }
+})();
+
+
 function invoke(target, method, ...args) {
   const fn = target?.[method];
   if (typeof fn !== 'function') return Promise.reject(new Error('extension_api_unavailable'));

@@ -90,21 +90,51 @@ test('native text and file sends refresh device discovery immediately and retry 
 test('transport audit distinguishes messaging, process-local call control, and unavailable call media', () => {
   assert.match(backend, /tokio::net::TcpListener::bind/);
   assert.match(backend, /WebSocketUpgrade/);
-  assert.match(backend, /\"control_plane\": \"not_implemented\"/);
-  assert.match(backend, /\"quic_media_transport\": \"not_implemented\"/);
-  assert.match(backend, /\"session_signaling\": \"not_implemented\"/);
-  assert.match(backend, /\.route\("\/api\/v1\/calls", post\(call_transport_unavailable\)\)/);
-  assert.match(backend, /\/api\/v1\/calls\/control/);
-  assert.match(backend, /HTTP call control is disabled/);
+  assert.match(backend, /\"rest_call_routes\": \"retired_http_tombstone_quic_moq_only\"/);
+  assert.match(backend, /\"control_plane\": \"source_implemented_unverified\"/);
+  assert.match(backend, /\"quic_media_transport\": \"source_implemented_unverified\"/);
+  assert.match(backend, /\"session_signaling\": \"source_implemented_unverified\"/);
+  assert.match(backend, /\"mutual_media_readiness\":\s*\n?\s*\"mutual_signed_declare_and_proof_required_before_connected\"/);
+  assert.match(backend, /\"single_seat_per_account\":\s*\n?\s*\"first_answer_wins_across_devices_with_one_bounded_handoff\"/);
+  assert.match(backend, /\"account_call_exclusivity\":\s*\n?\s*\"one_active_call_per_account_across_all_devices_freed_on_drop\"/);
+  assert.match(backend, /\"video_media\":\s*\n?\s*\"unavailable_no_verified_video_call_web_codec_source_only_accept_intent_downgrades_video_to_audio\"/);
+  // The frame plane is named separately so "framing exists" can never be read as "video works".
+  assert.match(backend, /\"video_frame_plane\":\s*\n?\s*\"shared_core_framing_and_keyframe_gate_no_capture_no_encode_no_transport\"/);
+  // The security page's offline snapshot must carry the same video claims, including the
+  // new keyframe-request and media-transport ones: a fallback that omits an unavailable
+  // feature reads as if the feature works.
+  const security = read('frontend/web/security.js');
+  assert.match(security, /video_keyframe_request:\s*\n?\s*'signed_control_kind_12_validated_at_every_hop_and_honoured_by_a_local_rekey'/);
+  assert.match(security, /video_media_transport: 'sealed_media_object_wiring_source_only_unverified'/);
+  assert.match(security, /video_media:\s*\n?\s*'unavailable_no_verified_video_call_web_codec_source_only_accept_intent_downgrades_video_to_audio'/);
+  // The web codec path is its own claim: "encode/decode exists in source" is never
+  // allowed to read as "video calls work".
+  assert.match(backend, /\"video_web_codec\":\s*\n?\s*\"webcodecs_vp8_encode_decode_behind_shared_gate_unverified_hardware\"/);
+  // Push ringing is decided in the server; whether it can be *delivered* is a separate fact
+  // and is read from the transport that actually started, so the second cannot hide behind
+  // the first. A deployment with credentials reports the configured pair and still says the
+  // first delivery is unproven; a deployment with none reports why.
+  assert.match(backend, /\"push_ringing\":\s*\n?\s*\"server_decided_suppression_shared_core_nonce_only_payload_no_identifiers\"/);
+  assert.match(backend, /\"push_ring_delivery\": state\.push_transport_state/);
+  assert.match(backend, /configured_apns_and_fcm_pending_first_delivery/);
+  assert.match(backend, /unavailable_no_provider_credentials/);
+  assert.match(backend, /\.route\("\/api\/v1\/devices\/push"/);
+  assert.match(backend, /\.route\("\/api\/v1\/push\/ring\/claim"/);
+  assert.doesNotMatch(backend, /\"push_ringing\": "not_implemented"/);
+  assert.match(backend, /\"call_data_persistence\": \"none_by_design\"/);
+  assert.match(backend, /\.route\("\/api\/v1\/calls", any\(http_call_control_removed\)\)/);
+  assert.match(backend, /\.route\("\/api\/v1\/calls\/\*rest", any\(http_call_control_removed\)\)/);
+  assert.match(backend, /StatusCode::GONE/);
+  assert.doesNotMatch(backend, /call_transport_unavailable/, 'the retired 501 handlers must be gone, not merely unreferenced');
   assert.doesNotMatch(backend, /\.route\("\/api\/v1\/calls", post\(create_call\)\)/);
   assert.match(backend, /media_transport\":\"unavailable/);
   assert.match(callHub, /fn revoke_relationship/);
   assert.doesNotMatch(callHub, /\b(?:info|warn|error|debug|trace)!/);
   assert.doesNotMatch(`${app}\n${read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java')}\n${read('apps/ios/SereinChat/SereinProductView.swift')}`, /\/api\/v1\/calls/);
-  assert.match(callMediaDoc, /HTTP call routes remain disabled/);
+  assert.match(callMediaDoc, /HTTP call routes are retired/);
   assert.match(callMediaDoc, /canonical-call-UUID/);
   assert.match(callMediaDoc, /exact matching subscription/);
-  assert.match(callMediaDoc, /This is still \*\*not live calling\*\*/);
+  assert.match(callMediaDoc, /The current source does not establish usable cross-platform calling/);
   assert.match(securityDoc, /Call-specific retention\/logging boundary/);
   assert.match(securityDoc, /does not prohibit unrelated operational\/error diagnostics/);
   assert.match(html, /Text messaging uses the server’s HTTPS and WebSocket endpoints/);
