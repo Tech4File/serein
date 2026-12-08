@@ -11,6 +11,23 @@ command -v node >/dev/null || { echo "Node.js is missing from the Codespaces fea
 command -v python3 >/dev/null || { echo "Python 3 is missing from the Codespaces feature setup." >&2; exit 1; }
 command -v docker >/dev/null || { echo "Docker CLI is missing; enable the Docker-in-Docker feature." >&2; exit 1; }
 
+# pipx 1.19.3 rejects the Python feature's group-writable shared environment.
+PIPX_VERSION=1.19.2
+PIPX_HOME="$HOME/.local/share/pipx"
+PIPX_BIN_DIR="$HOME/.local/bin"
+PIPX_BIN="$PIPX_BIN_DIR/pipx"
+export PIPX_HOME PIPX_BIN_DIR
+export PATH="$PIPX_BIN_DIR:$PATH"
+mkdir -p "$PIPX_HOME" "$PIPX_BIN_DIR"
+if [[ ! -x "$PIPX_BIN" ]] || [[ "$("$PIPX_BIN" --version)" != "$PIPX_VERSION" ]]; then
+  python3 -m pip install --user --upgrade "pipx==$PIPX_VERSION"
+fi
+for tool in flake8 autopep8 black yapf mypy pydocstyle pycodestyle bandit pipenv virtualenv pytest pylint; do
+  if ! command -v "$tool" >/dev/null; then
+    "$PIPX_BIN" install "$tool"
+  fi
+done
+
 if ! rustup toolchain list | grep -Fq "${RUST_TOOLCHAIN}-"; then
   rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
 fi

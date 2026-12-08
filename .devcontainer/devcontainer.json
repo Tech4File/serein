@@ -7,7 +7,8 @@
       "version": "22"
     },
     "ghcr.io/devcontainers/features/python:1": {
-      "version": "3.12"
+      "version": "3.12",
+      "installTools": false
     }
   },
   "forwardPorts": [5173, 5000, 9443],
@@ -46,6 +47,8 @@
   "containerEnv": {
     "CARGO_TERM_COLOR": "always",
     "RUST_BACKTRACE": "1",
-    "RUST_TOOLCHAIN": "1.94.0"
+    "RUST_TOOLCHAIN": "1.94.0",
+    "PIPX_HOME": "/home/vscode/.local/share/pipx",
+    "PIPX_BIN_DIR": "/home/vscode/.local/bin"
   }
 }
