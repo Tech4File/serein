@@ -3,6 +3,7 @@ name = "serein-api"
 version.workspace = true
 edition = "2021"
 rust-version = "1.94"
+default-run = "serein-api"
 
 [dependencies]
 serein-core = { path = "../crates/serein-core" }

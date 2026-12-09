@@ -43,4 +43,4 @@ export SEREIN_WEB_ROOT="${SEREIN_WEB_ROOT:-$ROOT/frontend/web}"
 printf 'Starting Serein API only on %s. No Web, Android, or iOS client is started.\n' "$LISTEN_ADDR"
 printf 'Database startup may apply schema DDL/backfills and background cleanup; use only an authorized isolated database.\n'
 printf 'Build context: workspace root (backend uses shared local Rust crates).\n'
-exec cargo "+${RUST_TOOLCHAIN:-1.94.0}" run --manifest-path "$BACKEND_DIR/Cargo.toml" -p serein-api
+exec cargo "+${RUST_TOOLCHAIN:-1.94.0}" run --manifest-path "$BACKEND_DIR/Cargo.toml" -p serein-api --bin serein-api

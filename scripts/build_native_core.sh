@@ -25,7 +25,7 @@ build_target() {
 
 case "$MODE" in
   android)
-    NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+    NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
     if [[ -z "$NDK" && -n "${ANDROID_HOME:-}" && -d "$ANDROID_HOME/ndk" ]]; then
       NDK="$(python3 - "$ANDROID_HOME/ndk" <<'PY'
 import re, sys
@@ -54,6 +54,7 @@ PY
     build_android() {
       local target="$1" abi="$2" compiler="$3" linker_var="$4"
       local cc="$TOOLCHAIN/$compiler"
+      local cxx="${cc}++"
       [[ -x "$cc" ]] || fail "Android compiler is missing: $cc"
       # NDK r27 no longer ships per-target `<triple>-ar` wrappers, so cc-rs would fail
       # to guess an archiver. Point every variable it consults at the LLVM tools.
@@ -63,6 +64,7 @@ PY
       upper="${upper//-/_}"
       export "$linker_var=$cc"
       export "CC_${underscored}=$cc"
+      [[ -x "$cxx" ]] && export "CXX_${underscored}=$cxx"
       export "AR_${underscored}=$ar"
       export "RANLIB_${underscored}=$ranlib"
       export "CARGO_TARGET_${upper}_LINKER=$cc"

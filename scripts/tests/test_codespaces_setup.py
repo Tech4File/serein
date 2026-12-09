@@ -58,6 +58,8 @@ class CodespacesSetupTests(unittest.TestCase):
         self.assertIn("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN", start)
         self.assertIn("SEREIN_DEV_API_BASE", start)
         self.assertIn("codespaces-web-server.mjs", start)
+        self.assertIn("--bin serein-api", start)
+        self.assertIn('default-run = "serein-api"', (ROOT / "backend/Cargo.toml").read_text())
         self.assertIn("Serein Web client health check passed", start)
         self.assertIn("/status.html", start)
         self.assertIn("frontend/web/serein_core.wasm", start)

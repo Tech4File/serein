@@ -49,4 +49,8 @@ test('Android declares adaptive launcher icons and compiles platform instrumenta
   assert.match(appBuild, /ndkVersion '27\.2\.12479018'/);
   assert.match(appBuild, /inputs\.files\(files\([\s\S]*?Cargo\.lock/);
   assert.match(appBuild, /outputs\.files\(androidCoreOutputs\)/);
+  const permissionNames = [...manifest.matchAll(/<uses-permission\b[^>]*\bandroid:name="([^"]+)"/g)].map(m => m[1]);
+  assert.equal(permissionNames.length, new Set(permissionNames).size, `Duplicate <uses-permission> in AndroidManifest.xml: ${permissionNames.join(', ')}`);
+  const featureNames = [...manifest.matchAll(/<uses-feature\b[^>]*\bandroid:name="([^"]+)"/g)].map(m => m[1]);
+  assert.equal(featureNames.length, new Set(featureNames).size, `Duplicate <uses-feature> in AndroidManifest.xml: ${featureNames.join(', ')}`);
 });

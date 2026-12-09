@@ -11,6 +11,7 @@ command -v node >/dev/null || { echo "Node.js is missing from the Codespaces fea
 command -v python3 >/dev/null || { echo "Python 3 is missing from the Codespaces feature setup." >&2; exit 1; }
 command -v docker >/dev/null || { echo "Docker CLI is missing; enable the Docker-in-Docker feature." >&2; exit 1; }
 
+git config core.filemode false 2>/dev/null || true
 chmod +x start.sh backend/start.sh backend/tests/api-smoke.sh .devcontainer/codespaces-setup.sh scripts/*.sh 2>/dev/null || true
 
 # pipx 1.19.3 rejects the Python feature's group-writable shared environment.

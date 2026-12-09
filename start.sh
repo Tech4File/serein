@@ -204,12 +204,13 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-(cargo "+$RUST_TOOLCHAIN" run --manifest-path "$ROOT/Cargo.toml" -p serein-api) &
+(cargo "+$RUST_TOOLCHAIN" run --manifest-path "$ROOT/Cargo.toml" -p serein-api --bin serein-api) &
 API_PID=$!
 API_PORT="${LISTEN_ADDR##*:}"
-python3 - "$API_PORT" <<'PY'
-import sys,time,urllib.error,urllib.request
+python3 - "$API_PORT" "$API_PID" <<'PY'
+import os,sys,time,urllib.error,urllib.request
 url=f'http://127.0.0.1:{sys.argv[1]}/healthz'
+pid=int(sys.argv[2])
 for _ in range(90):
     try:
         with urllib.request.urlopen(url,timeout=2) as response:
@@ -217,6 +218,11 @@ for _ in range(90):
                 print('Serein API health check passed.')
                 raise SystemExit(0)
     except (OSError, urllib.error.URLError):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            print('Serein API process exited before becoming healthy.',file=sys.stderr)
+            raise SystemExit(1)
         time.sleep(1)
 print('Serein API did not become healthy within 90 seconds.',file=sys.stderr)
 raise SystemExit(1)

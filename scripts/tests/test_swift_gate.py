@@ -82,6 +82,37 @@ class SwiftStructureGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("#if", result.stderr)
 
+    def test_an_unknown_serein_type_member_is_caught(self):
+        (self.tree / "BadTypeMember.swift").write_text(
+            "import Foundation\nfinal class BadTypeMember { func run() { _ = SereinCoreBridge.nonExistentHelper() } }\n",
+            encoding="utf-8",
+        )
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("SereinCoreBridge.nonExistentHelper is not declared", result.stderr)
+
+    def test_c_ffi_arity_mismatch_and_missing_pbxproj_source_are_caught(self):
+        header_dst = self.tmp / "crates" / "serein-core" / "include" / "serein_core.h"
+        header_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / "crates" / "serein-core" / "include" / "serein_core.h", header_dst)
+        pbx_dst = self.tmp / "apps" / "ios" / "SereinChat.xcodeproj" / "project.pbxproj"
+        pbx_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / "apps" / "ios" / "SereinChat.xcodeproj" / "project.pbxproj", pbx_dst)
+
+        # Clean copy with both header and pbxproj must pass
+        clean_res = self.run_gate()
+        self.assertEqual(clean_res.returncode, 0, clean_res.stderr)
+
+        # Adding an unreferenced Swift file that also calls serein_core_version with 1 arg fails both checks
+        (self.tree / "UnlistedFfi.swift").write_text(
+            "import Foundation\nfinal class UnlistedFfi { func bad() { _ = serein_core_version(1) } }\n",
+            encoding="utf-8",
+        )
+        bad_res = self.run_gate()
+        self.assertEqual(bad_res.returncode, 1)
+        self.assertIn("serein_core_version' passes 1 argument(s), serein_core.h expects 0", bad_res.stderr)
+        self.assertIn("UnlistedFfi.swift: missing from Xcode project sources", bad_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

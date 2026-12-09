@@ -19,6 +19,7 @@ printf '\n== Web tests ==\n'
 node --test frontend/web/tests/*.test.cjs
 
 printf '\n== Python tooling tests ==\n'
+python3 scripts/check_swift_structure.py
 python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
 printf '\n== Version metadata ==\n'

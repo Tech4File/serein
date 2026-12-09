@@ -7,10 +7,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
-    <!-- READ_PHONE_STATE (API 26-29) became READ_PHONE_NUMBERS/READ_PHONE_STATE split on 30+.
-         Both are optional: a call connects without them, it just cannot pause for a cellular
-         call or use the platform's routing hints. Declared, never required at runtime. -->
-    <uses-permission android:name="android.permission.READ_PHONE_STATE" android:maxSdkVersion="29" />
+    <!-- READ_PHONE_STATE is optional: a call connects without it, it just cannot pause for a
+         cellular call or use the platform's routing hints. Declared once, never required at runtime. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />

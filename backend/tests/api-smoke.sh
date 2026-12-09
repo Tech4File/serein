@@ -20,7 +20,7 @@ cleanup(){
 trap cleanup EXIT
 
 BACKEND_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-(cd "$BACKEND_DIR" && cargo run --quiet --manifest-path "$BACKEND_DIR/Cargo.toml") >"$TMP/server.log" 2>&1 &
+(cd "$BACKEND_DIR" && cargo run --quiet --manifest-path "$BACKEND_DIR/Cargo.toml" --bin serein-api) >"$TMP/server.log" 2>&1 &
 PID=$!
 ready=0
 for _ in $(seq 1 60); do

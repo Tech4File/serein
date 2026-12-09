@@ -14,6 +14,10 @@ test('CI invokes repository shell scripts through bash regardless of executable-
   assert.match(ci, /bash -euo pipefail -c '[\s\S]*?connectedDebugAndroidTest[\s\S]*?android-instrumented-\$\{API_LEVEL\}\.log/);
   assert.doesNotMatch(ci, /^\s+set -o pipefail$/m);
   assert.match(ci, /android-instrumented-\*\.log/);
+  assert.match(ci, /CC_aarch64_linux_android=/);
+  assert.match(ci, /CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=/);
+  assert.match(ci, /ANDROID_I_WANT_MY_TCG:\s*'yes'/);
+  assert.match(ci, /python3 scripts\/check_swift_structure\.py/);
 });
 
 test('Android instrumentation can compile the app BuildConfig version assertion under AGP 8', () => {
