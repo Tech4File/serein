@@ -50,7 +50,9 @@ PY
   esac
 fi
 
-command -v docker >/dev/null || { echo "Docker is required; reopen in the configured Serein Codespace." >&2; exit 1; }
+if [[ "$LOCAL_DATABASE" == true ]]; then
+  command -v docker >/dev/null || { echo "Docker is required for the local PostgreSQL service; reopen in the configured Serein Codespace." >&2; exit 1; }
+fi
 command -v cargo >/dev/null || { echo "Rust/Cargo is required; run .devcontainer/codespaces-setup.sh." >&2; exit 1; }
 command -v node >/dev/null || { echo "Node.js is required for the separate Web development server." >&2; exit 1; }
 command -v python3 >/dev/null || { echo "Python 3 is required for safe DB URL/origin handling." >&2; exit 1; }
@@ -73,39 +75,71 @@ if [[ "$LOCAL_DATABASE" == true ]]; then
   fi
 fi
 
+export SEREIN_WEB_PORT="${SEREIN_WEB_PORT:-5173}"
+export SEREIN_WEB_LISTEN_HOST="${SEREIN_WEB_LISTEN_HOST:-0.0.0.0}"
 if [[ -n "${CODESPACE_NAME:-}" ]]; then
-  # Ignore the generic .env.example API port and insecure-cookie defaults;
-  # Codespaces serves the two processes on forwarded ports 5173 and 5000.
   export LISTEN_ADDR="${SEREIN_CODESPACES_LISTEN_ADDR:-0.0.0.0:5000}"
   export COOKIE_SECURE="${SEREIN_CODESPACES_COOKIE_SECURE:-true}"
-  origins="http://localhost:5173,http://127.0.0.1:5173"
-  if [[ -n "${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-}" ]]; then
-    web_origin="${SEREIN_CODESPACES_WEB_ORIGIN:-https://${CODESPACE_NAME}-5173.${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN}}"
-    api_origin="${SEREIN_CODESPACES_API_ORIGIN:-https://${CODESPACE_NAME}-5000.${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN}}"
-    origins="${web_origin},${origins}"
-    export SEREIN_DEV_API_BASE="${SEREIN_DEV_API_BASE:-$api_origin}"
-  else
-    echo "GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN is missing; using localhost forwarding for the browser API origin." >&2
-    export SEREIN_DEV_API_BASE="${SEREIN_DEV_API_BASE:-http://127.0.0.1:5000}"
-  fi
-  # The same page is often reached at localhost and at 127.0.0.1; an audio call from either
-  # must present an origin the API trusts, or the ticket request is refused and the call fails
-  # at its first step for no visible reason.
-  origins="${origins},http://localhost:${SEREIN_WEB_PORT:-5173},http://127.0.0.1:${SEREIN_WEB_PORT:-5173}"
-  if [[ -n "${ALLOWED_WEB_ORIGINS:-}" ]]; then origins="${origins},${ALLOWED_WEB_ORIGINS}"; fi
-  export ALLOWED_WEB_ORIGINS="$origins"
-  export SEREIN_WEB_LISTEN_HOST="${SEREIN_WEB_LISTEN_HOST:-0.0.0.0}"
-  export SEREIN_WEB_PORT="${SEREIN_WEB_PORT:-5173}"
 else
   export LISTEN_ADDR="${LISTEN_ADDR:-0.0.0.0:5000}"
   export COOKIE_SECURE="${COOKIE_SECURE:-false}"
-  origins="http://localhost:5173,http://127.0.0.1:5173"
-  if [[ -n "${ALLOWED_WEB_ORIGINS:-}" ]]; then origins="${origins},${ALLOWED_WEB_ORIGINS}"; fi
-  export ALLOWED_WEB_ORIGINS="$origins"
-  export SEREIN_DEV_API_BASE="${SEREIN_DEV_API_BASE:-http://127.0.0.1:5000}"
-  export SEREIN_WEB_LISTEN_HOST="${SEREIN_WEB_LISTEN_HOST:-0.0.0.0}"
-  export SEREIN_WEB_PORT="${SEREIN_WEB_PORT:-5173}"
 fi
+API_PORT="${LISTEN_ADDR##*:}"
+export SEREIN_API_PORT="$API_PORT"
+origins="http://localhost:${SEREIN_WEB_PORT},http://127.0.0.1:${SEREIN_WEB_PORT}"
+if [[ -n "${CODESPACE_NAME:-}" && -n "${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-}" ]]; then
+  web_origin="${SEREIN_CODESPACES_WEB_ORIGIN:-https://${CODESPACE_NAME}-${SEREIN_WEB_PORT}.${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN}}"
+  origins="${web_origin},${origins}"
+elif [[ -n "${CODESPACE_NAME:-}" ]]; then
+  echo "WARNING: forwarded web origin cannot be derived. Set ALLOWED_WEB_ORIGINS to the exact HTTPS web origin." >&2
+fi
+if [[ -n "${ALLOWED_WEB_ORIGINS:-}" ]]; then origins="${origins},${ALLOWED_WEB_ORIGINS}"; fi
+export ALLOWED_WEB_ORIGINS="$origins"
+# Empty API base means the page's own origin, served by the fixed loopback proxy.
+export SEREIN_DEV_API_BASE="${SEREIN_DEV_API_BASE:-}"
+# Explicitly use an API-only asset root. /status and /healthz are API routes.
+API_ASSETS="$HOME/.local/share/serein-dev/api-only"
+mkdir -p "$API_ASSETS"
+printf '%s\n' '<!doctype html><title>Serein API</title><h1>Serein API service</h1><p>Open the Web port for the client. <a href="/status">API status</a> · <a href="/healthz">Health JSON</a></p>' > "$API_ASSETS/index.html"
+export SEREIN_WEB_ROOT="$API_ASSETS"
+
+# Do not accidentally accept a stale process as our own healthy API or Web server.
+python3 - "$API_PORT" "$SEREIN_WEB_PORT" <<'PYPORT'
+import socket, sys
+ports = sys.argv[1:]
+if len(set(ports)) != 2:
+    raise SystemExit('API and Web ports must be different.')
+for port in ports:
+    try:
+        n = int(port)
+        if not 1 <= n <= 65535:
+            raise ValueError()
+        with socket.socket() as sock:
+            sock.settimeout(1)
+            if sock.connect_ex(('127.0.0.1', n)) == 0:
+                raise SystemExit(f'Port {n} already has a listener; stop it before starting Serein.')
+    except ValueError:
+        raise SystemExit(f'Invalid port: {port}')
+PYPORT
+
+# Provision a random, persistent *development-only* identity, never silently replace it.
+# Recovery is discarded for this disposable environment; do not use this for production.
+if [[ -z "${SEREIN_SERVER_IDENTITY_DIR:-}" ]]; then
+  export SEREIN_SERVER_IDENTITY_DIR="$HOME/.local/share/serein-dev/server-identity"
+  if [[ ! -e "$SEREIN_SERVER_IDENTITY_DIR" ]]; then
+    mkdir -p "$(dirname "$SEREIN_SERVER_IDENTITY_DIR")"
+    echo "Creating persistent disposable development server identity (not for production)."
+    if ! cargo "+$RUST_TOOLCHAIN" run --locked --manifest-path "$ROOT/Cargo.toml" -p serein-api --bin generate_server_identity -- "$SEREIN_SERVER_IDENTITY_DIR" >/dev/null; then
+      echo "Identity provisioning failed; inspect the directory, do not delete existing identity blindly." >&2
+      exit 1
+    fi
+  fi
+fi
+if [[ ! -s "$SEREIN_SERVER_IDENTITY_DIR/identity.cert" || ! -s "$SEREIN_SERVER_IDENTITY_DIR/identity-private.key" ]]; then
+  echo "Server identity is incomplete at $SEREIN_SERVER_IDENTITY_DIR; refusing to replace it." >&2
+  exit 1
+fi
+
 export MAIL_DELIVERY="${MAIL_DELIVERY:-disabled}"
 export MAIL_FROM="${MAIL_FROM:-Serein <no-reply@example.com>}"
 export RUST_LOG="${RUST_LOG:-serein_api=info,tower_http=info}"
@@ -187,7 +221,7 @@ printf 'Starting Serein %s: Web on %s:%s; API on %s; PostgreSQL %s.\n' \
   "$(if [[ "$LOCAL_DATABASE" == true ]]; then printf 'local persistent volume'; else printf 'explicit external dev DB'; fi)"
 printf 'Call relay: %s\n' "$SEREIN_CALL_RELAY_STATE"
 printf 'Calls need the Serein native companion installed on this machine; the browser alone has no transport.\n'
-printf 'Open forwarded Web port %s. Stop with Ctrl-C; local DB persists. Do not use docker compose down -v unless intentionally erasing test data.\n' "$SEREIN_WEB_PORT"
+printf 'Open forwarded Web port %s; API port %s serves API status only. Stop with Ctrl-C; local DB persists. Do not use docker compose down -v unless intentionally erasing test data.\n' "$SEREIN_WEB_PORT" "$API_PORT"
 
 API_PID=""
 WEB_PID=""
@@ -211,7 +245,7 @@ python3 - "$API_PORT" "$API_PID" <<'PY'
 import os,sys,time,urllib.error,urllib.request
 url=f'http://127.0.0.1:{sys.argv[1]}/healthz'
 pid=int(sys.argv[2])
-for _ in range(90):
+for _ in range(600):
     try:
         with urllib.request.urlopen(url,timeout=2) as response:
             if response.status == 200:
@@ -224,7 +258,7 @@ for _ in range(90):
             print('Serein API process exited before becoming healthy.',file=sys.stderr)
             raise SystemExit(1)
         time.sleep(1)
-print('Serein API did not become healthy within 90 seconds.',file=sys.stderr)
+print('Serein API did not become healthy within 600 seconds.',file=sys.stderr)
 raise SystemExit(1)
 PY
 

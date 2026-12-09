@@ -1,4 +1,6 @@
 import json
+import http.server
+import threading
 import os
 import shutil
 import socket
@@ -124,6 +126,124 @@ class CodespacesSetupTests(unittest.TestCase):
             if process.stderr is not None:
                 process.stderr.close()
 
+    def test_same_origin_proxy_streams_api_and_reports_unavailable(self):
+        if not shutil.which("node"):
+            self.skipTest("Node is required")
+        class Api(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                payload = json.dumps({"body": body.decode(), "origin": self.headers.get("Origin"),
+                                      "cookie": self.headers.get("Cookie"), "path": self.path}).encode()
+                self.send_response(201)
+                self.send_header("Set-Cookie", "session=test; HttpOnly; Path=/")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            def log_message(self, *args):
+                pass
+        backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api)
+        thread = threading.Thread(target=backend.serve_forever, daemon=True)
+        thread.start()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            web_port = listener.getsockname()[1]
+        env = os.environ.copy()
+        env.update({"SEREIN_WEB_LISTEN_HOST": "127.0.0.1", "SEREIN_WEB_PORT": str(web_port),
+                    "SEREIN_API_PORT": str(backend.server_port), "SEREIN_DEV_API_BASE": ""})
+        process = subprocess.Popen(["node", str(ROOT / "scripts/codespaces-web-server.mjs")], env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        base = f"http://127.0.0.1:{web_port}"
+        try:
+            for attempt in range(50):
+                try:
+                    with urllib.request.urlopen(base + "/config.js", timeout=1) as response:
+                        self.assertIn('apiBase: ""', response.read().decode())
+                    break
+                except (OSError, urllib.error.URLError):
+                    if attempt == 49:
+                        self.fail("Web server did not start")
+                    time.sleep(0.1)
+            request = urllib.request.Request(base + "/.well-known/serein/server-identity?x=1", data=b'challenge',
+                        headers={"Origin": "https://example.test", "Cookie": "session=abc"}, method="POST")
+            with urllib.request.urlopen(request, timeout=2) as response:
+                self.assertEqual(response.status, 201)
+                self.assertIn("session=test", response.headers["Set-Cookie"])
+                value = json.load(response)
+                self.assertEqual(value, {"body": "challenge", "origin": "https://example.test",
+                                         "cookie": "session=abc", "path": "/.well-known/serein/server-identity?x=1"})
+            backend.shutdown()
+            backend.server_close()
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(base + "/healthz", timeout=2)
+            self.assertEqual(error.exception.code, 502)
+        finally:
+            backend.shutdown()
+            backend.server_close()
+            process.terminate()
+            process.wait(timeout=3)
+            process.stderr.close()
+
+    def test_messaging_websocket_upgrade_is_proxied_without_routing_other_paths(self):
+        if not shutil.which("node"):
+            self.skipTest("Node is required")
+        upstream = socket.socket()
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen(1)
+        upstream.settimeout(5)
+        seen = []
+        def serve():
+            try:
+                conn, _ = upstream.accept()
+                with conn:
+                    conn.settimeout(3)
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        data += conn.recv(4096)
+                    seen.append(data)
+                    conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+                    conn.sendall(b"upstream-data")
+            except OSError:
+                pass
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            web_port = listener.getsockname()[1]
+        env = os.environ.copy()
+        env.update({"SEREIN_WEB_LISTEN_HOST": "127.0.0.1", "SEREIN_WEB_PORT": str(web_port),
+                    "SEREIN_API_PORT": str(upstream.getsockname()[1]), "SEREIN_DEV_API_BASE": ""})
+        process = subprocess.Popen(["node", str(ROOT / "scripts/codespaces-web-server.mjs")], env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for attempt in range(50):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{web_port}/config.js", timeout=1):
+                        break
+                except (OSError, urllib.error.URLError):
+                    if attempt == 49:
+                        self.fail("Web server did not start")
+                    time.sleep(0.1)
+            with socket.create_connection(("127.0.0.1", web_port), timeout=3) as client:
+                client.sendall(b"GET /v1/ws?test=1 HTTP/1.1\r\nHost: example.test\r\nOrigin: https://example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+                data = b""
+                while b"upstream-data" not in data:
+                    part = client.recv(4096)
+                    if not part: break
+                    data += part
+                self.assertIn(b"101 Switching Protocols", data)
+                self.assertIn(b"upstream-data", data)
+            worker.join(timeout=3)
+            self.assertEqual(len(seen), 1)
+            self.assertIn(b"GET /v1/ws?test=1 HTTP/1.1", seen[0])
+            self.assertIn(b"origin: https://example.test", seen[0].lower())
+            with socket.create_connection(("127.0.0.1", web_port), timeout=3) as client:
+                client.sendall(b"GET /not-ws HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+                self.assertEqual(client.recv(4096), b"")
+        finally:
+            upstream.close()
+            process.terminate()
+            process.wait(timeout=3)
+
     def test_readme_development_highlight_and_stable_release_policy(self):
         readme = (ROOT / "README.md").read_text()
         banner = readme.split("\n", 3)[2]
@@ -159,7 +279,7 @@ class CodespacesSetupTests(unittest.TestCase):
         docs = (ROOT / "CODESPACES.md").read_text()
         self.assertIn("replaces Replit as the preferred", readme)
         self.assertIn("does not deploy production", readme)
-        self.assertIn("separate static server", docs)
+        self.assertIn("separate static Web development server", docs)
         self.assertIn("cannot build/sign/run the iOS app with Xcode", docs)
         self.assertIn("does not establish live QUIC/MOQT reachability", docs)
 

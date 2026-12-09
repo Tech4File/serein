@@ -1,4 +1,5 @@
 import http from 'node:http';
+import net from 'node:net';
 import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,15 +7,33 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../frontend/web');
 const host = process.env.SEREIN_WEB_LISTEN_HOST || '0.0.0.0';
 const port = Number(process.env.SEREIN_WEB_PORT || 5173);
-const apiBase = process.env.SEREIN_DEV_API_BASE || 'http://127.0.0.1:5000';
+const apiBase = process.env.SEREIN_DEV_API_BASE || '';
+const apiPort = Number(process.env.SEREIN_API_PORT || 5000);
+if (!Number.isInteger(apiPort) || apiPort < 1 || apiPort > 65535) throw new Error('SEREIN_API_PORT must be 1..65535');
 const version = (await fs.readFile(path.resolve(root, '../../VERSION'), 'utf8')).trim();
 
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('SEREIN_WEB_PORT must be 1..65535');
-const parsedApi = new URL(apiBase);
-if (!['http:', 'https:'].includes(parsedApi.protocol) || parsedApi.username || parsedApi.password || parsedApi.pathname !== '/' || parsedApi.search || parsedApi.hash) {
-  throw new Error('SEREIN_DEV_API_BASE must be an HTTP(S) origin without credentials, query, or fragment');
+let apiOrigin = '';
+if (apiBase) {
+  const parsedApi = new URL(apiBase);
+  if (!['http:', 'https:'].includes(parsedApi.protocol) || parsedApi.username || parsedApi.password || parsedApi.pathname !== '/' || parsedApi.search || parsedApi.hash) {
+    throw new Error('SEREIN_DEV_API_BASE must be an HTTP(S) origin without credentials, path, query, or fragment');
+  }
+  apiOrigin = parsedApi.origin;
 }
-const apiOrigin = parsedApi.origin;
+
+// Fixed loopback upstream only: never turn this development server into an open proxy.
+const isApiPath = pathname => pathname === '/healthz' || pathname === '/.well-known/serein/server-identity' || pathname === '/api' || pathname.startsWith('/api/') || pathname === '/v1/ws';
+function proxy(req, res) {
+  const upstream = http.request({ hostname: '127.0.0.1', port: apiPort, method: req.method, path: req.url, headers: { ...req.headers, host: `127.0.0.1:${apiPort}` } }, reply => {
+    res.writeHead(reply.statusCode || 502, reply.headers);
+    reply.pipe(res);
+  });
+  upstream.on('error', () => { if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' }); res.end('API unavailable'); });
+  req.on('aborted', () => upstream.destroy());
+  res.on('close', () => { if (!res.writableEnded) upstream.destroy(); });
+  req.pipe(upstream);
+}
 const mime = new Map([
   ['.css', 'text/css; charset=utf-8'], ['.html', 'text/html; charset=utf-8'],
   ['.js', 'text/javascript; charset=utf-8'], ['.mjs', 'text/javascript; charset=utf-8'],
@@ -31,6 +50,10 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
   res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
   res.setHeader('Cache-Control', 'no-store');
+  let rawPath;
+  try { rawPath = new URL(req.url || '/', 'http://localhost').pathname; }
+  catch { res.writeHead(400).end('Bad request'); return; }
+  if (isApiPath(rawPath)) { proxy(req, res); return; }
   if (!['GET', 'HEAD'].includes(req.method || '')) {
     res.writeHead(405, { Allow: 'GET, HEAD' }).end();
     return;
@@ -62,5 +85,26 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(port, host, () => console.log(`Serein Web development server listening on ${host}:${port}; API ${apiOrigin}`));
+// Existing messaging WebSocket only; call media remains on QUIC.
+server.on('upgrade', (req, socket, head) => {
+  let pathname;
+  try { pathname = new URL(req.url || '/', 'http://localhost').pathname; } catch { socket.destroy(); return; }
+  if (pathname !== '/v1/ws') { socket.destroy(); return; }
+  const upstream = net.connect(apiPort, '127.0.0.1');
+  upstream.on('connect', () => {
+    const headers = { ...req.headers, host: `127.0.0.1:${apiPort}` };
+    let request = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+    for (const [key, value] of Object.entries(headers)) {
+      for (const item of Array.isArray(value) ? value : [value]) if (item !== undefined) request += `${key}: ${item}\r\n`;
+    }
+    upstream.write(request + '\r\n');
+    if (head.length) upstream.write(head);
+    socket.pipe(upstream).pipe(socket);
+  });
+  upstream.on('error', () => socket.destroy());
+  socket.on('error', () => upstream.destroy());
+  socket.on('close', () => upstream.destroy());
+  upstream.on('close', () => socket.destroy());
+});
+server.listen(port, host, () => console.log(`Serein Web development server listening on ${host}:${port}; API ${apiOrigin || `same origin (loopback proxy to ${apiPort})`}`));
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => server.close(() => process.exit(0)));
