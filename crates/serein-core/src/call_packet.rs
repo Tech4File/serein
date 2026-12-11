@@ -566,8 +566,7 @@ pub unsafe extern "C" fn serein_core_call_media_objects_encode(
         let length =
             usize::from(u16::from_be_bytes([records[cursor + 8], records[cursor + 9]]));
         cursor += 10;
-        if length < PACKET_HEADER_BYTES + SCMF_HEADER_BYTES + 1
-            || length > MAX_OBJECT_BYTES
+        if !(PACKET_HEADER_BYTES + SCMF_HEADER_BYTES + 1..=MAX_OBJECT_BYTES).contains(&length)
             || cursor + length > records_len
         {
             return -1;
@@ -702,6 +701,11 @@ pub unsafe extern "C" fn serein_core_call_packet_reassembler_push(
     frame.len() as isize
 }
 
+/// Release a call packet reassembler.
+///
+/// # Safety
+/// A non-null `handle` must be a live pointer returned by
+/// `serein_core_call_packet_reassembler_new`. It must not be in use or used after this call.
 #[no_mangle]
 pub unsafe extern "C" fn serein_core_call_packet_reassembler_free(
     handle: *mut SereinCallPacketReassembler,

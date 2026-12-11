@@ -140,7 +140,9 @@ fn all_zero(value: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    fn inputs() -> ([u8; 32], [u8; 32], [u8; 16], [u8; 32], [u8; 32]) {
+    type KeyScheduleInputs = ([u8; 32], [u8; 32], [u8; 16], [u8; 32], [u8; 32]);
+
+    fn inputs() -> KeyScheduleInputs {
         ([0x11; 32], [0x22; 32], [0x33; 16], [0x44; 32], [0x55; 32])
     }
 

@@ -902,7 +902,7 @@ mod tests {
     #[test]
     fn collapses_long_padding_runs_without_exhausting_frame_limit() {
         let mut payload = vec![0x01];
-        payload.extend(std::iter::repeat(0).take(1200));
+        payload.extend(std::iter::repeat_n(0, 1200));
         assert_eq!(
             decode_frames(&payload, 2),
             Ok(vec![Frame::Ping, Frame::Padding])

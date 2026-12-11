@@ -122,14 +122,14 @@ pub fn parse_long_header(input: &[u8]) -> Result<LongHeader<'_>, PacketHeaderErr
 
     if version == 0 {
         let remaining = input.len() - cursor;
-        if remaining == 0 || remaining % 4 != 0 {
+        if remaining == 0 || !remaining.is_multiple_of(4) {
             return Err(PacketHeaderError::InvalidVersionNegotiationList);
         }
         let versions: Vec<u32> = input[cursor..]
             .chunks_exact(4)
             .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four-byte chunk")))
             .collect();
-        if versions.iter().any(|version| *version == 0) {
+        if versions.contains(&0) {
             return Err(PacketHeaderError::InvalidVersionNegotiationList);
         }
         return Ok(LongHeader::VersionNegotiation {

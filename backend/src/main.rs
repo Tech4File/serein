@@ -79,7 +79,9 @@ mod quic_tls;
 mod quic_transport;
 mod server_identity;
 
-use call_hub::{CallHub, ControlRoute, MediaMode, PushPlatform, RingPlanEntry};
+use call_hub::{
+    CallHub, ControlPayload, ControlRoute, MediaMode, PushPlatform, RingPlanEntry, RoutedMediaFrame,
+};
 use quic_client::{SEREIN_CALL_CONTROL_MOQT_TYPE, SEREIN_CALL_EVENT_MOQT_TYPE};
 use serein_core::call_control::{
     decode_add_member_body, decode_call_setup_body, CallControlError, CallControlKind,
@@ -122,6 +124,9 @@ struct AuthorizedCallTrack {
     sender_device_id: Uuid,
     media_mode: MediaMode,
 }
+
+// Device ID -> (user ID, connection ID -> session token hash).
+type QuicCallConnections = HashMap<Uuid, (Uuid, HashMap<Vec<u8>, Vec<u8>>)>;
 
 #[derive(Default)]
 struct QuicCallMediaSession {
@@ -2034,11 +2039,10 @@ fn quic_request_error(error_code: u64, reason: &str) -> serein_core::quic::moqt:
 async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
     call_hub: &CallHub,
     directory: &D,
-    user_id: Uuid,
-    device_id: Uuid,
+    (user_id, device_id): (Uuid, Uuid),
     connection_id: &[u8],
     request: quic_moq::MoqtRequest,
-    connections: &HashMap<Uuid, (Uuid, HashMap<Vec<u8>, Vec<u8>>)>,
+    connections: &QuicCallConnections,
     media_sessions: &mut HashMap<Vec<u8>, QuicCallMediaSession>,
 ) -> serein_core::quic::moqt::RequestResponse {
     use serein_core::quic::moqt::{RequestOkMessage, RequestResponse, SubscribeOkMessage};
@@ -2363,14 +2367,13 @@ fn reassemble_quic_media_fragment(
     Ok(completed)
 }
 
-async fn dispatch_quic_moqt_object<D: QuicCallMediaDirectory>(
+async fn dispatch_quic_moqt_object(
     call_hub: &CallHub,
-    _directory: &D,
     sender_user_id: Uuid,
     sender_device_id: Uuid,
     connection_id: &[u8],
     object: serein_core::quic::moqt_datagram::ObjectDatagram,
-    connections: &HashMap<Uuid, (Uuid, HashMap<Vec<u8>, Vec<u8>>)>,
+    connections: &QuicCallConnections,
     media_sessions: &mut HashMap<Vec<u8>, QuicCallMediaSession>,
 ) -> Result<bool, ()> {
     let track = *media_sessions
@@ -2451,15 +2454,15 @@ async fn dispatch_quic_moqt_object<D: QuicCallMediaDirectory>(
     };
     // `true` means queued, `false` means the hub dropped it (duplicate, too old, rate or
     // queue bound). Neither is an endpoint error, so both are success here.
-    let Ok(_) = call_hub.relay_media_frame(
-        frame.call_id,
-        track.membership_epoch,
-        frame.sender_device_id,
-        frame.recipient_device_id,
-        frame.media_mode,
-        frame.sequence,
+    let Ok(_) = call_hub.relay_media_frame(RoutedMediaFrame {
+        call_id: frame.call_id,
+        membership_epoch: track.membership_epoch,
+        sender_device_id: frame.sender_device_id,
+        recipient_device_id: frame.recipient_device_id,
+        media_mode: frame.media_mode,
+        sequence: frame.sequence,
         ciphertext,
-    ) else {
+    }) else {
         return Ok(false);
     };
     Ok(true)
@@ -3134,8 +3137,7 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
                     recipient_user_id,
                     route,
                     envelope.kind(),
-                    nonce,
-                    payload_b64,
+                    ControlPayload { nonce, payload_b64 },
                 )
                 .map_err(|_| ())?;
             if ready {
@@ -3232,7 +3234,7 @@ async fn deliver_quic_call_hub_events(
 async fn pump_quic_call_events(
     state: &AppState,
     commands: &tokio::sync::mpsc::Sender<quic_server::QuicServerCommand>,
-    connections: &mut HashMap<Uuid, (Uuid, HashMap<Vec<u8>, Vec<u8>>)>,
+    connections: &mut QuicCallConnections,
     media_sessions: &mut HashMap<Vec<u8>, QuicCallMediaSession>,
 ) -> bool {
     let snapshot = connections
@@ -3378,7 +3380,7 @@ async fn quic_auth_dispatch_loop(
 ) {
     // Bind every authenticated QUIC connection to the exact session token that
     // authorized it; a sibling session on the same device must not keep it alive.
-    let mut connections = HashMap::<Uuid, (Uuid, HashMap<Vec<u8>, Vec<u8>>)>::new();
+    let mut connections = QuicCallConnections::new();
     let mut media_sessions = HashMap::<Vec<u8>, QuicCallMediaSession>::new();
     // One read-only directory handle for the whole loop: it borrows the pool, not the state.
     let media_directory = PgCallMediaDirectory { db: &state.db, call_hub: &state.call_hub };
@@ -3466,7 +3468,7 @@ async fn quic_auth_dispatch_loop(
                     match control {
                         quic_moq::MoqtAdapterEvent::Request { stream_id, request } => {
                             let response = authorize_quic_moqt_request(
-                                &state.call_hub, &media_directory, user_id, device_id,
+                                &state.call_hub, &media_directory, (user_id, device_id),
                                 &event.connection_id, request,
                                 &connections, &mut media_sessions,
                             ).await;
@@ -3490,7 +3492,7 @@ async fn quic_auth_dispatch_loop(
                         // advanced, queue bound): media is disposable and must never cost the
                         // endpoint its control transport. Only protocol misuse is fatal.
                         if dispatch_quic_moqt_object(
-                            &state.call_hub, &media_directory, user_id, device_id,
+                            &state.call_hub, user_id, device_id,
                             &event.connection_id, object,
                             &connections, &mut media_sessions,
                         ).await.is_err() {
@@ -3531,8 +3533,10 @@ fn read_quic_pem_file(path: &str) -> Result<Zeroizing<Vec<u8>>, std::io::Error> 
     }
     Ok(bytes)
 }
+type QuicListenerConfig = (SocketAddr, Arc<rustls::ServerConfig>);
+
 fn quic_listener_config_from_env(
-) -> Result<Option<(SocketAddr, Arc<rustls::ServerConfig>)>, Box<dyn std::error::Error>> {
+) -> Result<Option<QuicListenerConfig>, Box<dyn std::error::Error>> {
     let bind = env::var("SEREIN_QUIC_LISTEN_ADDR").ok();
     let cert = env::var("SEREIN_QUIC_TLS_CERT_PEM").ok();
     let key = env::var("SEREIN_QUIC_TLS_KEY_PEM").ok();
@@ -8086,7 +8090,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, ctx: AuthContext) {
 
 #[cfg(test)]
 mod tests {
-    use super::call_hub::{CallHub, EventKind, MediaMode};
+    use super::call_hub::{CallHub, ControlPayload, EventKind, MediaMode, RoutedMediaFrame};
     use super::{
         account_unique_conflict, cooldown_seconds, http_call_control_removed,
         decode_call_create_request, deliver_quic_call_hub_events,
@@ -8132,18 +8136,16 @@ mod tests {
         key: &SigningKey,
         kind: CallControlKind,
         call_id: Uuid,
-        epoch: u64,
-        sender: Uuid,
-        recipient: Uuid,
+        route: ControlRoute,
         nonce: [u8; 32],
         body: Vec<u8>,
     ) -> Vec<u8> {
         let signing = SignedCallControl::signing_bytes(
             kind,
             *call_id.as_bytes(),
-            epoch,
-            *sender.as_bytes(),
-            *recipient.as_bytes(),
+            route.membership_epoch,
+            *route.sender_device_id.as_bytes(),
+            *route.recipient_device_id.as_bytes(),
             nonce,
             &body,
         )
@@ -8152,9 +8154,9 @@ mod tests {
         SignedCallControl::from_signed_parts(
             kind,
             *call_id.as_bytes(),
-            epoch,
-            *sender.as_bytes(),
-            *recipient.as_bytes(),
+            route.membership_epoch,
+            *route.sender_device_id.as_bytes(),
+            *route.recipient_device_id.as_bytes(),
             nonce,
             body,
             signature.to_der().as_bytes().to_vec(),
@@ -8443,6 +8445,13 @@ mod tests {
             })
     }
 
+    struct TestSetupControl<'a> {
+        key: &'a SigningKey,
+        kind: CallControlKind,
+        body: Vec<u8>,
+        nonce_byte: u8,
+    }
+
     async fn send_dispatched_setup_control(
         hub: &CallHub,
         directory: &TestCallDirectory,
@@ -8450,10 +8459,7 @@ mod tests {
         sender_user_id: Uuid,
         sender_device_id: Uuid,
         recipient_device_id: Uuid,
-        key: &SigningKey,
-        kind: CallControlKind,
-        body: Vec<u8>,
-        nonce_byte: u8,
+        control: TestSetupControl<'_>,
     ) -> Result<(), ()> {
         let (_, route) = hub
             .prejoin_control_route(
@@ -8464,14 +8470,12 @@ mod tests {
             )
             .map_err(|_| ())?;
         let wire = signed_test_call_control(
-            key,
-            kind,
+            control.key,
+            control.kind,
             call_id,
-            route.membership_epoch,
-            sender_device_id,
-            recipient_device_id,
-            [nonce_byte; 32],
-            body,
+            route,
+            [control.nonce_byte; 32],
+            control.body,
         );
         dispatch_quic_call_control_with_directory(
             hub,
@@ -8490,10 +8494,7 @@ mod tests {
         sender_user_id: Uuid,
         sender_device_id: Uuid,
         recipient_device_id: Uuid,
-        key: &SigningKey,
-        kind: CallControlKind,
-        body: Vec<u8>,
-        nonce_byte: u8,
+        control: TestSetupControl<'_>,
     ) -> Result<(), String> {
         let (_, route) = hub
             .prejoin_control_route(
@@ -8504,14 +8505,12 @@ mod tests {
             )
             .map_err(|error| format!("no prejoin route: {error:?}"))?;
         let wire = signed_test_call_control(
-            key,
-            kind,
+            control.key,
+            control.kind,
             call_id,
-            route.membership_epoch,
-            sender_device_id,
-            recipient_device_id,
-            [nonce_byte; 32],
-            body,
+            route,
+            [control.nonce_byte; 32],
+            control.body,
         );
         client.send_control(wire).await
     }
@@ -8606,9 +8605,11 @@ mod tests {
                 &caller_key,
                 CallControlKind::CreateCall,
                 call_id,
-                1,
-                caller_device,
-                invitee_device,
+                ControlRoute {
+                    membership_epoch: 1,
+                    sender_device_id: caller_device,
+                    recipient_device_id: invitee_device,
+                },
                 [0x81; 32],
                 body,
             )
@@ -8641,9 +8642,11 @@ mod tests {
             &caller_key,
             CallControlKind::EndCall,
             cancelled_call,
-            cancel_route.membership_epoch,
-            caller_device,
-            invitee_device,
+            ControlRoute {
+                membership_epoch: cancel_route.membership_epoch,
+                sender_device_id: caller_device,
+                recipient_device_id: invitee_device,
+            },
             [0x82; 32],
             vec![1],
         );
@@ -8679,9 +8682,11 @@ mod tests {
             &invitee_key,
             CallControlKind::AcceptCall,
             leaving_call,
-            1,
-            invitee_device,
-            caller_device,
+            ControlRoute {
+                membership_epoch: 1,
+                sender_device_id: invitee_device,
+                recipient_device_id: caller_device,
+            },
             [0x83; 32],
             vec![1],
         );
@@ -8703,9 +8708,11 @@ mod tests {
             &invitee_key,
             CallControlKind::LeaveCall,
             leaving_call,
-            leave_route.membership_epoch,
-            invitee_device,
-            caller_device,
+            ControlRoute {
+                membership_epoch: leave_route.membership_epoch,
+                sender_device_id: invitee_device,
+                recipient_device_id: caller_device,
+            },
             [0x84; 32],
             vec![1],
         );
@@ -8741,9 +8748,11 @@ mod tests {
             &invitee_key,
             CallControlKind::AcceptCall,
             ended_after_answer,
-            1,
-            invitee_device,
-            caller_device,
+            ControlRoute {
+                membership_epoch: 1,
+                sender_device_id: invitee_device,
+                recipient_device_id: caller_device,
+            },
             [0x85; 32],
             vec![1],
         );
@@ -8771,9 +8780,11 @@ mod tests {
             &caller_key,
             CallControlKind::EndCall,
             ended_after_answer,
-            route.membership_epoch,
-            caller_device,
-            invitee_device,
+            ControlRoute {
+                membership_epoch: route.membership_epoch,
+                sender_device_id: caller_device,
+                recipient_device_id: invitee_device,
+            },
             [0x86; 32],
             vec![1],
         );
@@ -8828,9 +8839,11 @@ mod tests {
             &key,
             CallControlKind::CreateCall,
             call_id,
-            1,
-            caller_device_id,
-            recipient_device_id,
+            ControlRoute {
+                membership_epoch: 1,
+                sender_device_id: caller_device_id,
+                recipient_device_id,
+            },
             [0x41; 32],
             create_body,
         );
@@ -8880,9 +8893,11 @@ mod tests {
             &recipient_key,
             CallControlKind::AcceptCall,
             call_id,
-            1,
-            recipient_device_id,
-            caller_device_id,
+            ControlRoute {
+                membership_epoch: 1,
+                sender_device_id: recipient_device_id,
+                recipient_device_id: caller_device_id,
+            },
             [0x51; 32],
             vec![1],
         );
@@ -8890,9 +8905,11 @@ mod tests {
             &sibling_key,
             CallControlKind::AcceptCall,
             call_id,
-            1,
-            recipient_sibling_device_id,
-            caller_device_id,
+            ControlRoute {
+                membership_epoch: 1,
+                sender_device_id: recipient_sibling_device_id,
+                recipient_device_id: caller_device_id,
+            },
             [0x52; 32],
             vec![1],
         );
@@ -9035,10 +9052,12 @@ mod tests {
             caller_user_id,
             caller_device_id,
             callee_device_id,
-            &key,
-            CallControlKind::KeyShare,
-            caller_shares,
-            61,
+            TestSetupControl {
+                key: &key,
+                kind: CallControlKind::KeyShare,
+                body: caller_shares,
+                nonce_byte: 61,
+            },
         )
         .await
         .unwrap();
@@ -9049,10 +9068,12 @@ mod tests {
             recipient_user_id,
             callee_device_id,
             caller_device_id,
-            callee_key,
-            CallControlKind::KeyShare,
-            callee_shares,
-            62,
+            TestSetupControl {
+                key: callee_key,
+                kind: CallControlKind::KeyShare,
+                body: callee_shares,
+                nonce_byte: 62,
+            },
         )
         .await
         .unwrap();
@@ -9075,10 +9096,12 @@ mod tests {
             caller_user_id,
             caller_device_id,
             callee_device_id,
-            &key,
-            CallControlKind::KeyShare,
-            caller_signature_body,
-            63,
+            TestSetupControl {
+                key: &key,
+                kind: CallControlKind::KeyShare,
+                body: caller_signature_body,
+                nonce_byte: 63,
+            },
         )
         .await
         .unwrap();
@@ -9089,10 +9112,12 @@ mod tests {
             recipient_user_id,
             callee_device_id,
             caller_device_id,
-            callee_key,
-            CallControlKind::KeyShare,
-            callee_signature_body,
-            64,
+            TestSetupControl {
+                key: callee_key,
+                kind: CallControlKind::KeyShare,
+                body: callee_signature_body,
+                nonce_byte: 64,
+            },
         )
         .await
         .unwrap();
@@ -9116,10 +9141,12 @@ mod tests {
             caller_user_id,
             caller_device_id,
             callee_device_id,
-            &key,
-            CallControlKind::KeyConfirmation,
-            caller_confirmation_body,
-            65,
+            TestSetupControl {
+                key: &key,
+                kind: CallControlKind::KeyConfirmation,
+                body: caller_confirmation_body,
+                nonce_byte: 65,
+            },
         )
         .await
         .unwrap();
@@ -9131,10 +9158,12 @@ mod tests {
             recipient_user_id,
             callee_device_id,
             caller_device_id,
-            callee_key,
-            CallControlKind::KeyConfirmation,
-            callee_confirmation_body,
-            66,
+            TestSetupControl {
+                key: callee_key,
+                kind: CallControlKind::KeyConfirmation,
+                body: callee_confirmation_body,
+                nonce_byte: 66,
+            },
         )
         .await
         .unwrap();
@@ -9329,9 +9358,11 @@ mod tests {
             &caller_key,
             CallControlKind::CreateCall,
             call_id,
-            1,
-            caller_device_id,
-            recipient_device_id,
+            ControlRoute {
+                membership_epoch: 1,
+                sender_device_id: caller_device_id,
+                recipient_device_id,
+            },
             [0x73; 32],
             create_body,
         );
@@ -9376,9 +9407,11 @@ mod tests {
             &recipient_key,
             CallControlKind::AcceptCall,
             call_id,
-            1,
-            recipient_device_id,
-            caller_device_id,
+            ControlRoute {
+                membership_epoch: 1,
+                sender_device_id: recipient_device_id,
+                recipient_device_id: caller_device_id,
+            },
             [0x74; 32],
             vec![1],
         );
@@ -9463,10 +9496,12 @@ mod tests {
             caller_user_id,
             caller_device_id,
             recipient_device_id,
-            &caller_key,
-            CallControlKind::KeyShare,
-            caller_shares.clone(),
-            81,
+            TestSetupControl {
+                key: &caller_key,
+                kind: CallControlKind::KeyShare,
+                body: caller_shares.clone(),
+                nonce_byte: 81,
+            },
         )
         .await
         .unwrap();
@@ -9488,10 +9523,12 @@ mod tests {
             recipient_user_id,
             recipient_device_id,
             caller_device_id,
-            &recipient_key,
-            CallControlKind::KeyShare,
-            recipient_shares.clone(),
-            82,
+            TestSetupControl {
+                key: &recipient_key,
+                kind: CallControlKind::KeyShare,
+                body: recipient_shares.clone(),
+                nonce_byte: 82,
+            },
         )
         .await
         .unwrap();
@@ -9526,10 +9563,12 @@ mod tests {
             caller_user_id,
             caller_device_id,
             recipient_device_id,
-            &caller_key,
-            CallControlKind::KeyShare,
-            caller_signature_body.clone(),
-            83,
+            TestSetupControl {
+                key: &caller_key,
+                kind: CallControlKind::KeyShare,
+                body: caller_signature_body.clone(),
+                nonce_byte: 83,
+            },
         )
         .await
         .unwrap();
@@ -9551,10 +9590,12 @@ mod tests {
             recipient_user_id,
             recipient_device_id,
             caller_device_id,
-            &recipient_key,
-            CallControlKind::KeyShare,
-            recipient_signature_body.clone(),
-            84,
+            TestSetupControl {
+                key: &recipient_key,
+                kind: CallControlKind::KeyShare,
+                body: recipient_signature_body.clone(),
+                nonce_byte: 84,
+            },
         )
         .await
         .unwrap();
@@ -9612,10 +9653,12 @@ mod tests {
             caller_user_id,
             caller_device_id,
             recipient_device_id,
-            &caller_key,
-            CallControlKind::KeyConfirmation,
-            caller_confirmation_body.clone(),
-            85,
+            TestSetupControl {
+                key: &caller_key,
+                kind: CallControlKind::KeyConfirmation,
+                body: caller_confirmation_body.clone(),
+                nonce_byte: 85,
+            },
         )
         .await
         .unwrap();
@@ -9638,10 +9681,12 @@ mod tests {
             recipient_user_id,
             recipient_device_id,
             caller_device_id,
-            &recipient_key,
-            CallControlKind::KeyConfirmation,
-            recipient_confirmation_body.clone(),
-            86,
+            TestSetupControl {
+                key: &recipient_key,
+                kind: CallControlKind::KeyConfirmation,
+                body: recipient_confirmation_body.clone(),
+                nonce_byte: 86,
+            },
         )
         .await
         .unwrap();
@@ -9695,10 +9740,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unroutable_media_object_is_dropped_instead_of_killing_the_control_transport() {
         let call_hub = CallHub::default();
-        let directory = TestCallMediaDirectory {
-            owners: HashMap::new(),
-            roster_authorized: true,
-        };
         let sender_user = Uuid::from_u128(0x4101);
         let sender_device = Uuid::from_u128(0x4102);
         let recipient_user = Uuid::from_u128(0x4103);
@@ -9754,7 +9795,6 @@ mod tests {
         assert_eq!(
             super::dispatch_quic_moqt_object(
                 &call_hub,
-                &directory,
                 sender_user,
                 sender_device,
                 b"sender",
@@ -9772,7 +9812,6 @@ mod tests {
         assert_eq!(
             super::dispatch_quic_moqt_object(
                 &call_hub,
-                &directory,
                 sender_user,
                 sender_device,
                 b"sender",
@@ -9791,7 +9830,6 @@ mod tests {
         };
         assert!(super::dispatch_quic_moqt_object(
             &call_hub,
-            &directory,
             sender_user,
             sender_device,
             b"sender",
@@ -9950,7 +9988,7 @@ mod tests {
                 payload,
             );
             let authorized = super::validate_quic_media_object(&object, route, sender).unwrap();
-            assert_eq!(authorized.fragmented, true);
+            assert!(authorized.fragmented);
             assert_eq!(authorized.frame.sequence, 23);
             // The relay frames each object with the public track header; a receiver strips it
             // before reassembly, so the test does the same rather than reassembling raw objects.
@@ -10060,9 +10098,11 @@ mod tests {
                 key,
                 kind,
                 call_id,
-                route.membership_epoch,
-                sender_device,
-                recipient_device,
+                ControlRoute {
+                    membership_epoch: route.membership_epoch,
+                    sender_device_id: sender_device,
+                    recipient_device_id: recipient_device,
+                },
                 nonce,
                 body,
             );
@@ -10077,8 +10117,7 @@ mod tests {
                     recipient_user,
                     route,
                     kind,
-                    nonce,
-                    URL_SAFE_NO_PAD.encode(&wire),
+                    ControlPayload { nonce, payload_b64: URL_SAFE_NO_PAD.encode(&wire) },
                 )
                 .unwrap();
             (ready, wire)
@@ -10290,15 +10329,15 @@ mod tests {
         let ciphertext = endpoint_media.encrypt(&plaintext).unwrap();
         let route = super::call_hub::parse_media_frame_route(&ciphertext).unwrap();
         assert!(hub
-            .relay_media_frame(
+            .relay_media_frame(RoutedMediaFrame {
                 call_id,
-                active.membership_epoch,
-                caller_device,
-                callee_device,
-                super::MediaMode::Video,
-                route.sequence,
-                ciphertext.clone()
-            )
+                membership_epoch: active.membership_epoch,
+                sender_device_id: caller_device,
+                recipient_device_id: callee_device,
+                media_mode: super::MediaMode::Video,
+                sequence: route.sequence,
+                ciphertext: ciphertext.clone(),
+            })
             .unwrap());
         let queued = hub.poll_media_frames(callee_device, 4).unwrap();
         assert_eq!(queued.len(), 1);
@@ -11216,16 +11255,28 @@ mod tests {
                 .expect("the pair is in setup");
             let nonce = [nonce_byte; 32];
             let wire = signed_test_call_control(
-                key, kind, call_id, route.membership_epoch, sender_device, recipient_device,
-                nonce, body,
+                key,
+                kind,
+                call_id,
+                ControlRoute {
+                    membership_epoch: route.membership_epoch,
+                    sender_device_id: sender_device,
+                    recipient_device_id: recipient_device,
+                },
+                nonce,
+                body,
             );
             assert_eq!(
                 validate_call_control_envelope(&wire, call_id, sender_device, route, public),
                 Ok(nonce)
             );
             hub.relay_verified_prejoin_control(
-                call_id, sender_user, recipient_user, route, kind, nonce,
-                URL_SAFE_NO_PAD.encode(&wire),
+                call_id,
+                sender_user,
+                recipient_user,
+                route,
+                kind,
+                ControlPayload { nonce, payload_b64: URL_SAFE_NO_PAD.encode(&wire) },
             )
             .expect("the hub relays a verified setup control")
         };
@@ -11321,7 +11372,7 @@ mod tests {
         let caller_token_for_pump = caller_token.clone();
         let recipient_token_for_pump = recipient_token.clone();
         let dispatcher = tokio::spawn(async move {
-            let mut connections = HashMap::<Uuid, (Uuid, HashMap<Vec<u8>, Vec<u8>>)>::new();
+            let mut connections = super::QuicCallConnections::new();
             let mut media_sessions = HashMap::<Vec<u8>, QuicCallMediaSession>::new();
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
             // `forward_queued_media_frames` only runs on a tick, but `select!` is
@@ -11331,7 +11382,7 @@ mod tests {
             // the pump at tick *or better* without changing the production cadence.
             async fn drain_media_frames(
                 hub: &CallHub,
-                connections: &HashMap<Uuid, (Uuid, HashMap<Vec<u8>, Vec<u8>>)>,
+                connections: &super::QuicCallConnections,
                 media_sessions: &mut HashMap<Vec<u8>, QuicCallMediaSession>,
                 commands: &tokio::sync::mpsc::Sender<quic_server::QuicServerCommand>,
             ) -> bool {
@@ -11396,7 +11447,7 @@ mod tests {
                         for control in event.moqt_events {
                             if let quic_moq::MoqtAdapterEvent::Request { stream_id, request } = control {
                                 let response = super::authorize_quic_moqt_request(
-                                    &pump_hub, &pump_directory, user_id, device_id,
+                                    &pump_hub, &pump_directory, (user_id, device_id),
                                     &event.connection_id, request, &connections, &mut media_sessions,
                                 )
                                 .await;
@@ -11409,7 +11460,7 @@ mod tests {
                         }
                         for object in event.object_datagrams {
                             let _ = super::dispatch_quic_moqt_object(
-                                &pump_hub, &pump_directory, user_id, device_id,
+                                &pump_hub, user_id, device_id,
                                 &event.connection_id, object, &connections, &mut media_sessions,
                             )
                             .await;
@@ -11436,19 +11487,19 @@ mod tests {
         let mut early_sessions = HashMap::new();
         let early_connections = HashMap::new();
         let early = super::authorize_quic_moqt_request(
-            &hub, &directory, recipient_user_id, recipient_device_id, b"early",
+            &hub, &directory, (recipient_user_id, recipient_device_id), b"early",
             subscribe_request(91, audio_track_name(call_id, epoch, caller_device_id)),
             &early_connections, &mut early_sessions,
         ).await;
         assert!(matches!(early, RequestResponse::SubscribeOk(ref ok) if ok.track_alias > 2));
         let publish_after_subscribe = super::authorize_quic_moqt_request(
-            &hub, &directory, recipient_user_id, recipient_device_id, b"early",
+            &hub, &directory, (recipient_user_id, recipient_device_id), b"early",
             publish_request(93, audio_track_name(call_id, epoch, recipient_device_id), 1),
             &early_connections, &mut early_sessions,
         ).await;
         assert!(matches!(publish_after_subscribe, RequestResponse::PublishOk(_)));
         let stranger = super::authorize_quic_moqt_request(
-            &hub, &directory, Uuid::from_u128(0xff1), Uuid::from_u128(0xff2), b"stranger",
+            &hub, &directory, (Uuid::from_u128(0xff1), Uuid::from_u128(0xff2)), b"stranger",
             subscribe_request(92, audio_track_name(call_id, epoch, caller_device_id)),
             &early_connections, &mut early_sessions,
         ).await;
@@ -11807,16 +11858,28 @@ mod tests {
                 .expect("the pair is in setup");
             let nonce = [nonce_byte; 32];
             let wire = signed_test_call_control(
-                key, kind, call_id, route.membership_epoch, sender_device, recipient_device,
-                nonce, body,
+                key,
+                kind,
+                call_id,
+                ControlRoute {
+                    membership_epoch: route.membership_epoch,
+                    sender_device_id: sender_device,
+                    recipient_device_id: recipient_device,
+                },
+                nonce,
+                body,
             );
             assert_eq!(
                 validate_call_control_envelope(&wire, call_id, sender_device, route, public),
                 Ok(nonce)
             );
             hub.relay_verified_prejoin_control(
-                call_id, sender_user, recipient_user, route, kind, nonce,
-                URL_SAFE_NO_PAD.encode(&wire),
+                call_id,
+                sender_user,
+                recipient_user,
+                route,
+                kind,
+                ControlPayload { nonce, payload_b64: URL_SAFE_NO_PAD.encode(&wire) },
             )
             .expect("the hub relays a verified setup control")
         };
@@ -11880,7 +11943,7 @@ mod tests {
         let caller_token_for_pump = caller_token.clone();
         let recipient_token_for_pump = recipient_token.clone();
         let dispatcher = tokio::spawn(async move {
-            let mut connections = HashMap::<Uuid, (Uuid, HashMap<Vec<u8>, Vec<u8>>)>::new();
+            let mut connections = super::QuicCallConnections::new();
             let mut media_sessions = HashMap::<Vec<u8>, QuicCallMediaSession>::new();
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
             loop {
@@ -11929,7 +11992,7 @@ mod tests {
                         for control in event.moqt_events {
                             if let quic_moq::MoqtAdapterEvent::Request { stream_id, request } = control {
                                 let response = super::authorize_quic_moqt_request(
-                                    &pump_hub, &pump_directory, user_id, device_id,
+                                    &pump_hub, &pump_directory, (user_id, device_id),
                                     &event.connection_id, request, &connections, &mut media_sessions,
                                 )
                                 .await;
@@ -11942,7 +12005,7 @@ mod tests {
                         }
                         for object in event.object_datagrams {
                             let _ = super::dispatch_quic_moqt_object(
-                                &pump_hub, &pump_directory, user_id, device_id,
+                                &pump_hub, user_id, device_id,
                                 &event.connection_id, object, &connections, &mut media_sessions,
                             )
                             .await;

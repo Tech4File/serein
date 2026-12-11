@@ -89,7 +89,10 @@ mod tests {
         assert_eq!(call_audio_profile_for_platforms(CALL_PLATFORM_WEB, CALL_PLATFORM_ANDROID), CALL_AUDIO_PROFILE_OPUS);
         assert_eq!(call_audio_profile_for_platforms(CALL_PLATFORM_ANDROID, CALL_PLATFORM_ANDROID), CALL_AUDIO_PROFILE_OPUS);
         // Unknown platforms never silently downgrade a call to PCM16.
-        assert_eq!(call_audio_profile_for_platforms(CALL_PLATFORM_UNKNOWN, CALL_PLATFORM_UNKNOWN), CALL_AUDIO_PROFILE_OPUS as u16);
+        assert_eq!(
+            call_audio_profile_for_platforms(CALL_PLATFORM_UNKNOWN, CALL_PLATFORM_UNKNOWN),
+            CALL_AUDIO_PROFILE_OPUS
+        );
     }
 
     #[test]
@@ -126,7 +129,7 @@ mod tests {
         assert_eq!(serein_core_call_audio_profile(CALL_PLATFORM_IOS, 200), CALL_AUDIO_PROFILE_PCM16 as i32);
         assert_eq!(serein_core_call_audio_profile(200, CALL_PLATFORM_WEB), CALL_AUDIO_PROFILE_OPUS as i32);
         assert_eq!(serein_core_call_audio_frame_bytes(CALL_AUDIO_PROFILE_PCM16), CALL_PCM16_FRAME_BYTES);
-        assert_eq!(serein_core_call_audio_frame_bytes(CALL_AUDIO_PROFILE_OPUS as u16), 0);
+        assert_eq!(serein_core_call_audio_frame_bytes(CALL_AUDIO_PROFILE_OPUS), 0);
         assert!(call_audio_profile_supported(CALL_AUDIO_PROFILE_PCM16));
         assert!(!call_audio_profile_supported(99));
     }

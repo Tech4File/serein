@@ -910,12 +910,11 @@ impl QuicHandshakeEndpoint {
             && self.tls.is_moqt_ready()
             && self.transport_parameters_match()
             && !self.handshake_done_sent
+            && self.one_rtt_local.is_some()
         {
-            if self.one_rtt_local.is_some() {
-                let frames = [Frame::HandshakeDone];
-                output.push(self.encode_frames(EncryptionLevel::OneRtt, &frames)?);
-                self.handshake_done_sent = true;
-            }
+            let frames = [Frame::HandshakeDone];
+            output.push(self.encode_frames(EncryptionLevel::OneRtt, &frames)?);
+            self.handshake_done_sent = true;
         }
         for level in [
             EncryptionLevel::Initial,

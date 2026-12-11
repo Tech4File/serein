@@ -253,6 +253,11 @@ pub struct ControlRoute {
     pub recipient_device_id: Uuid,
 }
 
+pub struct ControlPayload {
+    pub nonce: [u8; 32],
+    pub payload_b64: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ParticipantView {
     pub user_id: Uuid,
@@ -1015,7 +1020,7 @@ impl CallHub {
             .members
             .values()
             .find(|member| member.allowed_devices.contains(&device_id))?;
-        if !member.invited || !member.invite_expires.is_some_and(|deadline| now < deadline) {
+        if !member.invited || member.invite_expires.is_none_or(|deadline| now >= deadline) {
             return None;
         }
         Some(make_event(call, EventKind::Invite))
@@ -1753,9 +1758,9 @@ impl CallHub {
         recipient_user_id: Uuid,
         route: ControlRoute,
         kind: CallControlKind,
-        nonce: [u8; 32],
-        payload_b64: String,
+        payload: ControlPayload,
     ) -> Result<bool, HubError> {
+        let ControlPayload { nonce, payload_b64 } = payload;
         if !matches!(
             kind,
             CallControlKind::KeyShare | CallControlKind::KeyConfirmation
@@ -2026,8 +2031,7 @@ impl CallHub {
             sender_user_id,
             recipient_user_id,
             route,
-            nonce,
-            payload_b64,
+            ControlPayload { nonce, payload_b64 },
             JoinedControlPolicy::SignedContentDedup,
         )
     }
@@ -2072,8 +2076,7 @@ impl CallHub {
             sender_user_id,
             recipient_user_id,
             route,
-            nonce,
-            payload_b64,
+            ControlPayload { nonce, payload_b64 },
             JoinedControlPolicy::KeyframeDemand,
         )
     }
@@ -2084,10 +2087,10 @@ impl CallHub {
         sender_user_id: Uuid,
         recipient_user_id: Uuid,
         route: ControlRoute,
-        nonce: [u8; 32],
-        payload_b64: String,
+        payload: ControlPayload,
         policy: JoinedControlPolicy,
     ) -> Result<(), HubError> {
+        let ControlPayload { nonce, payload_b64 } = payload;
         let max_encoded = MAX_CALL_CONTROL_BYTES.div_ceil(3) * 4;
         if payload_b64.is_empty() || payload_b64.len() > max_encoded || !payload_b64.is_ascii() {
             return Err(HubError::InvalidInput);
@@ -2249,22 +2252,22 @@ impl CallHub {
     /// The frame is already encrypted in both endpoint-only application layers;
     /// the hub verifies only its public routing header and never opens ciphertext.
     /// Duplicate retries are idempotently dropped. Return `true` only when queued.
-    pub fn relay_media_frame(
-        &self,
-        call_id: Uuid,
-        membership_epoch: u64,
-        sender_device_id: Uuid,
-        recipient_device_id: Uuid,
-        media_mode: MediaMode,
-        sequence: u64,
-        ciphertext: Vec<u8>,
-    ) -> Result<bool, HubError> {
+    pub fn relay_media_frame(&self, frame: RoutedMediaFrame) -> Result<bool, HubError> {
+        let RoutedMediaFrame {
+            call_id,
+            membership_epoch,
+            sender_device_id,
+            recipient_device_id,
+            media_mode,
+            sequence,
+            ref ciphertext,
+        } = frame;
         if call_id.is_nil()
             || sender_device_id.is_nil()
             || recipient_device_id.is_nil()
             || sender_device_id == recipient_device_id
             || !valid_media_wire_frame(
-                &ciphertext,
+                ciphertext,
                 call_id,
                 sender_device_id,
                 recipient_device_id,
@@ -2341,15 +2344,7 @@ impl CallHub {
             .entry(recipient_device_id)
             .or_default()
             .push_back(QueuedMediaFrame {
-                frame: RoutedMediaFrame {
-                    call_id,
-                    membership_epoch,
-                    sender_device_id,
-                    recipient_device_id,
-                    media_mode,
-                    sequence,
-                    ciphertext,
-                },
+                frame,
                 queued_at: now,
             });
         state.queued_media_frames += 1;
@@ -2831,7 +2826,7 @@ fn enqueue(state: &mut State, device: Uuid, event: CallEvent) -> Result<(), HubE
         .saturating_add(event.control_payload_b64.as_ref().map_or(0, String::len));
     if state.queued_bytes.saturating_add(charge_bytes) > MAX_QUEUED_EVENT_BYTES
         || state.queued_events >= MAX_TOTAL_QUEUED_EVENTS
-        || state.events.get(&device).is_none() && state.events.len() >= MAX_EVENT_QUEUE_DEVICES
+        || !state.events.contains_key(&device) && state.events.len() >= MAX_EVENT_QUEUE_DEVICES
         || state
             .events
             .get(&device)
@@ -3252,20 +3247,19 @@ mod tests {
     fn signed_keyframe_demand(
         key: &p256::ecdsa::SigningKey,
         call: Uuid,
-        epoch: u64,
-        sender: Uuid,
-        recipient: Uuid,
+        route: ControlRoute,
         nonce: [u8; 32],
         profile: u8,
         reason: u8,
     ) -> String {
-        let body = encode_call_setup_body(&CallSetupBody::KeyframeRequest { profile, reason }).unwrap();
+        let body =
+            encode_call_setup_body(&CallSetupBody::KeyframeRequest { profile, reason }).unwrap();
         let signing = SignedCallControl::signing_bytes(
             CallControlKind::KeyframeRequest,
             *call.as_bytes(),
-            epoch,
-            *sender.as_bytes(),
-            *recipient.as_bytes(),
+            route.membership_epoch,
+            *route.sender_device_id.as_bytes(),
+            *route.recipient_device_id.as_bytes(),
             nonce,
             &body,
         )
@@ -3276,9 +3270,9 @@ mod tests {
                 SignedCallControl::from_signed_parts(
                     CallControlKind::KeyframeRequest,
                     *call.as_bytes(),
-                    epoch,
-                    *sender.as_bytes(),
-                    *recipient.as_bytes(),
+                    route.membership_epoch,
+                    *route.sender_device_id.as_bytes(),
+                    *route.recipient_device_id.as_bytes(),
                     nonce,
                     body,
                     signature.to_der().as_bytes().to_vec(),
@@ -3416,26 +3410,26 @@ mod tests {
         accept_and_setup(&hub, call, peer, peer_device);
         let frame = test_media_frame(call, caller_device, peer_device, MediaMode::Audio, 0);
         assert!(hub
-            .relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Audio,
-                0,
-                frame.clone()
-            )
+            .relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Audio,
+                sequence: 0,
+                ciphertext: frame.clone(),
+            })
             .unwrap());
         assert!(!hub
-            .relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Audio,
-                0,
-                frame.clone()
-            )
+            .relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Audio,
+                sequence: 0,
+                ciphertext: frame.clone(),
+            })
             .unwrap());
         let routed = hub.poll_media_frames(peer_device, 8).unwrap();
         assert_eq!(routed.len(), 1);
@@ -3449,39 +3443,39 @@ mod tests {
         let mut invalid = changed_header;
         invalid[9] ^= 1;
         assert_eq!(
-            hub.relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Audio,
-                1,
-                invalid
-            ),
+            hub.relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Audio,
+                sequence: 1,
+                ciphertext: invalid,
+            }),
             Err(HubError::InvalidInput)
         );
         assert_eq!(
-            hub.relay_media_frame(
-                call,
-                1,
-                caller_device,
-                peer_device,
-                MediaMode::Audio,
-                0,
-                test_media_frame(call, caller_device, peer_device, MediaMode::Audio, 0)
-            ),
+            hub.relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 1,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Audio,
+                sequence: 0,
+                ciphertext: test_media_frame(call, caller_device, peer_device, MediaMode::Audio, 0),
+            }),
             Err(HubError::InvalidState)
         );
         assert_eq!(
-            hub.relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Video,
-                0,
-                test_media_frame(call, caller_device, peer_device, MediaMode::Video, 0)
-            ),
+            hub.relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Video,
+                sequence: 0,
+                ciphertext: test_media_frame(call, caller_device, peer_device, MediaMode::Video, 0),
+            }),
             Err(HubError::InvalidState)
         );
     }
@@ -3516,53 +3510,53 @@ mod tests {
             .enumerate()
         {
             assert_eq!(
-                hub.relay_media_frame(
-                    call,
-                    2,
-                    caller_device,
-                    peer_device,
-                    MediaMode::Audio,
-                    sequence as u64,
-                    frame.clone()
-                ),
+                hub.relay_media_frame(RoutedMediaFrame {
+                    call_id: call,
+                    membership_epoch: 2,
+                    sender_device_id: caller_device,
+                    recipient_device_id: peer_device,
+                    media_mode: MediaMode::Audio,
+                    sequence: sequence as u64,
+                    ciphertext: frame.clone(),
+                }),
                 Ok(true)
             );
             assert_eq!(hub.poll_media_frames(peer_device, 1).unwrap().len(), 1);
         }
         assert_eq!(
-            hub.relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Audio,
-                MAX_MEDIA_FRAMES_PER_SENDER_SECOND as u64,
-                frames[MAX_MEDIA_FRAMES_PER_SENDER_SECOND].clone()
-            ),
+            hub.relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Audio,
+                sequence: MAX_MEDIA_FRAMES_PER_SENDER_SECOND as u64,
+                ciphertext: frames[MAX_MEDIA_FRAMES_PER_SENDER_SECOND].clone(),
+            }),
             Err(HubError::Capacity)
         );
         assert_eq!(
-            hub.relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Audio,
-                (MAX_MEDIA_FRAMES_PER_SENDER_SECOND - 1) as u64,
-                frames[MAX_MEDIA_FRAMES_PER_SENDER_SECOND - 1].clone()
-            ),
+            hub.relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Audio,
+                sequence: (MAX_MEDIA_FRAMES_PER_SENDER_SECOND - 1) as u64,
+                ciphertext: frames[MAX_MEDIA_FRAMES_PER_SENDER_SECOND - 1].clone(),
+            }),
             Ok(false)
         );
         assert_eq!(
-            hub.relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Audio,
-                0,
-                frames[0].clone()
-            ),
+            hub.relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Audio,
+                sequence: 0,
+                ciphertext: frames[0].clone(),
+            }),
             Err(HubError::InvalidInput)
         );
     }
@@ -3588,29 +3582,29 @@ mod tests {
         let old_epoch_frame =
             test_media_frame(call, caller_device, first_device, MediaMode::Video, 1);
         assert!(hub
-            .relay_media_frame(
-                call,
-                2,
-                caller_device,
-                first_device,
-                MediaMode::Video,
-                0,
-                old_epoch_frame
-            )
+            .relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: first_device,
+                media_mode: MediaMode::Video,
+                sequence: 0,
+                ciphertext: old_epoch_frame,
+            })
             .unwrap());
         accept_and_setup(&hub, call, second, second_device);
         assert!(hub.poll_media_frames(first_device, 8).unwrap().is_empty());
         let current = test_media_frame(call, caller_device, first_device, MediaMode::Video, 1);
         assert!(hub
-            .relay_media_frame(
-                call,
-                3,
-                caller_device,
-                first_device,
-                MediaMode::Video,
-                0,
-                current
-            )
+            .relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 3,
+                sender_device_id: caller_device,
+                recipient_device_id: first_device,
+                media_mode: MediaMode::Video,
+                sequence: 0,
+                ciphertext: current,
+            })
             .unwrap());
         hub.end(call, caller, caller_device).unwrap();
         assert!(hub.poll_media_frames(first_device, 8).unwrap().is_empty());
@@ -3638,29 +3632,29 @@ mod tests {
         let wrong_peer = id(399);
         let forged = test_media_frame(call, caller_device, wrong_peer, MediaMode::Video, 0);
         assert_eq!(
-            hub.relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Video,
-                0,
-                forged
-            ),
+            hub.relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Video,
+                sequence: 0,
+                ciphertext: forged,
+            }),
             Err(HubError::InvalidInput)
         );
         let wrong_recipient = id(398);
         let misrouted = test_media_frame(call, caller_device, wrong_recipient, MediaMode::Video, 0);
         assert_eq!(
-            hub.relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Video,
-                0,
-                misrouted
-            ),
+            hub.relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Video,
+                sequence: 0,
+                ciphertext: misrouted,
+            }),
             Err(HubError::InvalidInput)
         );
 
@@ -3673,15 +3667,15 @@ mod tests {
             MAX_MEDIA_FRAMES_PER_DEVICE + 1,
         );
         for (sequence, frame) in frames.iter().enumerate() {
-            let result = hub.relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Video,
-                sequence as u64,
-                frame.clone(),
-            );
+            let result = hub.relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Video,
+                sequence: sequence as u64,
+                ciphertext: frame.clone(),
+            });
             if sequence < MAX_MEDIA_FRAMES_PER_DEVICE {
                 assert_eq!(result, Ok(true));
             } else {
@@ -3693,15 +3687,15 @@ mod tests {
         // a stale-frame retry mechanism.
         assert_eq!(hub.poll_media_frames(peer_device, 1).unwrap().len(), 1);
         assert_eq!(
-            hub.relay_media_frame(
-                call,
-                2,
-                caller_device,
-                peer_device,
-                MediaMode::Video,
-                MAX_MEDIA_FRAMES_PER_DEVICE as u64,
-                frames[MAX_MEDIA_FRAMES_PER_DEVICE].clone(),
-            ),
+            hub.relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Video,
+                sequence: MAX_MEDIA_FRAMES_PER_DEVICE as u64,
+                ciphertext: frames[MAX_MEDIA_FRAMES_PER_DEVICE].clone(),
+            }),
             Ok(true)
         );
         {
@@ -4438,9 +4432,11 @@ mod tests {
         let request = signed_keyframe_demand(
             &key,
             call,
-            route.membership_epoch,
-            caller_device,
-            peer_device,
+            ControlRoute {
+                membership_epoch: route.membership_epoch,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+            },
             [21; 32],
             1,
             KEYFRAME_REASON_AFTER_FAILURE,
@@ -4485,9 +4481,11 @@ mod tests {
             let request = signed_keyframe_demand(
                 &key,
                 call,
-                route.membership_epoch,
-                caller_device,
-                peer_device,
+                ControlRoute {
+                    membership_epoch: route.membership_epoch,
+                    sender_device_id: caller_device,
+                    recipient_device_id: peer_device,
+                },
                 [nonce; 32],
                 1,
                 KEYFRAME_REASON_AFTER_FAILURE,
@@ -4509,9 +4507,11 @@ mod tests {
         let replay = signed_keyframe_demand(
             &key,
             call,
-            route.membership_epoch,
-            caller_device,
-            peer_device,
+            ControlRoute {
+                membership_epoch: route.membership_epoch,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+            },
             [3; 32],
             1,
             KEYFRAME_REASON_AFTER_FAILURE,
@@ -4524,9 +4524,11 @@ mod tests {
         let refresh = signed_keyframe_demand(
             &key,
             call,
-            route.membership_epoch,
-            caller_device,
-            peer_device,
+            ControlRoute {
+                membership_epoch: route.membership_epoch,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+            },
             [9; 32],
             1,
             KEYFRAME_REASON_PERIODIC_REFRESH,
@@ -4562,9 +4564,11 @@ mod tests {
             let request = signed_keyframe_demand(
                 &key,
                 call,
-                route.membership_epoch,
-                caller_device,
-                peer_device,
+                ControlRoute {
+                    membership_epoch: route.membership_epoch,
+                    sender_device_id: caller_device,
+                    recipient_device_id: peer_device,
+                },
                 [nonce; 32],
                 1,
                 KEYFRAME_REASON_FIRST_FRAME,
@@ -4575,9 +4579,11 @@ mod tests {
         let over = signed_keyframe_demand(
             &key,
             call,
-            route.membership_epoch,
-            caller_device,
-            peer_device,
+            ControlRoute {
+                membership_epoch: route.membership_epoch,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+            },
             [99; 32],
             1,
             KEYFRAME_REASON_FIRST_FRAME,
@@ -4708,8 +4714,7 @@ mod tests {
                 peer,
                 route,
                 CallControlKind::KeyframeRequest,
-                [41; 32],
-                payload,
+                ControlPayload { nonce: [41; 32], payload_b64: payload },
             ),
             Err(HubError::InvalidInput)
         );
@@ -4720,9 +4725,7 @@ mod tests {
     fn signed_rejoin_proof(
         key: &p256::ecdsa::SigningKey,
         call: Uuid,
-        epoch: u64,
-        sender: Uuid,
-        recipient: Uuid,
+        route: ControlRoute,
         envelope_nonce: [u8; 32],
         proof_nonce: [u8; 32],
         tag: [u8; 32],
@@ -4736,9 +4739,9 @@ mod tests {
         let signing_bytes = SignedCallControl::signing_bytes(
             CallControlKind::RejoinProof,
             *call.as_bytes(),
-            epoch,
-            *sender.as_bytes(),
-            *recipient.as_bytes(),
+            route.membership_epoch,
+            *route.sender_device_id.as_bytes(),
+            *route.recipient_device_id.as_bytes(),
             envelope_nonce,
             &body,
         )
@@ -4747,9 +4750,9 @@ mod tests {
         let envelope = SignedCallControl::from_signed_parts(
             CallControlKind::RejoinProof,
             *call.as_bytes(),
-            epoch,
-            *sender.as_bytes(),
-            *recipient.as_bytes(),
+            route.membership_epoch,
+            *route.sender_device_id.as_bytes(),
+            *route.recipient_device_id.as_bytes(),
             envelope_nonce,
             body,
             signature.to_der().as_bytes().to_vec(),
@@ -4792,9 +4795,11 @@ mod tests {
         let payload = signed_rejoin_proof(
             &key,
             call,
-            1,
-            caller_device,
-            peer_device,
+            ControlRoute {
+                membership_epoch: 1,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+            },
             [1; 32],
             [2; 32],
             [3; 32],
@@ -4823,9 +4828,11 @@ mod tests {
         let payload = signed_rejoin_proof(
             &key,
             call,
-            epoch,
-            caller_device,
-            peer_device,
+            ControlRoute {
+                membership_epoch: epoch,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+            },
             [4; 32],
             [5; 32],
             [6; 32],
@@ -4866,9 +4873,11 @@ mod tests {
         let changed = signed_rejoin_proof(
             &key,
             call,
-            epoch,
-            caller_device,
-            peer_device,
+            ControlRoute {
+                membership_epoch: epoch,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+            },
             [4; 32],
             [7; 32],
             [8; 32],
@@ -4880,9 +4889,11 @@ mod tests {
         let stale = signed_rejoin_proof(
             &key,
             call,
-            1,
-            caller_device,
-            peer_device,
+            ControlRoute {
+                membership_epoch: 1,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+            },
             [9; 32],
             [10; 32],
             [11; 32],
@@ -5304,8 +5315,10 @@ mod tests {
                 callee,
                 caller_to_callee,
                 CallControlKind::KeyConfirmation,
-                [1; 32],
-                payload(caller_to_callee, [1; 32], confirmation(1)),
+                ControlPayload {
+                    nonce: [1; 32],
+                    payload_b64: payload(caller_to_callee, [1; 32], confirmation(1)),
+                },
             ),
             Err(HubError::InvalidState),
             "confirmation cannot precede both directional transcript signatures",
@@ -5317,8 +5330,10 @@ mod tests {
                 callee,
                 caller_to_callee,
                 CallControlKind::KeyShare,
-                [2; 32],
-                payload(caller_to_callee, [2; 32], public_share(2)),
+                ControlPayload {
+                    nonce: [2; 32],
+                    payload_b64: payload(caller_to_callee, [2; 32], public_share(2)),
+                },
             )
             .unwrap());
         assert!(
@@ -5328,8 +5343,10 @@ mod tests {
                 callee,
                 caller_to_callee,
                 CallControlKind::KeyShare,
-                [2; 32],
-                payload(caller_to_callee, [2; 32], public_share(2)),
+                ControlPayload {
+                    nonce: [2; 32],
+                    payload_b64: payload(caller_to_callee, [2; 32], public_share(2)),
+                },
             )
             .unwrap(),
             "an exact signed retry is idempotent"
@@ -5341,8 +5358,10 @@ mod tests {
                 callee,
                 caller_to_callee,
                 CallControlKind::KeyShare,
-                [2; 32],
-                payload(caller_to_callee, [2; 32], public_share(99)),
+                ControlPayload {
+                    nonce: [2; 32],
+                    payload_b64: payload(caller_to_callee, [2; 32], public_share(99)),
+                },
             ),
             Err(HubError::InvalidInput),
             "a reused nonce cannot carry a changed payload",
@@ -5354,8 +5373,10 @@ mod tests {
                 caller,
                 callee_to_caller,
                 CallControlKind::KeyShare,
-                [3; 32],
-                payload(callee_to_caller, [3; 32], public_share(3)),
+                ControlPayload {
+                    nonce: [3; 32],
+                    payload_b64: payload(callee_to_caller, [3; 32], public_share(3)),
+                },
             )
             .unwrap());
         assert!(!hub
@@ -5365,8 +5386,10 @@ mod tests {
                 callee,
                 caller_to_callee,
                 CallControlKind::KeyShare,
-                [4; 32],
-                payload(caller_to_callee, [4; 32], transcript_signature(42)),
+                ControlPayload {
+                    nonce: [4; 32],
+                    payload_b64: payload(caller_to_callee, [4; 32], transcript_signature(42)),
+                },
             )
             .unwrap());
         assert_eq!(
@@ -5376,8 +5399,10 @@ mod tests {
                 caller,
                 callee_to_caller,
                 CallControlKind::KeyShare,
-                [5; 32],
-                payload(callee_to_caller, [5; 32], transcript_signature(43)),
+                ControlPayload {
+                    nonce: [5; 32],
+                    payload_b64: payload(callee_to_caller, [5; 32], transcript_signature(43)),
+                },
             ),
             Err(HubError::InvalidState),
             "both endpoints must sign the same canonical transcript hash",
@@ -5389,8 +5414,10 @@ mod tests {
                 caller,
                 callee_to_caller,
                 CallControlKind::KeyShare,
-                [6; 32],
-                payload(callee_to_caller, [6; 32], transcript_signature(42)),
+                ControlPayload {
+                    nonce: [6; 32],
+                    payload_b64: payload(callee_to_caller, [6; 32], transcript_signature(42)),
+                },
             )
             .unwrap());
         assert!(!hub
@@ -5400,8 +5427,10 @@ mod tests {
                 callee,
                 caller_to_callee,
                 CallControlKind::KeyConfirmation,
-                [7; 32],
-                payload(caller_to_callee, [7; 32], confirmation(7)),
+                ControlPayload {
+                    nonce: [7; 32],
+                    payload_b64: payload(caller_to_callee, [7; 32], confirmation(7)),
+                },
             )
             .unwrap());
         assert!(hub
@@ -5411,8 +5440,10 @@ mod tests {
                 caller,
                 callee_to_caller,
                 CallControlKind::KeyConfirmation,
-                [8; 32],
-                payload(callee_to_caller, [8; 32], confirmation(8)),
+                ControlPayload {
+                    nonce: [8; 32],
+                    payload_b64: payload(callee_to_caller, [8; 32], confirmation(8)),
+                },
             )
             .unwrap());
         hub.complete_authenticated_setup(call, callee, callee_device)

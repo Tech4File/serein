@@ -298,6 +298,180 @@ impl MediaReadiness {
     }
 }
 
+/// Opaque handle for one readiness attempt. It holds public profile data, two
+/// nonces and status flags — never media keys or plaintext.
+pub struct SereinMediaReadiness(MediaReadiness);
+
+fn status_flag(result: Result<(), MediaReadinessError>) -> i32 {
+    match result {
+        Ok(()) => 1,
+        Err(MediaReadinessError::InvalidInput) => -1,
+        Err(MediaReadinessError::ProfileMismatch) => -2,
+        Err(MediaReadinessError::OutOfOrder) => -3,
+        Err(MediaReadinessError::DuplicateMessage) => -4,
+        Err(MediaReadinessError::PeerNonceMismatch) => -5,
+        Err(MediaReadinessError::NotReady) => -6,
+        Err(MediaReadinessError::Failed) => -7,
+    }
+}
+
+/// Create a readiness attempt for the profile this endpoint runs.
+/// # Safety
+/// `nonce_ptr` must point at 32 readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_media_readiness_new(
+    profile: u8,
+    sample_rate: u32,
+    frame_bytes: u16,
+    nonce_ptr: *const u8,
+) -> *mut SereinMediaReadiness {
+    if nonce_ptr.is_null() {
+        return core::ptr::null_mut();
+    }
+    let nonce: [u8; 32] = match (unsafe { core::slice::from_raw_parts(nonce_ptr, 32) }).try_into() {
+        Ok(nonce) => nonce,
+        Err(_) => return core::ptr::null_mut(),
+    };
+    match MediaReadiness::new(profile, sample_rate, frame_bytes, nonce) {
+        Ok(readiness) => Box::into_raw(Box::new(SereinMediaReadiness(readiness))),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Release a readiness attempt.
+/// # Safety
+/// `handle` must come from `serein_core_media_readiness_new` and not be reused.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_media_readiness_free(handle: *mut SereinMediaReadiness) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// Write an encoded setup body, but keep the *reason* a body could not be produced:
+/// a binding must be able to tell "not ready yet" from "the call has failed".
+fn write_body(
+    body: Result<CallSetupBody, MediaReadinessError>,
+    output: *mut u8,
+    capacity: usize,
+) -> isize {
+    let body = match body {
+        Ok(body) => body,
+        Err(error) => return isize::from(status_flag(Err(error)) as i16),
+    };
+    let Ok(encoded) = crate::call_control::encode_call_setup_body(&body) else {
+        return -1;
+    };
+    crate::call_control::copy_ffi_output(&encoded, output, capacity)
+}
+
+/// Write the declaration body (version, phase, payload) to send. Returns its
+/// length, 0 when the buffer is too small, or a negative status.
+/// # Safety
+/// `handle` must be live and `output` valid for `capacity` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_media_readiness_declare_body(
+    handle: *const SereinMediaReadiness,
+    output: *mut u8,
+    capacity: usize,
+) -> isize {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    write_body(handle.0.declare_body(), output, capacity)
+}
+
+/// Record local media evidence: `encoder_started` and `decoder_ready` are 0/1.
+/// # Safety
+/// `handle` must be live and uniquely borrowed.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_media_readiness_local_ready(
+    handle: *mut SereinMediaReadiness,
+    encoder_started: u8,
+    decoder_ready: u8,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    handle
+        .0
+        .note_local_ready(encoder_started == 1, decoder_ready == 1);
+    1
+}
+
+/// Accept a peer declare or proof payload (the body *without* the two-byte
+/// version/phase header is not accepted: pass `phase` and the payload exactly as
+/// `serein_core_call_setup_body_decode` returns them).
+/// # Safety
+/// `handle` must be live and `payload` valid for `payload_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_media_readiness_accept(
+    handle: *mut SereinMediaReadiness,
+    phase: u8,
+    payload: *const u8,
+    payload_len: usize,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    if payload.is_null() || payload_len == 0 || payload_len > 200 {
+        return -1;
+    }
+    let payload = unsafe { core::slice::from_raw_parts(payload, payload_len) };
+    match CallSetupBody::decode(CallControlKind::MediaReady, phase, payload) {
+        Ok(body) => status_flag(handle.0.on_body(&body)),
+        Err(_) => -1,
+    }
+}
+
+/// Write the proof body to send once `note_local_ready(true, true)` and at least one
+/// decoded inbound frame are true. Returns its length, 0 when the buffer is too
+/// small, or a negative status.
+/// # Safety
+/// `handle` must be live and uniquely borrowed; `output` valid for `capacity` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_media_readiness_proof_body(
+    handle: *mut SereinMediaReadiness,
+    decoded_frames: u32,
+    output: *mut u8,
+    capacity: usize,
+) -> isize {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    write_body(handle.0.proof_body(decoded_frames), output, capacity)
+}
+
+/// Status bits: 1 local ready, 2 peer proven, 4 mutual ready. Negative on a null
+/// handle.
+/// # Safety
+/// `handle` must reference a live readiness attempt.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_media_readiness_status(
+    handle: *const SereinMediaReadiness,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    i32::from(handle.0.status())
+}
+
+/// The declaration nonce, so a binding can log or compare it. Returns 32, 0 when
+/// the buffer is too small, or -1 on a null handle.
+/// # Safety
+/// `handle` must be live and `output` valid for `capacity` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_media_readiness_nonce(
+    handle: *const SereinMediaReadiness,
+    output: *mut u8,
+    capacity: usize,
+) -> isize {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    crate::call_control::copy_ffi_output(&handle.0.nonce(), output, capacity)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,178 +693,4 @@ mod tests {
             serein_core_media_readiness_free(core::ptr::null_mut());
         }
     }
-}
-
-/// Opaque handle for one readiness attempt. It holds public profile data, two
-/// nonces and status flags — never media keys or plaintext.
-pub struct SereinMediaReadiness(MediaReadiness);
-
-fn status_flag(result: Result<(), MediaReadinessError>) -> i32 {
-    match result {
-        Ok(()) => 1,
-        Err(MediaReadinessError::InvalidInput) => -1,
-        Err(MediaReadinessError::ProfileMismatch) => -2,
-        Err(MediaReadinessError::OutOfOrder) => -3,
-        Err(MediaReadinessError::DuplicateMessage) => -4,
-        Err(MediaReadinessError::PeerNonceMismatch) => -5,
-        Err(MediaReadinessError::NotReady) => -6,
-        Err(MediaReadinessError::Failed) => -7,
-    }
-}
-
-/// Create a readiness attempt for the profile this endpoint runs.
-/// # Safety
-/// `nonce_ptr` must point at 32 readable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_media_readiness_new(
-    profile: u8,
-    sample_rate: u32,
-    frame_bytes: u16,
-    nonce_ptr: *const u8,
-) -> *mut SereinMediaReadiness {
-    if nonce_ptr.is_null() {
-        return core::ptr::null_mut();
-    }
-    let nonce: [u8; 32] = match (unsafe { core::slice::from_raw_parts(nonce_ptr, 32) }).try_into() {
-        Ok(nonce) => nonce,
-        Err(_) => return core::ptr::null_mut(),
-    };
-    match MediaReadiness::new(profile, sample_rate, frame_bytes, nonce) {
-        Ok(readiness) => Box::into_raw(Box::new(SereinMediaReadiness(readiness))),
-        Err(_) => core::ptr::null_mut(),
-    }
-}
-
-/// Release a readiness attempt.
-/// # Safety
-/// `handle` must come from `serein_core_media_readiness_new` and not be reused.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_media_readiness_free(handle: *mut SereinMediaReadiness) {
-    if !handle.is_null() {
-        drop(unsafe { Box::from_raw(handle) });
-    }
-}
-
-/// Write an encoded setup body, but keep the *reason* a body could not be produced:
-/// a binding must be able to tell "not ready yet" from "the call has failed".
-fn write_body(
-    body: Result<CallSetupBody, MediaReadinessError>,
-    output: *mut u8,
-    capacity: usize,
-) -> isize {
-    let body = match body {
-        Ok(body) => body,
-        Err(error) => return isize::from(status_flag(Err(error)) as i16),
-    };
-    let Ok(encoded) = crate::call_control::encode_call_setup_body(&body) else {
-        return -1;
-    };
-    crate::call_control::copy_ffi_output(&encoded, output, capacity)
-}
-
-/// Write the declaration body (version, phase, payload) to send. Returns its
-/// length, 0 when the buffer is too small, or a negative status.
-/// # Safety
-/// `handle` must be live and `output` valid for `capacity` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_media_readiness_declare_body(
-    handle: *const SereinMediaReadiness,
-    output: *mut u8,
-    capacity: usize,
-) -> isize {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return -1;
-    };
-    write_body(handle.0.declare_body(), output, capacity)
-}
-
-/// Record local media evidence: `encoder_started` and `decoder_ready` are 0/1.
-/// # Safety
-/// `handle` must be live and uniquely borrowed.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_media_readiness_local_ready(
-    handle: *mut SereinMediaReadiness,
-    encoder_started: u8,
-    decoder_ready: u8,
-) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
-    handle
-        .0
-        .note_local_ready(encoder_started == 1, decoder_ready == 1);
-    1
-}
-
-/// Accept a peer declare or proof payload (the body *without* the two-byte
-/// version/phase header is not accepted: pass `phase` and the payload exactly as
-/// `serein_core_call_setup_body_decode` returns them).
-/// # Safety
-/// `handle` must be live and `payload` valid for `payload_len` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_media_readiness_accept(
-    handle: *mut SereinMediaReadiness,
-    phase: u8,
-    payload: *const u8,
-    payload_len: usize,
-) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
-    if payload.is_null() || payload_len == 0 || payload_len > 200 {
-        return -1;
-    }
-    let payload = unsafe { core::slice::from_raw_parts(payload, payload_len) };
-    match CallSetupBody::decode(CallControlKind::MediaReady, phase, payload) {
-        Ok(body) => status_flag(handle.0.on_body(&body)),
-        Err(_) => -1,
-    }
-}
-
-/// Write the proof body to send once `note_local_ready(true, true)` and at least one
-/// decoded inbound frame are true. Returns its length, 0 when the buffer is too
-/// small, or a negative status.
-/// # Safety
-/// `handle` must be live and uniquely borrowed; `output` valid for `capacity` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_media_readiness_proof_body(
-    handle: *mut SereinMediaReadiness,
-    decoded_frames: u32,
-    output: *mut u8,
-    capacity: usize,
-) -> isize {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
-    write_body(handle.0.proof_body(decoded_frames), output, capacity)
-}
-
-/// Status bits: 1 local ready, 2 peer proven, 4 mutual ready. Negative on a null
-/// handle.
-/// # Safety
-/// `handle` must reference a live readiness attempt.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_media_readiness_status(
-    handle: *const SereinMediaReadiness,
-) -> i32 {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return -1;
-    };
-    i32::from(handle.0.status())
-}
-
-/// The declaration nonce, so a binding can log or compare it. Returns 32, 0 when
-/// the buffer is too small, or -1 on a null handle.
-/// # Safety
-/// `handle` must be live and `output` valid for `capacity` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_media_readiness_nonce(
-    handle: *const SereinMediaReadiness,
-    output: *mut u8,
-    capacity: usize,
-) -> isize {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return -1;
-    };
-    crate::call_control::copy_ffi_output(&handle.0.nonce(), output, capacity)
 }

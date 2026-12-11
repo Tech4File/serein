@@ -364,15 +364,12 @@ mod tests {
             RingDecision::Push,
             "a live browser worker is exactly what a wake-up is for",
         );
-        for wake_support in [WakeSupport::None] {
-            let mut facts = ready();
-            facts.wake_support = wake_support;
-            assert_eq!(
-                ring_decision(&facts),
-                RingDecision::Suppress(RingSuppression::CannotWake),
-                "wake support {wake_support:?} must not be pushed"
-            );
-        }
+        let wake_support = WakeSupport::None;
+        assert_eq!(
+            ring_decision(&RingFacts { wake_support, ..ready() }),
+            RingDecision::Suppress(RingSuppression::CannotWake),
+            "wake support {wake_support:?} must not be pushed"
+        );
     }
 
     #[test]

@@ -194,7 +194,7 @@ pub fn seal_epoch_secrets(
     let mut envelope = Vec::with_capacity(SEALED_ENVELOPE_BYTES);
     envelope.push(SEALED_ENVELOPE_VERSION);
     envelope.extend_from_slice(&epoch.to_be_bytes());
-    let layers: [(u8, &Zeroizing<[u8; EPOCH_SECRET_BYTES]>, &[u8; EPOCH_SECRET_BYTES]); 2] = [
+    let layers = [
         (1, &ephemeral1, secrets.layer1()),
         (2, &ephemeral2, secrets.layer2()),
     ];

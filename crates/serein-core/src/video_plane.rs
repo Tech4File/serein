@@ -283,6 +283,181 @@ pub fn receive(state: &mut VideoReceiveState, frame: &[u8]) -> Result<bool, Vide
 pub const VIDEO_STATUS_SYNCHRONIZED: u8 = 1;
 pub const VIDEO_STATUS_WANTS_KEYFRAME: u8 = 2;
 
+/// Opaque receiver handle for bindings. Holds only counters and flags: no pixels, no
+/// keys, no reference to a decoder.
+pub struct SereinVideoReceive(VideoReceiveState);
+
+fn plane_status(result: Result<bool, VideoPlaneError>) -> i32 {
+    match result {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(VideoPlaneError::InvalidHeader)
+        | Err(VideoPlaneError::InvalidLength)
+        | Err(VideoPlaneError::KeyframeTooLarge) => -1,
+        Err(VideoPlaneError::UnknownProfile) => -2,
+        Err(VideoPlaneError::AwaitingKeyframe) => -3,
+        Err(VideoPlaneError::NeedsKeyframe) => -4,
+        Err(VideoPlaneError::KeyframeOverdue) => -5,
+    }
+}
+
+/// Create a receiver for `profile`. Returns null for an unknown profile.
+#[no_mangle]
+pub extern "C" fn serein_core_video_receive_new(profile: u8) -> *mut SereinVideoReceive {
+    match VideoProfile::from_wire(profile) {
+        Some(profile) => Box::into_raw(Box::new(SereinVideoReceive(VideoReceiveState::new(profile)))),
+        None => core::ptr::null_mut(),
+    }
+}
+
+/// # Safety
+/// `handle` must come from `serein_core_video_receive_new` and not be reused.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_video_receive_free(handle: *mut SereinVideoReceive) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// Encode a frame header plus payload. Returns the encoded length, 0 when the output
+/// buffer is too small, or a negative error.
+/// # Safety
+/// `payload` must be readable for `payload_len` bytes and `output` writable for
+/// `capacity` bytes; the two must not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_video_frame_encode(
+    profile: u8,
+    keyframe: u8,
+    payload: *const u8,
+    payload_len: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> isize {
+    if payload.is_null() || output.is_null() || payload_len == 0 {
+        return -1;
+    }
+    let Some(profile) = VideoProfile::from_wire(profile) else {
+        return -2;
+    };
+    let payload = unsafe { core::slice::from_raw_parts(payload, payload_len) };
+    match encode_video_frame(profile, keyframe != 0, payload) {
+        Ok(encoded) => crate::call_control::copy_ffi_output(&encoded, output, capacity),
+        Err(VideoPlaneError::UnknownProfile) => -2,
+        Err(VideoPlaneError::KeyframeTooLarge) => -6,
+        Err(_) => -1,
+    }
+}
+
+/// Decode a frame and feed it to `handle`. Both out-parameters receive the payload
+/// length and the keyframe flag; the payload is copied into `output` when it fits.
+/// Returns 1 accepted, 0 dropped (awaiting a keyframe), a negative error, or
+/// `-(payload_len)` style 0 when the buffer is too small (see `payload_len_out`).
+/// # Safety
+/// `handle` must be live; `frame` readable for `frame_len`; the out pointers valid.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_video_receive_accept(
+    handle: *mut SereinVideoReceive,
+    frame: *const u8,
+    frame_len: usize,
+    payload_len_out: *mut usize,
+    keyframe_out: *mut u8,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    if handle.is_null() || frame.is_null() || payload_len_out.is_null() || keyframe_out.is_null() {
+        return -1;
+    }
+    let handle = unsafe { &mut *handle };
+    let frame = unsafe { core::slice::from_raw_parts(frame, frame_len) };
+    let decoded = match decode_video_frame(frame) {
+        Ok(decoded) => decoded,
+        Err(error) => return plane_status(Err(error)),
+    };
+    unsafe {
+        *payload_len_out = decoded.payload.len();
+        *keyframe_out = u8::from(decoded.keyframe);
+    }
+    if !output.is_null() && decoded.payload.len() <= capacity {
+        unsafe {
+            core::ptr::copy_nonoverlapping(decoded.payload.as_ptr(), output, decoded.payload.len());
+        }
+    }
+    plane_status(handle.0.accept(&decoded))
+}
+
+/// Report a decoder failure so the receiver demands a fresh keyframe.
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_video_receive_note_failure(handle: *mut SereinVideoReceive) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    unsafe { &mut *handle }.0.note_decode_failure();
+    1
+}
+
+/// Status bits: 1 synchronized, 2 wants a keyframe now.
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_video_receive_status(handle: *const SereinVideoReceive) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let state = unsafe { &*handle }.0;
+    let mut status = 0_i32;
+    if state.synchronized() {
+        status |= i32::from(VIDEO_STATUS_SYNCHRONIZED);
+    }
+    if state.demand() != KeyframeDemand::None {
+        status |= i32::from(VIDEO_STATUS_WANTS_KEYFRAME);
+    }
+    status
+}
+
+/// Why the receiver wants a keyframe, as a wire code: `0` none, `1` first keyframe,
+/// `2` after a decode failure, `3` periodic refresh. `-1` for a null handle.
+///
+/// A sender needs the *reason*, not just the fact: a first keyframe is expected at call
+/// start, a post-failure keyframe is urgent, and a periodic refresh can wait for the next
+/// natural keyframe opportunity. Collapsing them into one "wants keyframe" bit loses that.
+/// # Safety
+/// `handle` must be live or null.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_video_receive_demand(handle: *const SereinVideoReceive) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let state = unsafe { &*handle }.0;
+    match state.demand() {
+        KeyframeDemand::None => 0,
+        KeyframeDemand::FirstKeyframe => 1,
+        KeyframeDemand::AfterFailure => 2,
+        KeyframeDemand::PeriodicRefresh => 3,
+    }
+}
+
+/// Counters: accepted, refused, keyframes. Writes three values; returns 1 on success.
+/// # Safety
+/// `handle` must be live and `out` valid for three `u64`s.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_video_receive_counters(
+    handle: *const SereinVideoReceive,
+    out: *mut u64,
+) -> i32 {
+    if handle.is_null() || out.is_null() {
+        return -1;
+    }
+    let state = unsafe { &*handle }.0;
+    unsafe {
+        *out = state.accepted();
+        *out.add(1) = state.refused();
+        *out.add(2) = state.keyframes();
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,179 +644,4 @@ mod tests {
         assert_eq!(crate::call_media::MediaKind::Video as u8, 2);
         assert_eq!(crate::call_media::MediaKind::Audio as u8, 1);
     }
-}
-
-/// Opaque receiver handle for bindings. Holds only counters and flags: no pixels, no
-/// keys, no reference to a decoder.
-pub struct SereinVideoReceive(VideoReceiveState);
-
-fn plane_status(result: Result<bool, VideoPlaneError>) -> i32 {
-    match result {
-        Ok(true) => 1,
-        Ok(false) => 0,
-        Err(VideoPlaneError::InvalidHeader)
-        | Err(VideoPlaneError::InvalidLength)
-        | Err(VideoPlaneError::KeyframeTooLarge) => -1,
-        Err(VideoPlaneError::UnknownProfile) => -2,
-        Err(VideoPlaneError::AwaitingKeyframe) => -3,
-        Err(VideoPlaneError::NeedsKeyframe) => -4,
-        Err(VideoPlaneError::KeyframeOverdue) => -5,
-    }
-}
-
-/// Create a receiver for `profile`. Returns null for an unknown profile.
-#[no_mangle]
-pub extern "C" fn serein_core_video_receive_new(profile: u8) -> *mut SereinVideoReceive {
-    match VideoProfile::from_wire(profile) {
-        Some(profile) => Box::into_raw(Box::new(SereinVideoReceive(VideoReceiveState::new(profile)))),
-        None => core::ptr::null_mut(),
-    }
-}
-
-/// # Safety
-/// `handle` must come from `serein_core_video_receive_new` and not be reused.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_video_receive_free(handle: *mut SereinVideoReceive) {
-    if !handle.is_null() {
-        drop(unsafe { Box::from_raw(handle) });
-    }
-}
-
-/// Encode a frame header plus payload. Returns the encoded length, 0 when the output
-/// buffer is too small, or a negative error.
-/// # Safety
-/// `payload` must be readable for `payload_len` bytes and `output` writable for
-/// `capacity` bytes; the two must not overlap.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_video_frame_encode(
-    profile: u8,
-    keyframe: u8,
-    payload: *const u8,
-    payload_len: usize,
-    output: *mut u8,
-    capacity: usize,
-) -> isize {
-    if payload.is_null() || output.is_null() || payload_len == 0 {
-        return -1;
-    }
-    let Some(profile) = VideoProfile::from_wire(profile) else {
-        return -2;
-    };
-    let payload = unsafe { core::slice::from_raw_parts(payload, payload_len) };
-    match encode_video_frame(profile, keyframe != 0, payload) {
-        Ok(encoded) => crate::call_control::copy_ffi_output(&encoded, output, capacity),
-        Err(VideoPlaneError::UnknownProfile) => -2,
-        Err(VideoPlaneError::KeyframeTooLarge) => -6,
-        Err(_) => -1,
-    }
-}
-
-/// Decode a frame and feed it to `handle`. Both out-parameters receive the payload
-/// length and the keyframe flag; the payload is copied into `output` when it fits.
-/// Returns 1 accepted, 0 dropped (awaiting a keyframe), a negative error, or
-/// `-(payload_len)` style 0 when the buffer is too small (see `payload_len_out`).
-/// # Safety
-/// `handle` must be live; `frame` readable for `frame_len`; the out pointers valid.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_video_receive_accept(
-    handle: *mut SereinVideoReceive,
-    frame: *const u8,
-    frame_len: usize,
-    payload_len_out: *mut usize,
-    keyframe_out: *mut u8,
-    output: *mut u8,
-    capacity: usize,
-) -> i32 {
-    if handle.is_null() || frame.is_null() || payload_len_out.is_null() || keyframe_out.is_null() {
-        return -1;
-    }
-    let handle = unsafe { &mut *handle };
-    let frame = unsafe { core::slice::from_raw_parts(frame, frame_len) };
-    let decoded = match decode_video_frame(frame) {
-        Ok(decoded) => decoded,
-        Err(error) => return plane_status(Err(error)),
-    };
-    unsafe {
-        *payload_len_out = decoded.payload.len();
-        *keyframe_out = u8::from(decoded.keyframe);
-    }
-    if !output.is_null() && decoded.payload.len() <= capacity {
-        unsafe {
-            core::ptr::copy_nonoverlapping(decoded.payload.as_ptr(), output, decoded.payload.len());
-        }
-    }
-    plane_status(handle.0.accept(&decoded))
-}
-
-/// Report a decoder failure so the receiver demands a fresh keyframe.
-/// # Safety
-/// `handle` must be live.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_video_receive_note_failure(handle: *mut SereinVideoReceive) -> i32 {
-    if handle.is_null() {
-        return -1;
-    }
-    unsafe { &mut *handle }.0.note_decode_failure();
-    1
-}
-
-/// Status bits: 1 synchronized, 2 wants a keyframe now.
-/// # Safety
-/// `handle` must be live.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_video_receive_status(handle: *const SereinVideoReceive) -> i32 {
-    if handle.is_null() {
-        return -1;
-    }
-    let state = unsafe { &*handle }.0;
-    let mut status = 0_i32;
-    if state.synchronized() {
-        status |= i32::from(VIDEO_STATUS_SYNCHRONIZED);
-    }
-    if state.demand() != KeyframeDemand::None {
-        status |= i32::from(VIDEO_STATUS_WANTS_KEYFRAME);
-    }
-    status
-}
-
-/// Why the receiver wants a keyframe, as a wire code: `0` none, `1` first keyframe,
-/// `2` after a decode failure, `3` periodic refresh. `-1` for a null handle.
-///
-/// A sender needs the *reason*, not just the fact: a first keyframe is expected at call
-/// start, a post-failure keyframe is urgent, and a periodic refresh can wait for the next
-/// natural keyframe opportunity. Collapsing them into one "wants keyframe" bit loses that.
-/// # Safety
-/// `handle` must be live or null.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_video_receive_demand(handle: *const SereinVideoReceive) -> i32 {
-    if handle.is_null() {
-        return -1;
-    }
-    let state = unsafe { &*handle }.0;
-    match state.demand() {
-        KeyframeDemand::None => 0,
-        KeyframeDemand::FirstKeyframe => 1,
-        KeyframeDemand::AfterFailure => 2,
-        KeyframeDemand::PeriodicRefresh => 3,
-    }
-}
-
-/// Counters: accepted, refused, keyframes. Writes three values; returns 1 on success.
-/// # Safety
-/// `handle` must be live and `out` valid for three `u64`s.
-#[no_mangle]
-pub unsafe extern "C" fn serein_core_video_receive_counters(
-    handle: *const SereinVideoReceive,
-    out: *mut u64,
-) -> i32 {
-    if handle.is_null() || out.is_null() {
-        return -1;
-    }
-    let state = unsafe { &*handle }.0;
-    unsafe {
-        *out = state.accepted();
-        *out.add(1) = state.refused();
-        *out.add(2) = state.keyframes();
-    }
-    1
 }

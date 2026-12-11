@@ -400,6 +400,10 @@ pub unsafe extern "C" fn serein_core_call_lifecycle_free(handle: *mut SereinCall
 }
 
 /// Returns phase values 0..=5, or -1 for a null handle.
+///
+/// # Safety
+/// A non-null `handle` must point to a live value returned by
+/// `serein_core_call_lifecycle_new` that is not mutated or freed during this call.
 #[no_mangle]
 pub unsafe extern "C" fn serein_core_call_lifecycle_phase(
     handle: *const SereinCallLifecycle,

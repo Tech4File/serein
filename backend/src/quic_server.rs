@@ -612,11 +612,12 @@ impl QuicUdpServer {
         // RFC 9000 §9: a new address may take over a connection only after the
         // handshake is confirmed, and only through path validation. Anything else
         // is refused outright — no rebinding, no reply, nothing stored.
-        if !on_known_path && !on_candidate_path {
-            if !connection.session.is_transport_ready() || connection.pending_path.is_some() {
-                self.path_rejections = self.path_rejections.saturating_add(1);
-                return Vec::new();
-            }
+        if !on_known_path
+            && !on_candidate_path
+            && (!connection.session.is_transport_ready() || connection.pending_path.is_some())
+        {
+            self.path_rejections = self.path_rejections.saturating_add(1);
+            return Vec::new();
         }
         if on_candidate_path {
             if let Some(pending) = connection.pending_path.as_mut() {
@@ -681,7 +682,7 @@ impl QuicUdpServer {
         // then does per-path sender state start over (§9.4).
         let answered = connection.session.take_validated_paths();
         if let Some(pending) = connection.pending_path.as_ref() {
-            if answered.iter().any(|data| *data == pending.challenge) {
+            if answered.contains(&pending.challenge) {
                 let address = pending.address;
                 connection.pending_path = None;
                 connection.peer = address;
@@ -834,9 +835,7 @@ impl QuicUdpServer {
         {
             return None;
         }
-        let Some(token) = token else {
-            return None;
-        };
+        let token = token?;
         let now_micros = Instant::now()
             .saturating_duration_since(self.started)
             .as_micros()
@@ -1436,8 +1435,7 @@ impl QuicUdpServer {
         let length = datagram
             .len()
             .saturating_sub(1)
-            .min(MAX_STATELESS_RESET_BYTES)
-            .max(MIN_STATELESS_RESET_BYTES);
+            .clamp(MIN_STATELESS_RESET_BYTES, MAX_STATELESS_RESET_BYTES);
         let mut packet = vec![0u8; length];
         OsRng.fill_bytes(&mut packet);
         packet[0] = (packet[0] & 0x7f) | 0x40;

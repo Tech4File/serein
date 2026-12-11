@@ -260,6 +260,10 @@ fn verify_identity(config: &ClientConfigWire) -> Result<String, &'static str> {
 
 /// Config JSON uses the same origin-bound identity proof and short-lived ticket
 /// handoff as the Web companion. Caller generates CIDs with the OS CSPRNG.
+///
+/// # Safety
+/// A non-null `config_ptr` must point to `config_len` initialized bytes in a
+/// single allocation that remain readable and unchanged for this call.
 #[no_mangle]
 pub unsafe extern "C" fn serein_call_client_connect(
     config_ptr: *const u8,
@@ -338,6 +342,12 @@ pub unsafe extern "C" fn serein_call_client_connect(
 pub extern "C" fn serein_call_client_last_error() -> *const c_char {
     LAST_ERROR.with(|slot| slot.borrow().as_ptr())
 }
+
+/// # Safety
+/// A non-null `handle` must be a live handle returned by `serein_call_client_connect`
+/// and exclusively accessible for this call. A non-null `wire_ptr` must point to
+/// `wire_len` initialized bytes in one allocation, remain readable and unchanged
+/// for this call, and not alias storage accessed through the handle.
 #[no_mangle]
 pub unsafe extern "C" fn serein_call_client_send_control(
     handle: *mut SereinCallClientHandle,
@@ -378,6 +388,11 @@ fn fragment_matches_binding(
         && header.get(41..57) == Some(binding.recipient_device.as_slice())
 }
 
+/// # Safety
+/// A non-null `handle` must be a live handle returned by `serein_call_client_connect`
+/// and exclusively accessible for this call. The ID pointers, when non-null with
+/// length 16, must each point to 16 initialized bytes that remain readable and
+/// unchanged for this call and do not alias storage accessed through the handle.
 #[no_mangle]
 pub unsafe extern "C" fn serein_call_client_send_track_request(
     handle: *mut SereinCallClientHandle,
@@ -535,6 +550,11 @@ fn clear_published_tracks(bindings: &mut HashMap<u64, TrackBinding>, object_ids:
     });
 }
 
+/// # Safety
+/// A non-null `handle` must be a live handle returned by `serein_call_client_connect`
+/// and exclusively accessible for this call. If `call_id_ptr` is non-null and
+/// `call_id_len` is 16, the pointer must reference 16 initialized bytes that remain
+/// readable and unchanged for this call and do not alias storage accessed through the handle.
 #[no_mangle]
 pub unsafe extern "C" fn serein_call_client_clear_call_tracks(
     handle: *mut SereinCallClientHandle,
@@ -570,6 +590,11 @@ pub unsafe extern "C" fn serein_call_client_clear_call_tracks(
     0
 }
 
+/// # Safety
+/// A non-null `handle` must be a live handle returned by `serein_call_client_connect`
+/// and exclusively accessible for this call. A non-null `payload_ptr` must point
+/// to `payload_len` initialized bytes in one allocation, remain readable and
+/// unchanged for this call, and not alias storage accessed through the handle.
 #[no_mangle]
 pub unsafe extern "C" fn serein_call_client_send_media_object(
     handle: *mut SereinCallClientHandle,
@@ -634,6 +659,12 @@ pub unsafe extern "C" fn serein_call_client_send_media_object(
     }
 }
 
+/// Poll for events and return an owned JSON string, or null on failure.
+/// Release a returned string with `serein_call_client_string_free`.
+///
+/// # Safety
+/// A non-null `handle` must be a live handle returned by `serein_call_client_connect`
+/// and exclusively accessible for this call.
 #[no_mangle]
 pub unsafe extern "C" fn serein_call_client_poll_json(
     handle: *mut SereinCallClientHandle,
@@ -790,6 +821,11 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
         "received_objects": client_handle.received_objects,
     }).to_string()).map(CString::into_raw).unwrap_or(ptr::null_mut())
 }
+
+/// # Safety
+/// A non-null `value` must be a live pointer returned by `serein_call_client_poll_json`.
+/// Its NUL terminator must remain at the original position. The string must not
+/// be in use or used after this call.
 #[no_mangle]
 pub unsafe extern "C" fn serein_call_client_string_free(value: *mut c_char) {
     if !value.is_null() {
@@ -798,6 +834,10 @@ pub unsafe extern "C" fn serein_call_client_string_free(value: *mut c_char) {
         }
     }
 }
+
+/// # Safety
+/// A non-null `handle` must be a live pointer returned by `serein_call_client_connect`.
+/// It must not be in use or used after this call.
 #[no_mangle]
 pub unsafe extern "C" fn serein_call_client_close(handle: *mut SereinCallClientHandle) {
     if !handle.is_null() {

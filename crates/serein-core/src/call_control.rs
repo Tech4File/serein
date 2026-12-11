@@ -891,7 +891,7 @@ pub unsafe extern "C" fn serein_core_call_setup_body_decode(
     let Some(kind) = CallControlKind::try_from(kind).ok() else {
         return -1;
     };
-    if body.is_null() || phase_out.is_null() || body_len < 3 || body_len > 110 {
+    if body.is_null() || phase_out.is_null() || !(3..=110).contains(&body_len) {
         return -1;
     }
     let body = unsafe { core::slice::from_raw_parts(body, body_len) };
@@ -1052,6 +1052,11 @@ pub unsafe extern "C" fn serein_core_call_control_metadata(
     1
 }
 
+/// Return the control body length, or zero for a null handle.
+///
+/// # Safety
+/// A non-null `handle` must point to a live, initialized `SignedCallControl` that
+/// is not mutated or freed during this call.
 #[no_mangle]
 pub unsafe extern "C" fn serein_core_call_control_body_len(
     handle: *const SignedCallControl,
@@ -1077,6 +1082,11 @@ pub unsafe extern "C" fn serein_core_call_control_body_copy(
     copy_ffi_output(unsafe { &*handle }.body(), output, capacity)
 }
 
+/// Release a decoded control envelope.
+///
+/// # Safety
+/// A non-null `handle` must be a live pointer returned by
+/// `serein_core_call_control_decode`. It must not be in use or used after this call.
 #[no_mangle]
 pub unsafe extern "C" fn serein_core_call_control_free(handle: *mut SignedCallControl) {
     if !handle.is_null() {
@@ -1139,6 +1149,11 @@ pub unsafe extern "C" fn serein_core_call_control_replay_guard_verify(
     }
 }
 
+/// Release a call control replay guard.
+///
+/// # Safety
+/// A non-null `guard` must be a live pointer returned by
+/// `serein_core_call_control_replay_guard_new`. It must not be in use or used after this call.
 #[no_mangle]
 pub unsafe extern "C" fn serein_core_call_control_replay_guard_free(
     guard: *mut CallControlReplayGuard,
@@ -1152,11 +1167,9 @@ unsafe fn read_ffi_array<const N: usize>(ptr: *const u8) -> Option<[u8; N]> {
     if ptr.is_null() {
         return None;
     }
-    Some(
-        unsafe { core::slice::from_raw_parts(ptr, N) }
-            .try_into()
-            .ok()?,
-    )
+    unsafe { core::slice::from_raw_parts(ptr, N) }
+        .try_into()
+        .ok()
 }
 
 pub(crate) fn copy_ffi_output(bytes: &[u8], output: *mut u8, capacity: usize) -> isize {

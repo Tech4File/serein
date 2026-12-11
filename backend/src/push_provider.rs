@@ -1235,16 +1235,18 @@ impl<E: TokenExchange> crate::push_delivery::PushTransport for ProviderTransport
 mod provider_tests {
     use super::*;
     use crate::push_delivery::{PushTransport, RingingReport};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+
+    type RecordedHeaders = Vec<(&'static str, String)>;
+    type RecordedApnsRequest = (String, String, String, RecordedHeaders, serde_json::Value);
+    type RecordedWebPushRequest = (String, RecordedHeaders, Vec<u8>);
 
     /// Records exactly what would have gone over the wire, and can be told to fail.
-    use std::sync::Arc;
-
     #[derive(Clone, Default)]
     struct RecordingExchange {
-        apns: Arc<Mutex<Vec<(String, String, String, Vec<(&'static str, String)>, serde_json::Value)>>>,
+        apns: Arc<Mutex<Vec<RecordedApnsRequest>>>,
         fcm: Arc<Mutex<Vec<(String, String, serde_json::Value)>>>,
-        webpush: Arc<Mutex<Vec<(String, Vec<(&'static str, String)>, Vec<u8>)>>>,
+        webpush: Arc<Mutex<Vec<RecordedWebPushRequest>>>,
         result: Arc<Mutex<Option<ProviderError>>>,
     }
 
@@ -1385,7 +1387,7 @@ mod provider_tests {
         assert_eq!(url, "https://fcm.googleapis.com/v1/projects/serein-dev/messages:send");
         assert_eq!(access, "access-token");
         assert_eq!(body["message"]["android"]["priority"], "high");
-        assert_eq!(body["message"]["data"]["ring"].as_str().unwrap().is_empty(), false);
+        assert!(!body["message"]["data"]["ring"].as_str().unwrap().is_empty());
     }
 
     fn rsa_pem_for_tests() -> Vec<u8> {

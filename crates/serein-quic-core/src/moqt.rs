@@ -10,6 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 
 pub const DRAFT_NUMBER: u64 = 22;
+/// Draft-22 `vi64` supports every `u64` value.
 pub const MAX_MOQT_VARINT: u64 = u64::MAX;
 /// Draft-specific ALPN. A transport adapter must negotiate this exact value;
 /// this codec never silently falls back to another MoQT draft.
@@ -138,7 +139,7 @@ pub struct SetupOption {
 
 impl SetupOption {
     pub fn integer(option_type: u64, value: u64) -> Result<Self, MoqtError> {
-        if option_type > MAX_MOQT_VARINT || option_type & 1 != 0 || value > MAX_MOQT_VARINT {
+        if option_type & 1 != 0 {
             return Err(MoqtError::InvalidOptionValue);
         }
         Ok(Self {
@@ -149,10 +150,7 @@ impl SetupOption {
 
     pub fn bytes(option_type: u64, value: impl Into<Vec<u8>>) -> Result<Self, MoqtError> {
         let value = value.into();
-        if option_type > MAX_MOQT_VARINT
-            || option_type & 1 == 0
-            || value.len() > MAX_SETUP_OPTION_VALUE_BYTES
-        {
+        if option_type & 1 == 0 || value.len() > MAX_SETUP_OPTION_VALUE_BYTES {
             return Err(MoqtError::InvalidOptionValue);
         }
         Ok(Self {
@@ -253,9 +251,6 @@ impl SetupMessage {
             let option_type = previous_type
                 .checked_add(delta)
                 .ok_or(MoqtError::OptionTypeOverflow)?;
-            if option_type > MAX_MOQT_VARINT {
-                return Err(MoqtError::OptionTypeOverflow);
-            }
             let value = if option_type & 1 == 0 {
                 let (value, used) = read_varint(&body[offset..])?;
                 offset += used;
@@ -289,16 +284,13 @@ impl SetupMessage {
         }
         let mut previous_type = None;
         for option in &self.options {
-            if option.option_type > MAX_MOQT_VARINT {
-                return Err(MoqtError::InvalidOptionValue);
-            }
             if let Some(previous) = previous_type {
                 if option.option_type < previous {
                     return Err(MoqtError::InvalidOptionValue);
                 }
             }
             match (&option.value, option.option_type & 1) {
-                (SetupValue::Integer(value), 0) if *value <= MAX_MOQT_VARINT => {}
+                (SetupValue::Integer(_), 0) => {}
                 (SetupValue::Bytes(value), 1) if value.len() <= MAX_SETUP_OPTION_VALUE_BYTES => {}
                 _ => return Err(MoqtError::InvalidOptionValue),
             }
@@ -345,7 +337,6 @@ impl GoAwayMessage {
     pub fn new(new_session_uri: Vec<u8>, timeout_ms: u64) -> Result<Self, MoqtError> {
         if new_session_uri.len() > MAX_NEW_SESSION_URI_BYTES
             || new_session_uri.iter().any(|byte| !byte.is_ascii_graphic())
-            || timeout_ms > MAX_MOQT_VARINT
         {
             return Err(MoqtError::InvalidGoAway);
         }
@@ -430,7 +421,7 @@ pub struct TrackParameter {
 
 impl TrackParameter {
     pub fn integer(parameter_type: u64, value: u64) -> Result<Self, MoqtError> {
-        if parameter_type > MAX_MOQT_VARINT || value > MAX_MOQT_VARINT || parameter_type & 1 != 0 {
+        if parameter_type & 1 != 0 {
             return Err(MoqtError::InvalidTrackParameters);
         }
         Ok(Self {
@@ -441,10 +432,7 @@ impl TrackParameter {
 
     pub fn bytes(parameter_type: u64, value: impl Into<Vec<u8>>) -> Result<Self, MoqtError> {
         let value = value.into();
-        if parameter_type > MAX_MOQT_VARINT
-            || parameter_type & 1 == 0
-            || value.len() > MAX_SETUP_OPTION_VALUE_BYTES
-        {
+        if parameter_type & 1 == 0 || value.len() > MAX_SETUP_OPTION_VALUE_BYTES {
             return Err(MoqtError::InvalidTrackParameters);
         }
         Ok(Self {
@@ -464,9 +452,6 @@ pub struct SubscribeMessage {
 impl SubscribeMessage {
     pub fn encode(&self) -> Result<Vec<u8>, MoqtError> {
         validate_track_parameters(&self.parameters)?;
-        if self.request_id > MAX_MOQT_VARINT {
-            return Err(MoqtError::InvalidTrackParameters);
-        }
         let mut body = Vec::new();
         append_varint(&mut body, self.request_id)?;
         encode_full_track_name(&self.track, &mut body)?;
@@ -507,9 +492,6 @@ impl PublishMessage {
     pub fn encode(&self) -> Result<Vec<u8>, MoqtError> {
         validate_track_parameters(&self.parameters)?;
         validate_track_parameters(&self.properties)?;
-        if self.request_id > MAX_MOQT_VARINT || self.track_alias > MAX_MOQT_VARINT {
-            return Err(MoqtError::InvalidTrackParameters);
-        }
         let mut body = Vec::new();
         append_varint(&mut body, self.request_id)?;
         encode_full_track_name(&self.track, &mut body)?;
@@ -712,9 +694,6 @@ pub struct TrackAliasRegistry {
 impl TrackAliasRegistry {
     pub fn register(&mut self, alias: u64, track: FullTrackName) -> Result<(), MoqtError> {
         track.validate()?;
-        if alias > MAX_MOQT_VARINT {
-            return Err(MoqtError::InvalidTrackParameters);
-        }
         if let Some(existing) = self.tracks.get(&alias) {
             return if existing == &track {
                 Ok(())
@@ -795,13 +774,11 @@ fn validate_track_parameters(parameters: &[TrackParameter]) -> Result<(), MoqtEr
     }
     let mut previous = 0u64;
     for (index, parameter) in parameters.iter().enumerate() {
-        if parameter.parameter_type > MAX_MOQT_VARINT
-            || (index > 0 && parameter.parameter_type < previous)
-        {
+        if index > 0 && parameter.parameter_type < previous {
             return Err(MoqtError::InvalidTrackParameters);
         }
         match (&parameter.value, parameter.parameter_type & 1) {
-            (TrackValue::Integer(value), 0) if *value <= MAX_MOQT_VARINT => {}
+            (TrackValue::Integer(_), 0) => {}
             (TrackValue::Bytes(bytes), 1) if bytes.len() <= MAX_SETUP_OPTION_VALUE_BYTES => {}
             _ => return Err(MoqtError::InvalidTrackParameters),
         }
@@ -1283,21 +1260,21 @@ impl Draft22Session {
 }
 
 fn append_varint(output: &mut Vec<u8>, value: u64) -> Result<(), MoqtError> {
-    let length = if value <= (1_u64 << 7) - 1 {
+    let length = if value < (1_u64 << 7) {
         1
-    } else if value <= (1_u64 << 14) - 1 {
+    } else if value < (1_u64 << 14) {
         2
-    } else if value <= (1_u64 << 21) - 1 {
+    } else if value < (1_u64 << 21) {
         3
-    } else if value <= (1_u64 << 28) - 1 {
+    } else if value < (1_u64 << 28) {
         4
-    } else if value <= (1_u64 << 35) - 1 {
+    } else if value < (1_u64 << 35) {
         5
-    } else if value <= (1_u64 << 42) - 1 {
+    } else if value < (1_u64 << 42) {
         6
-    } else if value <= (1_u64 << 49) - 1 {
+    } else if value < (1_u64 << 49) {
         7
-    } else if value <= (1_u64 << 56) - 1 {
+    } else if value < (1_u64 << 56) {
         8
     } else {
         9

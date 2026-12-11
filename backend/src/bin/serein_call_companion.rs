@@ -915,7 +915,7 @@ fn decode_extension_key_base64(value: &str) -> Result<Vec<u8>, String> {
         return Err("extension key is missing or too long".into());
     }
     // Chrome writes the `key` field as standard base64 without padding.
-    let mut cleaned = value.trim().replace('\n', "").replace('\r', "");
+    let mut cleaned = value.trim().replace(['\n', '\r'], "");
     while cleaned.ends_with('=') {
         cleaned.pop();
     }
@@ -1623,15 +1623,9 @@ mod tests {
         frame[5] = 1;
         frame[6] = 1;
         frame[8] = 1;
-        for index in 9..25 {
-            frame[index] = 0x11;
-        }
-        for index in 25..41 {
-            frame[index] = 0x22;
-        }
-        for index in 41..57 {
-            frame[index] = 0x33;
-        }
+        frame[9..25].fill(0x11);
+        frame[25..41].fill(0x22);
+        frame[41..57].fill(0x33);
         frame[57..65].copy_from_slice(&3u64.to_be_bytes());
         frame[65..69].copy_from_slice(&(plaintext_len as u32).to_be_bytes());
         serein_core::call_packet::packetize_encrypted_frame(&frame, 11)

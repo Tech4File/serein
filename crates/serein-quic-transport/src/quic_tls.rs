@@ -464,7 +464,7 @@ mod tests {
             &src_cid,
             0,
             None,
-            &[crypto_frame.clone()],
+            std::slice::from_ref(&crypto_frame),
         )
         .unwrap();
         let mut handshake_replay_window = crate::quic_packet::PacketNumberWindow::new();

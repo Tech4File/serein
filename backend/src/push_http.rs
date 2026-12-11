@@ -100,7 +100,7 @@ fn http2_post(
     let mut buffer = Vec::new();
     let mut scratch = [0_u8; 4096];
     loop {
-        while let Some(status) = parse_status_from_frames(&buffer, false)? {
+        if let Some(status) = parse_status_from_frames(&buffer, false)? {
             return Ok(status);
         }
         let read = stream
