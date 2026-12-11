@@ -389,7 +389,7 @@ private struct SereinNativeGIFPicker: View {
                     if let errorMessage { Text(errorMessage).font(.system(size: 11, relativeTo: .body)).foregroundStyle(.red).padding(10) }
                     Text(status+" Search terms and request metadata are sent to nekos.best.").font(.system(size: 10, relativeTo: .body)).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(10)
                     if !exhausted && !results.isEmpty { Button("Load more") { Task { await loadBatch() } }.font(.system(size: 12, weight: .semibold, relativeTo: .body)).padding(.bottom, 12) }
-                }
+                }.frame(maxHeight: .infinity).layoutPriority(1)
             }.padding(12).frame(maxWidth: 700).frame(maxWidth: .infinity).navigationTitle("GIFs").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
                 .task { await loadCategories() }

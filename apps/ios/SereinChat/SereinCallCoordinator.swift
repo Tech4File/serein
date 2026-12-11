@@ -71,7 +71,13 @@ final class SereinCallCoordinator: ObservableObject {
     private var lifecycle: SereinCoreBridge.CallLifecycle?
     private var audio: SereinCallAudioMedia?
     private var connectedAt: Date?
-    private var deferredControls: [SereinRoutedCallControl] = []
+    private var deferredControls: [SereinVerifiedCallSetupControl] = []
+    private var readiness: SereinCoreBridge.MediaReadiness?
+    private var earlyReadiness: SereinVerifiedCallSetupControl?
+    private var readinessPeerDeclared = false
+    private var readinessLocalEvidence = false
+    private var readinessProofSent = false
+    private var readinessCompleted = false
     private var membershipEpoch: UInt64 = 1
     private var localDeviceID: UUID?
     private var localUserID: UUID?
@@ -264,13 +270,21 @@ final class SereinCallCoordinator: ObservableObject {
         let peer = peerDeviceID
         let control = sessionControl
         let wasCaller = isCaller
-        teardown(keepStatus: false)
+        // Stop capture immediately, but keep the authenticated control channel open until
+        // the signed leave/end has been attempted. Teardown closes both control and transport.
+        audio?.stop()
+        audio = nil
+        var sent = false
         if let call, let peer, let control {
-            if wasCaller { try? control.endCall(callID: call, membershipEpoch: epoch, peerDeviceID: peer) }
-            else { try? control.leaveCall(callID: call, membershipEpoch: epoch, peerDeviceID: peer) }
+            do {
+                if wasCaller { try control.endCall(callID: call, membershipEpoch: epoch, peerDeviceID: peer) }
+                else { try control.leaveCall(callID: call, membershipEpoch: epoch, peerDeviceID: peer) }
+                sent = true
+            } catch { sent = false }
         }
+        teardown(keepStatus: false)
         phase = .ended
-        statusText = "Call ended."
+        statusText = sent ? "Call ended." : "Local audio stopped; the end request could not be confirmed."
     }
 
     func clearEndedNotice() {
@@ -495,14 +509,22 @@ final class SereinCallCoordinator: ObservableObject {
             let verified = try consumer.consume(routed)
             guard let verified else { return }
             if verified.kind == SereinCallRejoinDriver.controlKindRejoinProof {
+                guard verified.callID == callID, verified.senderDeviceID == peerDeviceID,
+                      verified.senderUserID == engine?.callPeerUserID, verified.recipientDeviceID == localDeviceID,
+                      verified.membershipEpoch == membershipEpoch else { throw SereinCoreBridge.RatchetError.invalidInput }
                 // A reconnect proof is meaningful only inside this call's window.
                 guard acceptRejoinProof(payload: verified.payload) else {
                     throw SereinCoreBridge.RatchetError.invalidInput
                 }
                 return
             }
+            if verified.kind == 11 {
+                try acceptMediaReadiness(verified)
+                return
+            }
             guard let coordinator = handshake else {
-                if deferredControls.count < Self.maxDeferredControls { deferredControls.append(routed) }
+                guard deferredControls.count < Self.maxDeferredControls else { throw SereinCoreBridge.RatchetError.invalidInput }
+                deferredControls.append(verified)
                 return
             }
             try relay(verified, through: coordinator, control: control)
@@ -527,9 +549,8 @@ final class SereinCallCoordinator: ObservableObject {
         guard let coordinator = handshake, let control = sessionControl else { return }
         let pending = deferredControls
         deferredControls.removeAll()
-        for routed in pending {
+        for verified in pending {
             do {
-                guard let verified = try consumer?.consume(routed) else { continue }
                 try relay(verified, through: coordinator, control: control)
             } catch {
                 fail(generation, message: "Deferred call control failed verification: \(Self.describe(error))")
@@ -563,12 +584,13 @@ final class SereinCallCoordinator: ObservableObject {
                 callID: callID, membershipEpoch: membershipEpoch, localDeviceID: localDeviceID,
                 peerDeviceID: peerDeviceID, listener: SereinCallAudioMedia.Listener(
                     onStatus: { [weak self] message in self?.statusText = message },
-                    onReady: { [weak self] in self?.markMediaConnected() },
+                    onReady: { [weak self] in self?.observeBidirectionalMedia() },
                     onFailure: { [weak self] message in
                         guard let self else { return }
                         self.fail(self.generation, message: message)
                     }))
             audio = media
+            try beginMediaReadiness()
             let generation = self.generation
             Task { [weak self] in
                 do {
@@ -584,16 +606,99 @@ final class SereinCallCoordinator: ObservableObject {
         }
     }
 
+    /// The Rust core owns the nonce/profile/proof rules; these adapters only send
+    /// signed bodies and supply evidence after a real encrypted frame was played.
+    private func beginMediaReadiness() throws {
+        guard readiness == nil, let callID, let peerDeviceID, let control = sessionControl else {
+            throw SereinCoreBridge.RatchetError.unavailable
+        }
+        var nonce = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        defer { nonce.resetBytes(in: 0..<nonce.count) }
+        let attempt = try SereinCoreBridge.MediaReadiness(profile: 2, sampleRate: 16_000, frameBytes: 640, nonce: nonce)
+        readiness = attempt
+        var body = try attempt.declareBody()
+        defer { body.resetBytes(in: 0..<body.count) }
+        try control.sendMediaReadiness(callID: callID, membershipEpoch: membershipEpoch, peerDeviceID: peerDeviceID, body: body)
+        if let pending = earlyReadiness {
+            earlyReadiness = nil
+            try acceptMediaReadiness(pending)
+        }
+    }
+
+    private func acceptMediaReadiness(_ value: SereinVerifiedCallSetupControl) throws {
+        guard value.callID == callID, value.senderDeviceID == peerDeviceID,
+              value.senderUserID == engine?.callPeerUserID, value.recipientDeviceID == localDeviceID else {
+            throw SereinCoreBridge.RatchetError.invalidInput
+        }
+        guard let readiness else {
+            guard value.phase == 1, earlyReadiness == nil else { throw SereinCoreBridge.RatchetError.invalidInput }
+            earlyReadiness = value
+            return
+        }
+        guard value.membershipEpoch == membershipEpoch else { throw SereinCoreBridge.RatchetError.invalidInput }
+        try readiness.accept(phase: value.phase, payload: value.payload)
+        if value.phase == 1 { readinessPeerDeclared = true }
+        try advanceMediaReadiness()
+    }
+
+    private func observeBidirectionalMedia() {
+        guard let readiness, !readinessCompleted else { return }
+        do {
+            try readiness.noteLocalReady(encoderStarted: true, decoderReady: true)
+            readinessLocalEvidence = true
+            try advanceMediaReadiness()
+        } catch {
+            fail(generation, message: "Signed media readiness failed: \(Self.describe(error))")
+        }
+    }
+
+    private func advanceMediaReadiness() throws {
+        guard let readiness, !readinessCompleted, let control = sessionControl,
+              let callID, let peerDeviceID, let lifecycle else { return }
+        if readinessLocalEvidence && readinessPeerDeclared && !readinessProofSent {
+            var body = try readiness.proofBody(decodedFrames: 1)
+            defer { body.resetBytes(in: 0..<body.count) }
+            readinessProofSent = true
+            try control.sendMediaReadiness(callID: callID, membershipEpoch: membershipEpoch, peerDeviceID: peerDeviceID, body: body)
+        }
+        guard readiness.mutual else { return }
+        try lifecycle.confirmMutualMedia()
+        readinessCompleted = true
+        if phase == .reconnecting { completeReconnectResume(lifecycle: lifecycle) }
+        else { markMediaConnected() }
+    }
+
+    private func resetMediaReadiness() {
+        readiness?.close()
+        readiness = nil
+        earlyReadiness = nil
+        readinessPeerDeclared = false
+        readinessLocalEvidence = false
+        readinessProofSent = false
+        readinessCompleted = false
+    }
+
     /// The one and only transition to `Connected`: both directions were proven.
     private func markMediaConnected() {
-        guard phase == .connecting || phase == .connected else { return }
-        guard !mediaConnected else { return }
+        guard phase == .connecting, !mediaConnected, let lifecycle else { return }
+        // Local sent/received frames alone do not prove the peer decoded our audio.
+        // The shared Rust lifecycle owns the mutual signed-readiness gate.
+        guard lifecycle.mutualMediaReady else {
+            statusText = "Encrypted audio received; waiting for the peer's signed media proof."
+            return
+        }
+        do {
+            try lifecycle.mediaReady()
+            guard lifecycle.phase == 3 else { throw SereinCoreBridge.RatchetError.operationFailed }
+        } catch {
+            statusText = "Call setup is incomplete; the call is not connected."
+            return
+        }
         mediaConnected = true
         phase = .connected
         connectedAt = Date()
         deadlineTask?.cancel()
         deadlineTask = nil
-        try? lifecycle?.mediaReady()
         SereinCallKitRinger.shared.markConnected()
         statusText = "Connected with end-to-end encrypted audio in both directions."
     }
@@ -639,6 +744,7 @@ final class SereinCallCoordinator: ObservableObject {
         pausedElapsed = connectedElapsed ?? pausedElapsed
         audio?.stop()
         audio = nil
+        resetMediaReadiness()
         mediaConnected = false
         connectedAt = nil
         phase = .reconnecting
@@ -681,6 +787,11 @@ final class SereinCallCoordinator: ObservableObject {
                 },
                 onVerified: { [weak self] in
                     guard let self else { return }
+                    let lifecycle = try self.requireLifecycle()
+                    try lifecycle.peerIdentityVerified()
+                    try lifecycle.verifyMembershipEpoch(expected: self.membershipEpoch, peer: self.membershipEpoch)
+                    try lifecycle.confirmLayer1()
+                    try lifecycle.confirmLayer2()
                     try self.restartAudioAfterReconnect(controller: replacement)
                 },
                 onExpired: { [weak self] reason in
@@ -728,11 +839,12 @@ final class SereinCallCoordinator: ObservableObject {
             callID: callID, membershipEpoch: membershipEpoch, localDeviceID: localDeviceID,
             peerDeviceID: peerDeviceID, listener: SereinCallAudioMedia.Listener(
                 onStatus: { [weak self] message in self?.statusText = message },
-                onReady: { [weak self] in self?.completeReconnectResume(lifecycle: lifecycle) },
+                onReady: { [weak self] in self?.observeBidirectionalMedia() },
                 onFailure: { [weak self] message in
                     self?.statusText = "Reconnect failed: audio could not be reattached (\(message))."
                 }))
         audio = media
+        try beginMediaReadiness()
         statusText = "Reconnect verified… reattaching encrypted audio before the call may be Connected again."
         Task { [weak self] in
             do {
@@ -779,11 +891,13 @@ final class SereinCallCoordinator: ObservableObject {
         let control = sessionControl
         let wasCaller = isCaller
         generation += 1
-        teardown(keepStatus: false)
+        audio?.stop()
+        audio = nil
         if let call, let peer, let control {
             if wasCaller { try? control.endCall(callID: call, membershipEpoch: epoch, peerDeviceID: peer) }
             else { try? control.leaveCall(callID: call, membershipEpoch: epoch, peerDeviceID: peer) }
         }
+        teardown(keepStatus: false)
         phase = .failed(message)
         statusText = message
     }
@@ -854,6 +968,12 @@ final class SereinCallCoordinator: ObservableObject {
     private func fail(_ callGeneration: Int, message: String) {
         guard callGeneration == generation else { return }
         generation += 1
+        audio?.stop()
+        audio = nil
+        if let callID, let peerDeviceID, let control = sessionControl {
+            if isCaller { try? control.endCall(callID: callID, membershipEpoch: membershipEpoch, peerDeviceID: peerDeviceID) }
+            else { try? control.leaveCall(callID: callID, membershipEpoch: membershipEpoch, peerDeviceID: peerDeviceID) }
+        }
         teardown(keepStatus: false)
         phase = .failed(message)
         statusText = message
@@ -864,6 +984,7 @@ final class SereinCallCoordinator: ObservableObject {
         deadlineTask?.cancel()
         deadlineTask = nil
         deferredControls.removeAll()
+        resetMediaReadiness()
         audio?.stop()
         audio = nil
         mediaConnected = false

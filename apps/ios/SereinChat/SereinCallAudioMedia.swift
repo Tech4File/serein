@@ -51,6 +51,7 @@ final class SereinCallAudioMedia {
     private var queuedFrames: [Data] = []
     private var nextObjectID: UInt64 = 1
     private var remoteAlias: UInt64?
+    private var tapInstalled = false
     private var publishReady = false
     private var subscribeReady = false
     private var sentAny = false
@@ -91,6 +92,7 @@ final class SereinCallAudioMedia {
             throw NSError(domain: "SereinCallAudio", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Microphone access was not granted, so no audio is captured or sent."])
         }
+        guard !closed else { throw SereinCoreBridge.RatchetError.unavailable }
         do {
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
             try session.setActive(true)
@@ -103,6 +105,7 @@ final class SereinCallAudioMedia {
         try await controller.requestTrack(operation: 1, callID: callID, membershipEpoch: membershipEpoch,
             trackDeviceID: localDeviceID, peerDeviceID: peerDeviceID, mediaKind: Self.audioKind,
             trackAlias: Self.publishAlias)
+        guard !closed else { throw SereinCoreBridge.RatchetError.unavailable }
         try await controller.requestTrack(operation: 2, callID: callID, membershipEpoch: membershipEpoch,
             trackDeviceID: peerDeviceID, peerDeviceID: localDeviceID, mediaKind: Self.audioKind,
             trackAlias: 0)
@@ -131,6 +134,7 @@ final class SereinCallAudioMedia {
             guard let pcm, !pcm.isEmpty else { return }
             DispatchQueue.main.async { self.ingest(pcm) }
         }
+        tapInstalled = true
         engine.prepare()
         try engine.start()
         player.play()
@@ -202,7 +206,8 @@ final class SereinCallAudioMedia {
         defer { clear.resetBytes(in: 0..<clear.count) }
         var encrypted = try outbound.encrypt(encodedFrame: clear)
         defer { encrypted.resetBytes(in: 0..<encrypted.count) }
-        let packets = try SereinCoreBridge.packetizeCallFrame(encrypted, firstObjectID: nextObjectID)
+        let packets = try SereinCoreBridge.frameCallMediaObjects(encrypted, firstObjectID: nextObjectID,
+            callID: callID, epoch: membershipEpoch, senderID: localDeviceID)
         guard !packets.isEmpty, packets.count <= 300 else { throw SereinCoreBridge.RatchetError.operationFailed }
         var next = nextObjectID
         for packet in packets {
@@ -246,15 +251,17 @@ final class SereinCallAudioMedia {
     }
 
     private func receiveObject(_ event: [String: Any]) -> Bool {
-        guard started, let reassembler, let alias = remoteAlias, subscribeReady else { return false }
-        guard (event["track_alias"] as? NSNumber)?.uint64Value == alias,
-              (event["group_id"] as? NSNumber)?.uint64Value == membershipEpoch,
+        guard started, let reassembler, subscribeReady else { return false }
+        guard (event["group_id"] as? NSNumber)?.uint64Value == membershipEpoch,
               let objectID = (event["object_id"] as? NSNumber)?.uint64Value,
               let payloadText = event["payload_b64"] as? String else { return false }
         do {
             var packetBytes = try Self.decodeCanonicalBase64URL(payloadText)
             defer { packetBytes.resetBytes(in: 0..<packetBytes.count) }
-            guard let complete = try reassembler.push(SereinCoreBridge.CallMediaObject(objectID: objectID, payload: packetBytes)) else {
+            var fragment = try SereinCoreBridge.extractCallMediaObject(packetBytes, callID: callID,
+                epoch: membershipEpoch, senderID: peerDeviceID)
+            defer { fragment.resetBytes(in: 0..<fragment.count) }
+            guard let complete = try reassembler.push(SereinCoreBridge.CallMediaObject(objectID: objectID, payload: fragment)) else {
                 return true
             }
             var clear = try inbound.decrypt(wireFrame: complete)
@@ -262,7 +269,7 @@ final class SereinCallAudioMedia {
             guard clear.count >= 2, clear.count % 2 == 0, clear.count <= Self.maxInboundBytes else {
                 throw SereinCoreBridge.RatchetError.invalidInput
             }
-            play(clear)
+            guard play(clear) else { throw SereinCoreBridge.RatchetError.operationFailed }
             if !receivedAny {
                 receivedAny = true
                 listener.onStatus("Authenticated remote audio was decrypted and scheduled for playback.")
@@ -275,18 +282,21 @@ final class SereinCallAudioMedia {
         }
     }
 
-    private func play(_ pcm: Data) {
-        guard let outputFormat, !pcm.isEmpty else { return }
+    private func play(_ pcm: Data) -> Bool {
+        guard let outputFormat, !pcm.isEmpty else { return false }
         let frames = AVAudioFrameCount(pcm.count / 2)
-        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frames) else { return }
+        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frames) else { return false }
         buffer.frameLength = frames
-        guard let destination = buffer.int16ChannelData?[0] else { return }
-        pcm.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
+        guard let destination = buffer.int16ChannelData?[0] else { return false }
+        let copied = pcm.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
             destination.update(from: base.assumingMemoryBound(to: Int16.self), count: Int(frames))
+            return true
         }
+        guard copied else { return false }
         player.scheduleBuffer(buffer, completionHandler: nil)
         if !player.isPlaying { player.play() }
+        return true
     }
 
     private func announceReadyIfPossible() {
@@ -321,7 +331,7 @@ final class SereinCallAudioMedia {
         captureBuffer.resetBytes(in: 0..<captureBuffer.count)
         captureBuffer.removeAll(keepingCapacity: false)
         lock.unlock()
-        engine.inputNode.removeTap(onBus: 0)
+        if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
         player.stop()
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])

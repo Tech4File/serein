@@ -202,10 +202,38 @@
     });
   }
 
+  // Called only from an explicit Start call gesture. A temporary stream checks the actual
+  // browser grant; it is never retained or sent. The media session obtains its own stream
+  // only after endpoint authentication. A blocked site may require browser settings to reset.
+  async function requestCapture(mediaMode, environment = global) {
+    if (!environment.isSecureContext || !environment.navigator?.mediaDevices?.getUserMedia) {
+      throw new Error('Microphone and camera access requires a secure HTTPS page and browser media support.');
+    }
+    const video = mediaMode === 'video' || mediaMode === 2;
+    let stream;
+    try {
+      stream = await environment.navigator.mediaDevices.getUserMedia({ audio: true, video });
+      if (!stream.getAudioTracks().length || (video && !stream.getVideoTracks().length)) {
+        throw new Error('The requested capture device did not provide a usable track.');
+      }
+    } catch (error) {
+      if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') {
+        throw new Error(`Microphone${video ? ' and camera' : ''} access was denied or blocked. Allow it in browser site settings and try again.`);
+      }
+      if (error?.name === 'NotFoundError' || error?.name === 'OverconstrainedError') {
+        throw new Error(`No usable ${video ? 'microphone and camera' : 'microphone'} was found.`);
+      }
+      throw error;
+    } finally {
+      if (stream) for (const track of stream.getTracks()) track.stop();
+    }
+  }
+
   global.SereinCallPermissions = Object.freeze({
     REQUIREMENTS,
     DENIED_STATES,
     requirementsFor,
     evaluate,
+    requestCapture,
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

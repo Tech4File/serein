@@ -43,9 +43,9 @@ test('the PCM16 profile keeps one 20 ms frame inside a single MOQT media object'
   assert.equal(pcm.frameBytes, 640);
   assert.equal(pcm.frameSamples / pcm.sampleRate, 0.02);
   assert.equal(pcm.frameSamples * 2, pcm.frameBytes);
-  // Frame header (13 B) + PCM frame must fit the 811-byte clear payload budget
+  // Raw PCM frame must fit the encrypted fragment payload budget
   // of one MOQT object (900 B object - 20 B packet header - 69 B SCMF header).
-  assert.ok(13 + pcm.frameBytes + 128 <= 811, 'one header+frame+overhead must stay inside a single media object');
+  assert.ok(pcm.frameBytes + 128 <= 811, 'one PCM frame and overhead fit inside a single media object');
 });
 
 test('browser capability gating matches the negotiated profile', () => {
@@ -68,7 +68,7 @@ test('Web audio session implements the PCM16 branch and only requires WebCodecs 
   assert.match(session, /function queuePcmCapture\(input\)/);
   assert.match(session, /function sendPcmFrame\(frame\)/);
   assert.match(session, /function playPcm16\(bytes\)/);
-  assert.match(session, /if \(audioProfile === PCM16_PROFILE\) playPcm16\(clear\.subarray\(FRAME_HEADER_BYTES\)\);/);
+  assert.match(session, /playPcm16\(clear\);/);
   assert.match(session, /audioProfile === PCM16_PROFILE \? false : !opusReady/);
   assert.match(session, /\[1, 2\]\.includes\(audioProfile\)/);
 });
@@ -82,7 +82,7 @@ test('the Web client carries the negotiated profile into the handshake and the a
   // The profile is resolved through the shared WASM bundle first, with the
   // documented JS rule only as a fallback.
   assert.match(app, /mediaProfile:await resolveCallAudioProfile\(/);
-  assert.match(app, /audioProfile:await resolveCallAudioProfile\(/);
+  assert.match(app, /const audioProfile=await resolveCallAudioProfile\([\s\S]{0,700}audioProfile[,}]/);
   assert.match(app, /async function resolveCallAudioProfile\(contact\)\{[\s\S]*?await core\.callAudioProfile\(/);
   assert.match(app, /peerCallPlatforms\.set\(String\(device\.id\),devicePlatform\)/);
   assert.doesNotMatch(handshake, /mediaProfile: 1/);

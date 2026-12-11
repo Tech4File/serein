@@ -96,9 +96,9 @@ test('a reconnect attempt sends a phase-1 0x52-tagged proof and resumes only aft
   const payload = peerPayloadFor(peerNonce);
   assert.equal(await session.acceptPeerProof(payload), true);
   assert.equal(session.phase, 'verified');
-  assert.deepEqual(lifecycle.calls, ['resumeConnected']);
+  assert.deepEqual(lifecycle.calls, [], 'key proof alone must not resume before mutual media proof');
   assert.equal(verified, 1);
-  assert.ok(statuses.some(entry => entry.startsWith('RECONNECTED')));
+  assert.ok(statuses.some(entry => entry.startsWith('RECONNECT VERIFIED')));
 });
 
 test('a peer proof that does not match the call keys ends the attempt instead of resuming', async () => {
@@ -166,8 +166,7 @@ test('a failing proof send or media restart cannot leave the call looking connec
   });
   await restartFails.begin();
   assert.equal(await restartFails.acceptPeerProof(peerPayloadFor(new Uint8Array(32).fill(6))), false);
-  // resumeConnected happened, but the attempt is reported as expired so the
-  // caller ends the call rather than showing a silent "connected" state.
+  // The lifecycle never resumes when media restart fails.
   assert.equal(restartFails.phase, 'expired');
   assert.match(expired[0], /audio could not be restored/);
 });
@@ -212,7 +211,7 @@ test('the driver keeps proof generation and verification in the shared core', ()
   assert.ok(!/createHmac|subtle\.sign|subtle\.digest/.test(driver), 'the driver must not compute MACs itself');
   assert.match(driver, /await outbound\.rejoinTag\(state\.nonce\)/);
   assert.match(driver, /await inbound\.verifyRejoin\(peerNonce, peerTag\)/);
-  assert.match(driver, /lifecycle\.resumeConnected\(\)/);
+  assert.doesNotMatch(driver, /lifecycle\.resumeConnected\(\)/);
   // The wire kind is the shared 9 and the body tag is shared with the core.
   assert.match(read('frontend/web/call-session-control.js'), /rejoin_proof: 9/);
   assert.match(read('frontend/web/call-control-consumer.js'), /'rejoin_proof'/);

@@ -92,17 +92,16 @@
       state.phase = 'resuming';
       clearDeadline();
       wipeLocalProof();
-      lifecycle.resumeConnected();
+      // Peer key proof alone is not media readiness. The caller re-arms its
+      // authenticated gates, restarts media, and resumes only after mutual proof.
       try { await onVerified?.(); } catch (error) {
-        // The lifecycle resumed but media could not be restored: report the
-        // attempt as expired so the caller ends the call instead of showing a
-        // connected call with no audio.
+        // Media could not be restored; keep the shared lifecycle reconnecting.
         await expire(`audio could not be restored after reconnect: ${error?.message || 'media failure'}`);
         return false;
       }
       state.phase = 'verified';
-      report('RECONNECTED · ENCRYPTED AUDIO RESUMED',
-        'The peer proved possession of the same two call key layers for this call, direction and profile, and the shared lifecycle left its reconnect window.');
+      report('RECONNECT VERIFIED · AUDIO PENDING',
+        'The peer proved the retained call keys; renewed signed media readiness is still required.');
       return true;
     }
 

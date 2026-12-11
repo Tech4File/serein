@@ -1,0 +1,32 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const root=path.resolve(__dirname,'../../..');
+const read=p=>fs.readFileSync(path.join(root,p),'utf8');
+
+test('native audio uses the shared public-track wire and Rust readiness gates', () => {
+  const android=read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallController.java');
+  const media=read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaSession.java');
+  const ios=read('apps/ios/SereinChat/SereinCallCoordinator.swift');
+  const iosMedia=read('apps/ios/SereinChat/SereinCallAudioMedia.swift');
+  const client=read('crates/serein-call-client/src/lib.rs');
+  const web=read('frontend/web/call-audio-session.js');
+  assert.match(android,/sendMediaReadiness\(activeCallId, activeMembershipEpoch/);
+  assert.match(android,/readinessLocalEvidence && readinessPeerDeclared && !readinessProofSent/);
+  assert.match(android,/if \(!mediaReadiness\.mutual\(\)/);
+  assert.match(android,/callLifecycle\.confirmMutualMedia\(\);[\s\S]{0,160}callLifecycle\.mediaReady\(\)/);
+  assert.match(android,/earlyMediaDeclaration/);
+  assert.match(ios,/try control\.sendMediaReadiness\(/);
+  assert.match(ios,/guard readiness\.mutual else \{ return \}/);
+  assert.match(ios,/try lifecycle\.confirmMutualMedia\(\)/);
+  assert.match(ios,/earlyReadiness/);
+  assert.match(media,/SereinCoreNative\.frameCallMediaObjects\(/);
+  assert.match(media,/SereinCoreNative\.extractCallMediaObject\(/);
+  assert.match(iosMedia,/SereinCoreBridge\.frameCallMediaObjects\(/);
+  assert.match(iosMedia,/SereinCoreBridge\.extractCallMediaObject\(/);
+  assert.match(client,/decode_media_object\(&object\.payload\)/);
+  assert.match(web,/clear = frame\.slice\(\)/);
+  assert.match(web,/clear = encoded\.slice\(\)/);
+  assert.doesNotMatch(web,/FRAME_HEADER_BYTES/);
+});

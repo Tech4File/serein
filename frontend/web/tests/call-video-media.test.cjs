@@ -302,8 +302,8 @@ test('objects from another track or epoch are ignored, and a bad header is refus
     const foreignCall = relayedObject(packets[0].payload, { callId: '123e4567-e89b-42d3-a456-4266141740ff' }).object;
     const payload = b64(packets[0].payload);
 
-    assert.equal(await channel.receiveObject({ kind: 'object', track_alias: 9, group_id: 7, object_id: 2, payload_b64: b64(audioObject) }), false,
-      'an audio object declaring this call is still not video');
+    await assert.rejects(channel.receiveObject({ kind: 'object', track_alias: 9, group_id: 7, object_id: 2, payload_b64: b64(audioObject) }),
+      /media object/i, 'an audio header cannot relabel a non-audio fragment');
     assert.equal(await channel.receiveObject({ kind: 'object', track_alias: 9, group_id: 7, object_id: 2, payload_b64: b64(foreignCall) }), false,
       'another call\'s video object is refused');
     assert.equal(await channel.receiveObject({ kind: 'object', track_alias: 9, group_id: 6, object_id: 2, payload_b64: b64(relayedObject(packets[0].payload, { epoch: 6 }).object) }), false,
@@ -313,7 +313,7 @@ test('objects from another track or epoch are ignored, and a bad header is refus
     assert.equal(await channel.receiveObject(null), false);
     await assert.rejects(channel.receiveObject({ kind: 'object', track_alias: 9, group_id: 7, object_id: 2, payload_b64: payload }),
       /header|media object/i, 'an object with no declared track is refused, not guessed at');
-    assert.equal(channel.stats().refused, 2, 'the audio object and the foreign call\'s object are counted as refused');
+    assert.equal(channel.stats().refused, 1, 'the foreign call object is counted as refused');
     assert.equal(channel.stats().opened, 0, 'nothing was opened, so nothing reached the decoder');
     assert.equal(state.decoded.length, 0);
 

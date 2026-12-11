@@ -41,7 +41,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
     private static final int MAX_OPUS_PACKET_BYTES = 1275;
     private static final int PUBLISH_ALIAS = 1;
     private static final int INCOMING_OBJECT_CAPACITY = 32;
-    private static final int MAX_MEDIA_OBJECT_BYTES = 900;
+    private static final int MAX_MEDIA_OBJECT_BYTES = 946;
     private static final long MAX_MOQT_VARINT = (1L << 62) - 1;
 
     private final SereinCallNativeTransport transport;
@@ -152,12 +152,11 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
     /** Validate epoch and alias before bounded queueing; media may be shed, controls may not. */
     boolean receiveObject(JSONObject event) {
         if (closed.get() || !started.get() || event == null || !subscriptionAccepted) return false;
-        if (event.optLong("track_alias", -1) != remoteTrackAlias
-                || event.optLong("group_id", -1) != membershipEpoch) return false;
+        if (event.optLong("group_id", -1) != membershipEpoch) return false;
         long objectId = event.optLong("object_id", -1);
         if (objectId < 0 || objectId > MAX_MOQT_VARINT) return false;
         String encoded = event.optString("payload_b64", "");
-        if (encoded.isEmpty() || encoded.length() > 1200 || !encoded.matches("[A-Za-z0-9_-]+")) return false;
+        if (encoded.isEmpty() || encoded.length() > 1262 || !encoded.matches("[A-Za-z0-9_-]+")) return false;
         byte[] payload;
         try { payload = Base64.decode(encoded, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING); }
         catch (IllegalArgumentException malformed) { return false; }
@@ -166,6 +165,11 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
             Arrays.fill(payload, (byte) 0);
             return false;
         }
+        byte[] fragment;
+        try { fragment = SereinCoreNative.extractCallMediaObject(payload, callId, membershipEpoch, peerDeviceId); }
+        catch (RuntimeException invalidTrack) { return false; }
+        finally { Arrays.fill(payload, (byte) 0); }
+        payload = fragment;
         SereinCoreNative.CallMediaObject packet = new SereinCoreNative.CallMediaObject(objectId, payload);
         if (!incoming.offer(packet)) {
             SereinCoreNative.CallMediaObject stale = incoming.poll();
@@ -384,7 +388,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
         byte[] encrypted = outbound.encryptEncodedFrame(opus);
         try {
             long firstObject = nextObjectId;
-            SereinCoreNative.CallMediaObject[] packets = SereinCoreNative.packetizeCallFrame(encrypted, firstObject);
+            SereinCoreNative.CallMediaObject[] packets = SereinCoreNative.frameCallMediaObjects(encrypted, firstObject, callId, membershipEpoch, localDeviceId);
             long next = firstObject;
             for (SereinCoreNative.CallMediaObject packet : packets) {
                 if (closed.get()) { Arrays.fill(packet.payload, (byte) 0); continue; }

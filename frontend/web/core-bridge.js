@@ -632,13 +632,22 @@
       if (epoch === 0n) throw new Error('Call media object declares an invalid membership epoch.');
       const callId = object.slice(6, 22), senderDeviceId = object.slice(30, 46);
       if (callId.every(byte => byte === 0) || senderDeviceId.every(byte => byte === 0)) throw new Error('Call media object declares an invalid track identity.');
-      const fragment = object.slice(MEDIA_OBJECT_HEADER_BYTES);
-      // A header with nothing behind it is a lie. The fragment's own canonical shape is the
-      // WASM reassembler's business (it validates SCMF magic, version and length), so it is not
-      // re-implemented here — this reader must not accept a fragment the reassembler would then
-      // quietly drop, and it must not reject one the reassembler would accept.
-      if (!fragment.length) throw new Error('Call media object carries no fragment.');
-      return Object.freeze({ mediaKind, callId, membershipEpoch: epoch, senderDeviceId, fragment });
+      // Video retains its existing separate receive gate; audio uses the exact
+      // Rust track/fragment validator shared with the native clients.
+      if (mediaKind === MEDIA_KIND_VIDEO) return Object.freeze({ mediaKind, callId, membershipEpoch: epoch,
+        senderDeviceId, fragment: object.slice(MEDIA_OBJECT_HEADER_BYTES) });
+      const objectPtr = alloc(object.length), callPtr = alloc(16), senderPtr = alloc(16), outputPtr = alloc(900);
+      try {
+        write(objectPtr, object); write(callPtr, callId); write(senderPtr, senderDeviceId);
+        const n = exports.serein_core_call_media_object_extract(objectPtr, object.length, mediaKind,
+          callPtr, epoch, senderPtr, outputPtr, 900);
+        if (n <= 0 || n > 900) throw new Error('Call media object header or fragment is invalid.');
+        const fragment = copy(outputPtr, n);
+        return Object.freeze({ mediaKind, callId, membershipEpoch: epoch, senderDeviceId, fragment });
+      } finally {
+        release(objectPtr, object.length); release(callPtr, 16); release(senderPtr, 16);
+        wipe(outputPtr, 900); release(outputPtr, 900);
+      }
     },
     async createCallPacketReassembler() {
       await ready; requireWasmRatchet();

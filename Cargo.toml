@@ -10,4 +10,4 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.18-dev"
+version = "0.6.22-dev"

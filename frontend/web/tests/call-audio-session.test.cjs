@@ -82,8 +82,14 @@ function loadAudioSession() {
  */
 function relayedObject(core, { mediaKind, callId, epoch, senderDeviceId, objectId, filler = 9 }) {
   const hex = value => value.replace(/-/g, '').match(/../g).map(pair => parseInt(pair, 16));
-  const payload = new Uint8Array(90).fill(filler);
-  payload.set([0x53, 0x43, 0x4d, 0x50], 0); // SCMP fragment magic, as the core emits
+  const payload = new Uint8Array(121).fill(filler);
+  payload.set([0x53, 0x43, 0x4d, 0x50], 0);
+  const view = new DataView(payload.buffer);
+  view.setBigUint64(4, BigInt(objectId), false); view.setUint16(12, 0, false);
+  view.setUint16(14, 1, false); view.setUint32(16, 101, false);
+  payload.set([0x53, 0x43, 0x4d, 0x46, 1, mediaKind, 0, 0, 1], 20);
+  payload.set(hex(callId), 29); payload.set(hex(senderDeviceId), 45);
+  payload.fill(0x77, 61, 77); view.setBigUint64(77, 1n, false); view.setUint32(85, 0, false);
   const header = new Uint8Array(46);
   header.set([0x53, 0x52, 0x4d, 0x4f, 1, mediaKind], 0);
   header.set(hex(callId), 6);
@@ -143,11 +149,8 @@ test('confirmed Web audio negotiates MOQT tracks, encrypts Opus frames, and play
     async sendMediaPacket(packet) { sentPackets.push(packet); return { sent_to_quic_session: true, media_ready: false }; },
   };
   const reassembler = { push({ objectId, payload }) {
-    assert.equal(objectId, 4n); assert.equal(payload.length, 90, 'the track header is stripped before reassembly');
-    const clear = new Uint8Array(17);
-    new DataView(clear.buffer).setBigUint64(0, 40000n, false);
-    new DataView(clear.buffer).setUint32(8, 20000, false);
-    clear[12] = 1; clear.set([1, 2, 3, 4], 13);
+    assert.equal(objectId, 4n); assert.equal(payload.length, 121, 'the track header is stripped before reassembly');
+    const clear = new Uint8Array([1, 2, 3, 4]);
     return clear;
   }, close() {} };
   const statuses = [];
@@ -187,7 +190,7 @@ test('confirmed Web audio negotiates MOQT tracks, encrypts Opus frames, and play
   assert.equal(sentPackets[0].groupId, 17, 'MOQT object group must bind the call membership epoch');
   assert.equal(sentPackets[0].objectId, 1);
   assert.equal(sentPackets[0].payload.length, 136, 'the published object is the track header plus the fragment');
-  assert.equal(context.sentPlaintext[12], 1);
+  assert.equal(context.sentPlaintext.length, 20, 'native peers receive the raw Opus packet');
   // A delivered object names its own track. These use the real relay geometry: the alias on
   // the wire is the relay's own (77, not the publisher's 1), which is exactly why attribution
   // cannot depend on it.
@@ -217,7 +220,7 @@ test('confirmed Web audio negotiates MOQT tracks, encrypts Opus frames, and play
     /header|media object/i, 'an object with no declared track is refused, not guessed at');
   assert.equal(await audio.receiveObject(asEvent(relayed())), true);
   assert.equal(context.decoder.config.codec, 'opus');
-  assert.equal(context.lastEncodedChunk.timestamp, 40000);
+  assert.equal(context.lastEncodedChunk.timestamp, 0);
   assert.equal(context.playedSamples, 960);
   assert.equal(audio.hasSentAudio, true);
   assert.equal(audio.hasReceivedAudio, true);
@@ -366,4 +369,83 @@ test('the session schedules every frame through the bounded planner', () => {
   assert.equal((source.match(/planPlayout\(context\.currentTime, playAt, buffer\.duration\)/g) || []).length, 2);
   assert.match(source, /PLAYOUT_MAX_LEAD_SECONDS = 0\.12/);
   assert.match(source, /AUDIO CATCHING UP/);
+});
+
+test('cross-client regressions: capture is cancellation-aware and connected follows the Rust gate', () => {
+  const audio = read('frontend/web/call-audio-session.js');
+  const app = read('frontend/web/app.js');
+  const ios = read('apps/ios/SereinChat/SereinCallCoordinator.swift');
+  assert.match(audio, /if \(closed\) \{ for \(const track of nextStream\.getTracks\(\)\) track\.stop\(\)/);
+  assert.match(audio, /await context\.resume\(\);\s*requireOpen\(\)/);
+  assert.match(app, /await startCallMediaReadiness\(call\);[\s\S]{0,220}await session\.start\(\)/);
+  assert.match(app, /pendingCallMediaDeclaration/);
+  const connected = ios.slice(ios.indexOf('private func markMediaConnected()'), ios.indexOf('var connectedElapsed:'));
+  assert.ok(connected.indexOf('try lifecycle.mediaReady()') < connected.indexOf('phase = .connected'));
+  const end = ios.slice(ios.indexOf('func endCall() async'), ios.indexOf('func clearEndedNotice'));
+  assert.ok(end.indexOf('audio?.stop()') < end.indexOf('control.endCall'));
+  assert.ok(end.indexOf('control.endCall') < end.indexOf('teardown(keepStatus: false)'));
+});
+
+test('stopping while microphone permission is pending closes the late capture', async () => {
+  const context = loadAudioSession();
+  let resolveCapture, captureRequested;
+  const capture = new Promise(resolve => { resolveCapture = resolve; });
+  const requested = new Promise(resolve => { captureRequested = resolve; });
+  context.navigator.mediaDevices.getUserMedia = () => { captureRequested(); return capture; };
+  let request = 0, stopped = false;
+  const transport = { async requestTrack() { return { request_stream_id: ++request }; }, async sendMediaPacket() {} };
+  const session = context.SereinCallAudioSession.create({
+    core: { async createCallPacketReassembler() { return { close() {} }; } }, transport,
+    handshake: { mediaReady: true, mediaSession() { return {}; } },
+    callId: '123e4567-e89b-42d3-a456-426614174000', membershipEpoch: 1,
+    localDeviceId: '123e4567-e89b-42d3-a456-426614174001', peerDeviceId: '123e4567-e89b-42d3-a456-426614174002',
+    initiator: true, audioProfile: 2,
+  });
+  const starting = session.start();
+  while (request < 1) await new Promise(resolve => setImmediate(resolve));
+  session.handleTrackEvent({ kind: 'publish_ok', stream_id: 1 });
+  while (request < 2) await new Promise(resolve => setImmediate(resolve));
+  session.handleTrackEvent({ kind: 'subscribe_ok', stream_id: 2, track_alias: 5 });
+  await requested;
+  await session.stop();
+  resolveCapture({ getTracks: () => [{ stop() { stopped = true; } }] });
+  await assert.rejects(starting, /closed/);
+  assert.equal(stopped, true);
+  assert.equal(context.workletNode, undefined);
+});
+
+test('PCM capture converts float samples at full amplitude and keeps phase across worklet blocks', async () => {
+  const context = loadAudioSession();
+  let req = 0;
+  const clearFrames = [];
+  const handshake = { mediaReady: true, mediaSession(direction) {
+    return direction === 0 ? {
+      encryptEncodedFrame(clear) { clearFrames.push(Buffer.from(clear)); return clear.slice(); },
+      async frameEncodedObjects() { return [{ objectId: 1, payload: new Uint8Array(90) }]; },
+    } : { decryptEncodedFrame(wire) { return wire.slice(); } };
+  } };
+  const audio = context.SereinCallAudioSession.create({
+    core: Object.freeze({ ...context.SereinCore, async createCallPacketReassembler() { return { push: () => null, close() {} }; } }),
+    transport: { async requestTrack() { return { request_stream_id: ++req }; }, async sendMediaPacket() { return {}; } }, handshake,
+    callId: '123e4567-e89b-42d3-a456-426614174000', membershipEpoch: 1,
+    localDeviceId: '123e4567-e89b-42d3-a456-426614174001', peerDeviceId: '123e4567-e89b-42d3-a456-426614174002',
+    initiator: true, audioProfile: 2,
+  });
+  const starting = audio.start();
+  while (req < 1) await new Promise(resolve => setImmediate(resolve));
+  audio.handleTrackEvent({ kind: 'publish_ok', stream_id: 1 });
+  while (req < 2) await new Promise(resolve => setImmediate(resolve));
+  audio.handleTrackEvent({ kind: 'subscribe_ok', stream_id: 2, track_alias: 5 });
+  await starting;
+  // 960 samples produce exactly one 320-sample PCM frame despite 128-sample blocks.
+  for (let pos = 0; pos < 960; pos += 128) {
+    const n = Math.min(128, 960-pos);
+    context.workletNode.port.onmessage({ data: new Float32Array(n).fill(0.5) });
+  }
+  for (let i=0; i<100 && !clearFrames.length; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(clearFrames.length, 1);
+  assert.equal(clearFrames[0].length, 640);
+  assert.equal(clearFrames[0].readInt16LE(0), 16384);
+  assert.equal(clearFrames[0].readInt16LE(638), 16384);
+  await audio.stop();
 });

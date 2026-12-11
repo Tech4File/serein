@@ -19,7 +19,7 @@
    * readiness: every fact comes from the shared core or from the live audio session.
    */
   function createCallMediaReadiness({ core, callId, membershipEpoch, recipientDeviceId, mediaProfile,
-    sendBody, onStatus = () => {}, onMutual = () => {}, cryptoProvider = global.crypto }) {
+    sendBody, onStatus = () => {}, onMutual = () => {}, onError = () => {}, cryptoProvider = global.crypto }) {
     if (!core || typeof core.createMediaReadiness !== 'function')
       throw new TypeError('The shared media-readiness core is unavailable.');
     if (typeof sendBody !== 'function') throw new TypeError('A signed call-control sender is required.');
@@ -34,6 +34,7 @@
     let peerDeclared = null;
     let pendingPeerControl = null;
     let proofSent = false;
+    let proofDelivered = false;
     let mutual = false;
     let decodedFrames = 0;
     let encoderStarted = false;
@@ -58,13 +59,15 @@
       // caller must not try to build a second one.
       proofSent = true;
       await send(body);
+      if (closed) return false;
+      proofDelivered = true;
       onStatus('PEER READINESS PROOF SENT',
         `Our side decoded ${frames} inbound frame(s) and proved it to the peer over the signed control channel.`);
       return true;
     }
 
     function checkMutual() {
-      if (closed || mutual || !attempt || !attempt.mutual) return false;
+      if (closed || mutual || !attempt || !proofDelivered || !attempt.mutual) return false;
       mutual = true;
       onStatus('MUTUAL MEDIA READINESS PROVEN',
         'Both endpoints declared the same audio profile and both proved they decoded the other side\'s audio.');
@@ -93,14 +96,17 @@
       starting = (async () => {
         const nonce = cryptoProvider.getRandomValues(new Uint8Array(32));
         try {
-          attempt = await core.createMediaReadiness({
+          const created = await core.createMediaReadiness({
             profile: mediaProfile.profile,
             sampleRate: mediaProfile.sampleRate,
             frameBytes: mediaProfile.frameBytes,
             nonce,
           });
+          if (closed) { created.close(); throw new Error('Media readiness attempt is closed.'); }
+          attempt = created;
         } finally { nonce.fill(0); }
         await send(attempt.declareBody());
+        if (closed) throw new Error('Media readiness attempt is closed.');
         onStatus('MEDIA READINESS DECLARATION SENT',
           'Declared the audio profile this endpoint is running; waiting for the peer\'s declaration and proof.');
         if (pendingPeerControl) {
@@ -120,7 +126,7 @@
       decoderReady = decoderReady || !!decoder;
       if (!attempt || !localReady()) return false;
       attempt.noteLocalReady(encoderStarted, decoderReady);
-      void flushProof().then(checkMutual).catch(() => {});
+      void flushProof().then(checkMutual).catch(error => { if (!closed) onError(error); });
       return true;
     }
 
@@ -130,7 +136,7 @@
       if (!Number.isSafeInteger(count) || count < 1) throw new RangeError('Decoded frame count is invalid.');
       decodedFrames = Math.max(decodedFrames, count);
       if (!attempt || !localReady()) return false;
-      void flushProof().then(checkMutual).catch(() => {});
+      void flushProof().then(checkMutual).catch(error => { if (!closed) onError(error); });
       return true;
     }
 

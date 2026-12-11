@@ -135,7 +135,8 @@ final class SereinCallRejoinDriver {
         deadline = nil
         lock.unlock()
 
-        try lifecycle.resumeConnected()
+        // The peer has proved the retained keys, but the new media session must
+        // still exchange signed readiness before the lifecycle can resume.
         do {
             try onVerified()
         } catch {

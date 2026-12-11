@@ -44,24 +44,9 @@ final class SereinAndroidCallMediaController implements AutoCloseable {
                         SereinAndroidCallMediaController.this.closeWithReason(resuming ? 8 : 7);
                     }
                     @Override public void onBidirectionalMediaReady() {
-                        if (resuming) {
-                            // The shared lifecycle is in its reconnect phase: the
-                            // controller resumes it only through completeResume().
-                            SereinAndroidCallMediaController.this.listener.onReconnectMediaReady();
-                            return;
-                        }
-                        try {
-                            SereinAndroidCallMediaController.this.lifecycle.mediaReady();
-                            if (SereinAndroidCallMediaController.this.lifecycle.phase() != SereinCallReconnectWindow.PHASE_CONNECTED)
-                                throw new IllegalStateException("Shared call lifecycle did not reach Connected after media readiness.");
-                            SereinAndroidCallMediaController.this.listener.onStatus("Connected: encrypted "
-                                    + SereinCallAudioProfile.describe(audioProfile)
-                                    + " is flowing in both directions through QUIC/MOQT.");
-                        } catch (RuntimeException incompleteSetup) {
-                            SereinAndroidCallMediaController.this.listener.onFailure(
-                                    "Bidirectional audio exists but authenticated call gates are incomplete; call remains unavailable.");
-                            SereinAndroidCallMediaController.this.closeWithReason(6);
-                        }
+                        // The media session observed a real outbound frame and decoded playback.
+                        // The owning controller exchanges signed readiness before the lifecycle moves.
+                        SereinAndroidCallMediaController.this.listener.onBidirectionalMediaReady();
                     }
                 });
     }

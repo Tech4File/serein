@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "serein-api"
-version = "0.6.18-dev"
+version = "0.6.22-dev"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "serein-call-client"
-version = "0.6.18-dev"
+version = "0.6.22-dev"
 dependencies = [
  "base64 0.22.1",
  "jni",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "serein-core"
-version = "0.6.18-dev"
+version = "0.6.22-dev"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2109,15 +2109,15 @@ dependencies = [
 
 [[package]]
 name = "serein-moq-engine"
-version = "0.6.18-dev"
+version = "0.6.22-dev"
 
 [[package]]
 name = "serein-quic-core"
-version = "0.6.18-dev"
+version = "0.6.22-dev"
 
 [[package]]
 name = "serein-quic-transport"
-version = "0.6.18-dev"
+version = "0.6.22-dev"
 dependencies = [
  "base64 0.22.1",
  "p256",

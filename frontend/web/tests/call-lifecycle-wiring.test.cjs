@@ -21,7 +21,7 @@ test('the Web call flow is gated by the shared core call lifecycle', () => {
   assert.match(app, /callLifecycleGate\(lifecycle=>lifecycle\.confirmLayer1\(\)\)/);
   assert.match(app, /callLifecycleGate\(lifecycle=>lifecycle\.confirmLayer2\(\)\)/);
   // Connected requires mediaReady() AND the core reporting phase === 'connected'
-  assert.match(app, /function markWebCallConnected\(\)[\s\S]*?callLifecycleGate\(lifecycle=>lifecycle\.mediaReady\(\)\)[\s\S]*?if\(callLifecycle\.phase!=='connected'\)\{/);
+  assert.match(app, /function markWebCallConnected\(\)[\s\S]*?lifecycle\.resumeConnected\(\)[\s\S]*?lifecycle\.mediaReady\(\)[\s\S]*?if\(callLifecycle\.phase!=='connected'\)\{/);
   assert.match(app, /setActiveCallStatus\('CONNECTED · ENCRYPTED AUDIO BOTH WAYS'/);
   // every teardown path ends and frees the lifecycle
   assert.match(app, /function releaseCallLifecycle\(reason\)[\s\S]*?lifecycle\.end\(reason\)[\s\S]*?lifecycle\.close\(\)/);
@@ -72,7 +72,7 @@ test('all three clients bound transport loss with the shared reconnect handling'
   assert.match(app, /\},20000\);/);
   assert.match(app, /void attemptCallResume\(\);/);
   assert.match(app, /sendProof:body=>control\.send\('rejoin_proof',\{callId:call\.callId,membershipEpoch:call\.membershipEpoch\|\|1,recipientDeviceId:callPeerDeviceId\(call\),body\}\)/);
-  assert.match(app, /onVerified:\(\)=>restartCallAudioAfterReconnect\(call\)/);
+  assert.match(app, /onVerified:async\(\)=>\{[\s\S]*?await restartCallAudioAfterReconnect\(call\)/);
   assert.match(app, /if\(message\?\.kind==='rejoin_proof'\)/);
   assert.match(app, /endFailedCallReconnect\(\);/);
   assert.match(app, /releaseCallLifecycle\('reconnect_expired'\)/);

@@ -402,7 +402,10 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         UUID call=pendingAudioPermissionCallId;pendingAudioPermissionCallId=null;
         if(call==null||activeControlCallId==null||!activeControlCallId.equals(call))return;
         if(grantResults.length>0&&grantResults[0]==android.content.pm.PackageManager.PERMISSION_GRANTED){startConfirmedAndroidAudio(call);}
-        else setCallStatus("Microphone permission was denied. The endpoint keys are confirmed, but no microphone capture or call connection was started.");
+        else {
+            setCallStatus("Microphone permission was denied. Ending the call; no audio was captured.");
+            endAndroidCallControl();
+        }
     }
 
     private void declineAndroidInvite(){
@@ -423,6 +426,9 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             finishAndroidCallControl("Call-control session closed locally; no media was active.");if(finishAfter)finish();return;
         }
         UUID callId=activeControlCallId;long epoch=activeControlMembershipEpoch;String peerDevice=activeControlPeerDeviceId;
+        // Stop capture and release call keys before waiting for the remote end request.
+        callController.stopActiveCallLocally();
+        callMediaConnected=false;refreshCallActionButtons();
         CompletableFuture<Void> sent=activeControlCallIsCaller?callController.endCall(callId,epoch,peerDevice):callController.leaveCall(callId,epoch,peerDevice);
         sent.whenComplete((ignored,error)->runOnUiThread(()->{
             if(isFinishing())return;
@@ -534,7 +540,7 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         if(contact!=null&&contact.optBoolean("deleted")){toast("This archived conversation is read-only.");return;}
         LinearLayout layout=SereinUi.column(this);layout.setPadding(dp(10),dp(8),dp(10),dp(8));LinearLayout searchRow=SereinUi.row(this);gifSearch=new EditText(this);gifSearch.setSingleLine(true);gifSearch.setTextSize(SereinUi.fontSize(this,16));gifSearch.setHint("Search GIFs");searchRow.addView(gifSearch,new LinearLayout.LayoutParams(0,dp(46),1));Button search=SereinUi.button(this,"Search",true);search.setTextSize(SereinUi.fontSize(this,13));searchRow.addView(search,new LinearLayout.LayoutParams(dp(76),dp(42)));search.setOnClickListener(v->searchNekosGifs());layout.addView(searchRow);
         HorizontalScrollView categories=new HorizontalScrollView(this);categories.setHorizontalScrollBarEnabled(false);gifCategoryRow=new LinearLayout(this);gifCategoryRow.setOrientation(LinearLayout.HORIZONTAL);categories.addView(gifCategoryRow);layout.addView(categories,new LinearLayout.LayoutParams(-1,dp(44)));
-        gifResultsScroll=new ScrollView(this);gifResults=new LinearLayout(this);gifResults.setOrientation(LinearLayout.VERTICAL);gifResultsScroll.addView(gifResults);layout.addView(gifResultsScroll,new LinearLayout.LayoutParams(-1,0,1));gifStatus=SereinUi.text(this,"GIF categories and results load from nekos.best.",10,SereinUi.muted(this),false);layout.addView(gifStatus);
+        gifResultsScroll=new ScrollView(this);gifResults=new LinearLayout(this);gifResults.setOrientation(LinearLayout.VERTICAL);gifResultsScroll.addView(gifResults);layout.addView(gifResultsScroll,new LinearLayout.LayoutParams(-1,0,1));gifStatus=SereinUi.text(this,"GIF categories and results load from nekos.best.",10,SereinUi.muted(this),false);gifStatus.setMaxLines(2);gifStatus.setEllipsize(android.text.TextUtils.TruncateAt.END);layout.addView(gifStatus);
         gifDialog=new Dialog(this);gifDialog.setTitle("GIF picker");gifDialog.setContentView(layout);gifDialog.setCancelable(true);gifDialog.show();if(gifDialog.getWindow()!=null)gifDialog.getWindow().setLayout(Math.min(getResources().getDisplayMetrics().widthPixels-dp(24),dp(560)),(int)(getResources().getDisplayMetrics().heightPixels*.78));
         gifResultsScroll.setOnScrollChangeListener((View view,int x,int y,int oldX,int oldY)->{View child=gifResultsScroll.getChildAt(0);if(child!=null&&y+gifResultsScroll.getHeight()>=child.getHeight()-dp(100))loadNekosGifBatch();});
         if(gifCategories.isEmpty())loadNekosCategories();else{renderNekosCategories();if(gifRows.isEmpty())loadNekosGifBatch();else renderNekosResults();}

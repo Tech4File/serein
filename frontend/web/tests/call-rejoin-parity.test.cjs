@@ -41,7 +41,8 @@ test('all three clients resume through the shared core, never through their own 
   // and only then asks the shared lifecycle to leave Reconnecting.
   assert.match(web, /await outbound\.rejoinTag\(state\.nonce\)/);
   assert.match(web, /await inbound\.verifyRejoin\(peerNonce, peerTag\)/);
-  assert.match(web, /lifecycle\.resumeConnected\(\)/);
+  assert.doesNotMatch(web, /lifecycle\.resumeConnected\(\)/);
+  assert.match(webApp, /lifecycle\.resumeConnected\(\)/);
 
   assert.match(android, /outbound\.rejoinTag\(nonce\)/);
   assert.match(android, /inbound\.verifyRejoin\(nonce, peerTag\)/);
@@ -49,7 +50,7 @@ test('all three clients resume through the shared core, never through their own 
 
   assert.match(ios, /try outbound\.rejoinTag\(nonce: nonce\)/);
   assert.match(ios, /try inbound\.verifyRejoin\(nonce: nonce, peerTag: peerTag\)/);
-  assert.match(ios, /try lifecycle\.resumeConnected\(\)/);
+  assert.doesNotMatch(ios, /try lifecycle\.resumeConnected\(\)/);
 
   // No client computes a MAC or compares tags itself.
   for (const [name, source] of [['web', web], ['android', android], ['ios', ios]]) {

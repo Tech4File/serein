@@ -6,7 +6,6 @@
   const PCM16_PROFILE = 2;
   const PCM16_SAMPLE_RATE = 16_000;
   const PCM16_FRAME_BYTES = 640;
-  const FRAME_HEADER_BYTES = 13;
   const BASE64URL = /^[A-Za-z0-9_-]+$/;
   /// A peer's track may still be being authorized when this side subscribes; the retry budget
   /// is short enough that a real refusal is reported, not hidden.
@@ -127,6 +126,7 @@
     let firstFrameSent = false;
     let firstFrameReceived = false;
     let pcmOut = null;
+    let pcmDownsampleOffset = 0;
     let pcmPlayed = 0;
     let muted = false;
     let readyAnnounced = false;
@@ -175,6 +175,7 @@
         media_kind: 'audio',
         ...(alias == null ? {} : { track_alias: alias }),
       });
+      requireOpen();
       if (!Number.isSafeInteger(result?.request_stream_id) || result.request_stream_id < 0)
         throw new Error('MOQT audio track request did not return a valid stream identifier.');
       const waiter = responseWaiter();
@@ -260,15 +261,19 @@
     /** 48 kHz float capture -> 16 kHz little-endian PCM16 -> 640-byte frames. */
     function queuePcmCapture(input) {
       if (!input || !input.length) return;
-      const target = Math.floor(input.length / 3);
-      if (target < 1) return;
+      // AudioWorklet supplies floats in [-1, 1], not signed 16-bit integers.
+      // Carry the 3:1 resampling phase across 128-sample worklet blocks.
+      const target = Math.max(0, Math.ceil((input.length - pcmDownsampleOffset) / 3));
+      if (target < 1) { pcmDownsampleOffset -= input.length; return; }
       const bytes = new Uint8Array(target * 2);
-      for (let index = 0; index < target; index += 1) {
-        const sample = Math.max(-1, Math.min(1, input[index * 3] / 32768));
+      let source = pcmDownsampleOffset;
+      for (let index = 0; index < target; index += 1, source += 3) {
+        const sample = Math.max(-1, Math.min(1, Number.isFinite(input[source]) ? input[source] : 0));
         const value = Math.max(-32768, Math.min(32767, Math.round(sample * 32767)));
         bytes[index * 2] = value & 0xff;
         bytes[index * 2 + 1] = (value >> 8) & 0xff;
       }
+      pcmDownsampleOffset = source - input.length;
       const merged = new Uint8Array(pcmOut.length + bytes.length);
       merged.set(pcmOut, 0);
       merged.set(bytes, pcmOut.length);
@@ -306,18 +311,13 @@
     function sendPcmFrame(frame) {
       if (closed || !outbound) { frame.fill(0); return; }
       const duration = Math.round(PCM16_FRAME_BYTES / 2 * 1_000_000 / PCM16_SAMPLE_RATE);
-      const timestamp = txTimestamp;
       txTimestamp += duration;
       sendChain = sendChain.then(async () => {
         if (closed) return;
         let clear, encrypted;
         try {
-          clear = new Uint8Array(FRAME_HEADER_BYTES + frame.length);
-          const view = new DataView(clear.buffer);
-          view.setBigUint64(0, BigInt(timestamp), false);
-          view.setUint32(8, duration, false);
-          clear[12] = 1;
-          clear.set(frame, FRAME_HEADER_BYTES);
+          // The shared cross-client audio payload is raw PCM16, not a Web-only header.
+          clear = frame.slice();
           encrypted = outbound.encryptEncodedFrame(clear);
           const packets = await frameObjects(encrypted);
           if (!packets.length || packets.length > 4) throw new Error('Encrypted PCM frame packet count is invalid.');
@@ -401,7 +401,6 @@
       frame.copyTo(encoded);
       const timestamp = frame.timestamp;
       const duration = frame.duration || 20000;
-      const keyFrame = frame.type === 'key';
       frame.close();
       sendChain = sendChain.then(async () => {
         if (closed) return;
@@ -409,12 +408,8 @@
         try {
           if (!Number.isSafeInteger(timestamp) || timestamp < 0 || !Number.isSafeInteger(duration) || duration < 1 || duration > 120000)
             throw new Error('Opus encoder returned invalid frame timing.');
-          clear = new Uint8Array(13 + encoded.length);
-          const view = new DataView(clear.buffer);
-          view.setBigUint64(0, BigInt(timestamp), false);
-          view.setUint32(8, duration, false);
-          clear[12] = keyFrame ? 1 : 0;
-          clear.set(encoded, 13);
+          // Native decoders consume the raw Opus packet; timing is local metadata.
+          clear = encoded.slice();
           encrypted = outbound.encryptEncodedFrame(clear);
           packets = await frameObjects(encrypted);
           if (!packets.length || packets.length > 300) throw new Error('Encrypted audio frame packet count is invalid.');
@@ -457,17 +452,17 @@
         let clear;
         try {
           clear = inbound.decryptEncodedFrame(complete);
-          if (clear.length < 14) throw new Error('Decrypted audio frame is truncated.');
-          const view = new DataView(clear.buffer, clear.byteOffset, clear.byteLength);
-          const timestampBig = view.getBigUint64(0, false);
-          const duration = view.getUint32(8, false);
-          const frameType = clear[12];
-          if (timestampBig > BigInt(Number.MAX_SAFE_INTEGER) || duration < 1 || duration > 120000 || frameType > 1)
-            throw new Error('Decrypted audio frame metadata is invalid.');
-          const timestamp = Number(timestampBig);
-          rxTimestamp = Math.max(rxTimestamp, timestamp + duration);
-          if (audioProfile === PCM16_PROFILE) playPcm16(clear.subarray(FRAME_HEADER_BYTES));
-          else decoder.decode(new global.EncodedAudioChunk({ type: frameType ? 'key' : 'delta', timestamp, duration, data: clear.subarray(13) }));
+          if (audioProfile === PCM16_PROFILE) {
+            if (clear.length < 2 || clear.length % 2 || clear.length > PCM16_FRAME_BYTES * 4)
+              throw new Error('Decrypted PCM audio frame is invalid.');
+            playPcm16(clear);
+          } else {
+            if (clear.length < 1 || clear.length > 1275) throw new Error('Decrypted Opus packet is invalid.');
+            const timestamp = rxTimestamp;
+            const duration = 20000;
+            rxTimestamp += duration;
+            decoder.decode(new global.EncodedAudioChunk({ type: 'key', timestamp, duration, data: clear }));
+          }
         } finally { complete.fill(0); clear?.fill(0); }
       } finally { packet.fill(0); }
       return true;
@@ -492,7 +487,9 @@
           return request;
         } catch (error) {
           last = error;
-          if (closed || Date.now() + SUBSCRIBE_RETRY_INTERVAL_MS > deadline) break;
+          // Only error 1 is the relay's deliberately indistinguishable
+          // not-authorized / peer-not-published response; all others fail now.
+          if (closed || error.code !== 1 || Date.now() + SUBSCRIBE_RETRY_INTERVAL_MS > deadline) break;
           onStatus('WAITING FOR PEER AUDIO TRACK · NOT CONNECTED',
             'The relay has not authorized the peer\'s audio track yet; the subscription is being retried inside its setup window.');
           await new Promise(resolve => global.setTimeout(resolve, SUBSCRIBE_RETRY_INTERVAL_MS));
@@ -519,21 +516,31 @@
         const trackRole = initiator ? 0 : 1;
         outbound = handshake.mediaSession(trackRole, AUDIO_KIND);
         inbound = handshake.mediaSession(1 - trackRole, AUDIO_KIND);
-        reassembler = await core.createCallPacketReassembler();
+        const nextReassembler = await core.createCallPacketReassembler();
+        if (closed) { nextReassembler.close(); throw new Error('Call audio session is closed.'); }
+        reassembler = nextReassembler;
         // Publish first and wait for the relay to authorize it, then subscribe: a subscription
         // for a track the peer has not published yet is refused, so the two ends must not race
         // each other into that window.
         const publish = await requestTrack('publish', localDeviceId, TRACK_ALIAS);
+        requireOpen();
         publishStreamId = publish.streamId;
         await publish.response;
+        requireOpen();
         const subscribe = await subscribeWithRetry();
+        requireOpen();
         subscribeStreamId = subscribe.streamId;
         await subscribe.response;
-        stream = await global.navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 48000 }, video: false });
+        requireOpen();
+        const nextStream = await global.navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 48000 }, video: false });
+        if (closed) { for (const track of nextStream.getTracks()) track.stop(); throw new Error('Call audio session is closed.'); }
+        stream = nextStream;
         context = audioContextFactory({ sampleRate: 48000 });
         if (context.sampleRate !== 48000) throw new Error('This browser cannot provide a 48 kHz audio clock for the selected Opus profile.');
         await context.resume();
+        requireOpen();
         await context.audioWorklet.addModule(new URL('call-audio-worklet.js', global.location.href));
+        requireOpen();
         source = context.createMediaStreamSource(stream);
         tap = new global.AudioWorkletNode(context, 'serein-audio-tap', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1] });
         mutedGain = context.createGain(); mutedGain.gain.value = 0;
@@ -554,6 +561,7 @@
           noteLocalMediaReady();
         } else {
           const support = await global.AudioEncoder.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000 });
+          requireOpen();
           if (!support?.supported) throw new Error('This browser does not provide the required 48 kHz mono Opus encoder.');
           encoder = new global.AudioEncoder({ output: queueEncryptedFrame, error: error => onStatus('AUDIO ENCODER FAILED · NOT CONNECTED', error.message || 'Opus encoder failed.') });
           encoder.configure(support.config);

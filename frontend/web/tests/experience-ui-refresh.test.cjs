@@ -52,8 +52,8 @@ test('web and native sign-in make server connection an obvious bordered control'
 test('contact-profile header aligns navigation and title, with modern SVG action buttons and restrained palette', () => {
   assert.match(html, /id="profileBack"[^>]*aria-label="Back to conversation"[\s\S]*?<svg/);
   assert.match(html, /id="profileClose"[^>]*aria-label="Close contact profile"[\s\S]*?<svg/);
-  assert.match(html, /id="profileAudio" class="profile-action"[^>]*aria-label="Test audio call readiness"[\s\S]*?<svg/);
-  assert.match(html, /id="profileVideo" class="profile-action"[^>]*aria-label="Test video call readiness"[\s\S]*?<svg/);
+  assert.match(html, /id="profileAudio" class="profile-action"[^>]*aria-label="Audio call"[\s\S]*?<svg/);
+  assert.match(html, /id="profileVideo" class="profile-action"[^>]*aria-label="Video call"[\s\S]*?<svg/);
   assert.match(html, /id="callReadinessDialog"[\s\S]*?CALL NOT STARTED[\s\S]*?Browser audio is opt-in and gated by the shared call lifecycle[\s\S]*?QUIC\/MOQT/);
   // The surface is a call stage (avatar, name, timer, docked controls) in both themes,
   // not the old preview card.

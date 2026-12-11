@@ -110,3 +110,37 @@ test('an unknown platform is refused instead of falling back to the web table', 
   assert.throws(() => api.requirementsFor('windows', 'audio'), RangeError);
   assert.throws(() => api.evaluate('symbian', 'audio', {}), RangeError);
 });
+
+test('explicit capture request asks the browser for the right devices and stops every temporary track', async () => {
+  const api = load();
+  for (const video of [false, true]) {
+    const stopped = [];
+    const tracks = [{kind: 'audio', stop() { stopped.push('audio'); }},
+      ...(video ? [{kind: 'video', stop() { stopped.push('video'); }}] : [])];
+    let requested;
+    const environment = {isSecureContext: true, navigator: {mediaDevices: {getUserMedia: async constraints => {
+      requested = constraints;
+      return {getTracks: () => tracks, getAudioTracks: () => tracks.filter(x => x.kind === 'audio'),
+        getVideoTracks: () => tracks.filter(x => x.kind === 'video')};
+    }}}};
+    await api.requestCapture(video ? 2 : 1, environment);
+    assert.equal(requested.audio, true);
+    assert.equal(requested.video, video);
+    assert.deepEqual(stopped, video ? ['audio', 'video'] : ['audio']);
+  }
+});
+
+test('capture denial and missing tracks fail closed and do not retain capture', async () => {
+  const api = load();
+  const denied = {isSecureContext: true, navigator: {mediaDevices: {getUserMedia: async () => {
+    const error = new Error('denied'); error.name = 'NotAllowedError'; throw error;
+  }}}};
+  await assert.rejects(api.requestCapture(1, denied), /browser site settings/);
+  let stopped = false;
+  const missing = {isSecureContext: true, navigator: {mediaDevices: {getUserMedia: async () => ({
+    getAudioTracks: () => [], getVideoTracks: () => [], getTracks: () => [{stop() { stopped = true; }}]
+  })}}};
+  await assert.rejects(api.requestCapture(1, missing), /usable track/);
+  assert.equal(stopped, true);
+  await assert.rejects(api.requestCapture(1, {isSecureContext: false}), /secure HTTPS/);
+});

@@ -47,7 +47,7 @@ final class SereinCallNativeTransport: @unchecked Sendable {
 
     func sendMediaObject(trackAlias: UInt64, membershipEpoch: UInt64, objectID: UInt64, encryptedFragment: Data) throws {
         lock.lock(); defer { lock.unlock() }
-        guard let handle, trackAlias > 0, membershipEpoch > 0, !encryptedFragment.isEmpty, encryptedFragment.count <= 900 else { throw SereinCoreBridge.RatchetError.invalidInput }
+        guard let handle, trackAlias > 0, membershipEpoch > 0, !encryptedFragment.isEmpty, encryptedFragment.count <= 946 else { throw SereinCoreBridge.RatchetError.invalidInput }
         let result = encryptedFragment.withUnsafeBytes { raw in
             serein_call_client_send_media_object(handle, trackAlias, membershipEpoch, objectID,
                 raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count)

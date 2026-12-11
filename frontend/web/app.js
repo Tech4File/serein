@@ -1029,7 +1029,6 @@
     const status=String(activeCallState.status||'');
     if(/DECLINED/.test(status))return 'declined';
     if(/ENDED|LEFT|EXPIRED|FAILED|REJECTED|TERMINATED/.test(status))return 'ended';
-    if(/^CONNECTED/.test(status))return 'connected';
     if(/RINGING/.test(status))return 'ringing';
     if(/CALLING/.test(status))return 'calling';
     return 'connecting';
@@ -1039,6 +1038,8 @@
     if(!shell)return;
     const phase=callStagePhase();
     shell.dataset.callPhase=phase;
+    const security=$('callSecurityLabel');
+    if(security)security.textContent=phase==='connected'?'End-to-end encrypted':activeCallState?.endpointSetupVerified?'Encryption keys verified':'Encryption not active';
     // The accessible name of the stage follows the phase too: a screen reader must not read
     // "Call" while the call is ringing.
     const label=$('callPreviewStatus');
@@ -1058,6 +1059,10 @@
     const answer=$('callStartControl');
     const audio=$('callAudioStart');
     const live=!!activeCallState;
+    $('callActiveDock').hidden=!live;
+    $('callPreviewMode').hidden=true;
+    $('callPreviewMinimize').hidden=!live;
+    $('callHeaderAddPerson').disabled=true; // Group key handoff is not implemented.
     if(answer){answer.hidden=live;}
     if(audio){
       // "Enable encrypted audio" is the one step a caller must take, so it is the primary
@@ -1099,6 +1104,7 @@
   let callDecodedInboundFrames=0;
   /** Mutual media-readiness attempt for the current call (shared-core state machine). */
   let callMediaReadiness=null;
+  let pendingCallMediaDeclaration=null;
   const callDeadlines=window.SereinCallDeadlines?.create({onExpire:async({callId,phase})=>{
     if(phase==='ringing'){
       if(activeCallState?.callId===callId){
@@ -1251,48 +1257,27 @@
   }
   function renderCallPreviewMinibar(){
     const bar=$('callPreviewMinimized');
-    const visible=!!callPreviewState?.minimized;
-    bar.hidden=!visible;
-    if(!visible)return;
-    const active=!!activeCallState&&activeCallState.callId===callPreviewState.callId;
-    bar.setAttribute('aria-label',active?'Minimized active call':'Minimized call preview');
-    // The reference behaviour: while a call runs, the chat keeps a bar that says so and takes
-    // you back. The bar's own timer keeps ticking so the call is never "somewhere else".
+    const active=!!callPreviewState?.minimized && !!activeCallState && activeCallState.callId===callPreviewState.callId && activeCallState.requestSent!==false;
+    bar.hidden=!active;
+    if(!active)return;
+    bar.setAttribute('aria-label','Minimized active call');
     const elapsed=callLifecycle?.connectedElapsedMs;
-    $('callPreviewMiniBadge').textContent=active
-      ?(callLifecycle?.phase==='connected'?'Tap to return to call':'Call in progress')
-      :'Call preview';
-    // A video request is carried as audio in this build, so the bar must not call a running
-    // call "Video" simply because video was asked for: the label describes what is happening,
-    // not what was requested.
-    const kindLabel=active
-      ?(callPreviewState.mediaKind===1?'Audio call':'Audio call (video requested)')
-      :(callPreviewState.mediaKind===1?'Audio preview':'Video preview');
-    $('callPreviewMiniTitle').textContent=`${kindLabel} · ${callPreviewState.name}`;
-    $('callPreviewMiniDetail').textContent=active
-      ?`${activeCallState.status}${typeof elapsed==='number'?` · ${formatCallDuration(elapsed)}`:''}`
-      :'No call is active; this is only a screen preview.';
-    $('callPreviewResume').textContent=active?'Return to call':'Return to preview';
-    $('callPreviewDismiss').textContent=active?'End':'×';
-    $('callPreviewDismiss').setAttribute('aria-label',active?'End active call':'Close call preview');
+    $('callPreviewMiniBadge').textContent=callLifecycle?.phase==='connected'?'Tap to return to call':'Call in progress';
+    $('callPreviewMiniTitle').textContent=`${callPreviewState.mediaKind===2?'Video call':'Audio call'} · ${callPreviewState.name}`;
+    $('callPreviewMiniDetail').textContent=`${activeCallState.status}${callLifecycle?.phase==='connected'&&typeof elapsed==='number'?` · ${formatCallDuration(elapsed)}`:''}`;
+    $('callPreviewResume').textContent='Return to call';
+    $('callPreviewDismiss').textContent='End';
+    $('callPreviewDismiss').setAttribute('aria-label','End active call');
   }
   function setCallPreviewMode(mediaKind){
     callReadinessMode=mediaKind;
     if(callPreviewState)callPreviewState.mediaKind=mediaKind;
     const audio=mediaKind===1;
-    // The stage is titled with the peer's name; the mode is the substatus line, so the
-    // mode switch updates that rather than a separate heading.
-    const modeNote=$('callPreviewModeNote');
-    if(modeNote&&!activeCallState)modeNote.textContent=audio?'Audio call · microphone off':'Video call request · audio only in this build';
     $('callPreviewAudio').setAttribute('aria-pressed',String(audio));
     $('callPreviewVideo').setAttribute('aria-pressed',String(!audio));
-    $('callPreviewVideo').disabled=true;
-    $('callPreviewVideo').title='Video media is not implemented in this build; outbound calls are placed as audio calls.';
-    $('callPreviewModeNote').textContent=audio
-      ?'Audio call · microphone off until you enable it'
-      :'Video call request from the peer · this build carries audio only and never opens the camera';
+    $('callPreviewModeNote').textContent=audio?'Audio call':'Video calling is not yet available';
     renderCallVideoStage();
-    $('callAddPerson').hidden=!(callPreviewState||activeCallState);
+    $('callAddPerson').hidden=true;
     renderCallPreviewMinibar();
   }
 
@@ -1388,29 +1373,6 @@
     return participants;
   }
   const MEDIA_KIND_AUDIO=1,MEDIA_KIND_VIDEO=2;
-  /**
-   * The web client's call-permission state, evaluated against the shared requirement table.
-   *
-   * A secure context is provable synchronously; the microphone and camera grants are only
-   * knowable by asking, so they are reported as `prompt` here and the actual request happens
-   * when the media session starts. Notifications are queried when the browser exposes the
-   * Permissions API, and are never allowed to block a call.
-   */
-  function callPermissionState(mediaKind=callReadinessMode){
-    const states={};
-    if(globalThis.isSecureContext!==undefined)states.secure_context=globalThis.isSecureContext?'granted':'denied';
-    else states.secure_context='prompt';
-    states.microphone='prompt';
-    if((mediaKind===2)||mediaKind==='video')states.camera='prompt';
-    const permissionApi=globalThis.navigator?.permissions;
-    if(permissionApi&&typeof permissionApi.query==='function'){
-      const notificationPermission=globalThis.Notification?.permission;
-      if(notificationPermission==='granted')states.notifications='granted';
-      else if(notificationPermission==='denied')states.notifications='denied';
-    }
-    try{return globalThis.SereinCallPermissions.evaluate('web',mediaKind===2?'video':'audio',states);}
-    catch{return {ready:true,blocking:[],degraded:[],toRequest:[]};}
-  }
   /// The honest answer when the evidence ledger itself is missing: nothing has been proven.
   const NO_MEDIA_EVIDENCE=false;
   /**
@@ -1474,7 +1436,7 @@
     // once there is more than one other person to arrange.
     // A live video plane keeps the stage up even if the last state render only knows an audio
     // profile: the camera is running and its preview must not be hidden underneath it.
-    const show=callReadinessMode===2||callStageParticipants().length>2||!!callVideoMediaChannel;
+    const show=!!activeCallState&&(callStageParticipants().length>2||!!callVideoMediaChannel);
     mount.hidden=!show;
     if(!show){
       if(callVideoStageView){callVideoStageView.destroy();callVideoStageView=null;}
@@ -1607,7 +1569,19 @@
     if(message?.kind==='media_ready'){
       // Mutual media readiness travels in the same signed channel as the key setup;
       // it is only meaningful for the call this page currently holds open.
-      if(!callMediaReadiness||!activeCallState||message.callId!==activeCallState.callId)return;
+      if(!activeCallState||message.callId!==activeCallState.callId)return;
+      if(message.membershipEpoch!==(activeCallState.membershipEpoch||1)
+        ||message.senderDeviceId!==callPeerDeviceId(activeCallState)
+        ||message.senderUserId!==activeCallState.contactId
+        ||message.recipientDeviceId!==state.device.id)
+        throw new Error('Media readiness does not match the active peer and epoch.');
+      if(!callMediaReadiness){
+        // A peer can declare readiness before this device starts its own audio.
+        // Proof cannot precede our declaration; bound and validate the single pending item.
+        if(message.phase!==1||pendingCallMediaDeclaration)throw new Error('Unexpected or duplicate early media readiness control.');
+        pendingCallMediaDeclaration={callId:message.callId,phase:message.phase,payload:message.payload.slice()};
+        return;
+      }
       await callMediaReadiness.acceptPeer({phase:message.phase,payload:message.payload});
       return;
     }
@@ -1625,6 +1599,10 @@
     }
     if(message?.kind==='rejoin_proof'){
       if(!callRejoinSession||activeCallState?.callId!==message.callId)return;
+      if(message.membershipEpoch!==(activeCallState.membershipEpoch||1)
+        ||message.senderDeviceId!==callPeerDeviceId(activeCallState)
+        ||message.senderUserId!==activeCallState.contactId||message.recipientDeviceId!==state.device.id)
+        throw new Error('Reconnect proof does not match the active peer and epoch.');
       // The consumer already verified the signature, pinned identity, route, and
       // replay for this envelope; the payload is the canonical [0x52, nonce, tag].
       await callRejoinSession.acceptPeerProof(message.payload);
@@ -1809,13 +1787,21 @@
     callRejoinSession=window.SereinCallRejoin.createCallRejoin({
       core:window.SereinCore,outbound,inbound,lifecycle:callLifecycle,
       sendProof:body=>control.send('rejoin_proof',{callId:call.callId,membershipEpoch:call.membershipEpoch||1,recipientDeviceId:callPeerDeviceId(call),body}),
-      onVerified:()=>restartCallAudioAfterReconnect(call),
+      onVerified:async()=>{
+        if(activeCallState!==call || callLifecycle?.phase!=='reconnecting')throw new Error('Call reconnect context expired.');
+        const epoch=call.membershipEpoch||1;
+        if(!callLifecycleGate(lifecycle=>lifecycle.peerIdentityVerified())
+          ||!callLifecycleGate(lifecycle=>lifecycle.verifyMembershipEpoch(epoch,epoch))
+          ||!callLifecycleGate(lifecycle=>lifecycle.confirmLayer1())
+          ||!callLifecycleGate(lifecycle=>lifecycle.confirmLayer2()))throw new Error('Reconnect gates could not be re-armed.');
+        await restartCallAudioAfterReconnect(call);
+      },
       onExpired:async reason=>{
         if(activeCallState?.callId===call.callId)
           setActiveCallStatus('RECONNECT FAILED · CALL ENDED',`${reason}. The call was ended instead of pretending it is still connected.`);
         endFailedCallReconnect();
       },
-      onStatus:(label,detail)=>setActiveCallStatus(label,detail),
+      onStatus:(label,detail)=>{if(activeCallState===call && callLifecycle?.phase==='reconnecting')setActiveCallStatus(label,detail);},
     });
     try{await callRejoinSession.begin();}
     catch(error){
@@ -1828,12 +1814,14 @@
     if(!callHandshakeCoordinator?.mediaReady||!callSessionTransport)
       throw new Error('The re-established session lost its confirmed endpoint media state.');
     if(callAudioSession?.started)return;
-    callAudioSession=window.SereinCallAudioSession.create({
+    const audioProfile=await resolveCallAudioProfile(state.contacts.find(item=>item.id===call.contactId)||state.selected);
+    if(activeCallState!==call || !callSessionTransport)throw new Error('Call ended during reconnect.');
+    const session=window.SereinCallAudioSession.create({
       core:window.SereinCore,transport:callSessionTransport,handshake:callHandshakeCoordinator,
       onLevel:noteCallAudioLevel,
       callId:call.callId,membershipEpoch:call.membershipEpoch||1,
       localDeviceId:state.device.id,peerDeviceId:crewPeerDeviceId(call),initiator:!!call.isCaller,
-      audioProfile:await resolveCallAudioProfile(state.contacts.find(item=>item.id===call.contactId)||state.selected),
+      audioProfile,
       onStatus:(label,detail)=>setActiveCallStatus(label,detail),
       onLocalMediaReady:()=>callMediaReadiness?.noteLocalMedia({encoderStarted:true,decoderReady:true}),
       onInboundFrameDecoded:frames=>{if(Number.isInteger(frames)&&frames>=0)callDecodedInboundFrames=Math.max(callDecodedInboundFrames,frames);callMediaReadiness?.noteInboundFrameDecoded(frames);},
@@ -1843,10 +1831,18 @@
         startCallDuration();refreshWebCallControls();
       },
     });
-    await callAudioSession.start();
-    // A reconnect clears the lifecycle's media proof, so the re-established session
-    // must earn its own mutual readiness before Connected is claimed again.
-    await startCallMediaReadiness(call);
+    callAudioSession=session;
+    // Set up the new proof attempt before the audio callbacks can fire.
+    try {
+      await startCallMediaReadiness(call);
+      if(activeCallState!==call || callAudioSession!==session)throw new Error('Call ended during reconnect.');
+      await session.start();
+      if(activeCallState!==call || callAudioSession!==session)throw new Error('Call ended during reconnect.');
+    } catch(error) {
+      if(callAudioSession===session){stopCallMediaReadiness();callAudioSession=null;}
+      await session.stop().catch(()=>{});
+      throw error;
+    }
     $('callAudioStart').textContent='Stop audio';
     refreshWebCallControls();
   }
@@ -1856,16 +1852,17 @@
    * audio; only the peer's signed proof can make the call Connected.
    */
   async function startCallMediaReadiness(call){
-    stopCallMediaReadiness();
+    stopCallMediaReadiness(true);
     callDecodedInboundFrames=0;
-    if(!callAudioSession||!callSessionControl||!window.SereinCallMediaReadiness)return null;
+    if(!callAudioSession||!callSessionControl||!window.SereinCallMediaReadiness)throw new Error('Signed media readiness is unavailable.');
     const peerDeviceId=callPeerDeviceId(call);
-    if(!peerDeviceId)return null;
+    if(!peerDeviceId)throw new Error('The verified call peer is unavailable.');
     const readiness=window.SereinCallMediaReadiness.create({
       core:window.SereinCore,callId:call.callId,membershipEpoch:call.membershipEpoch||1,
       recipientDeviceId:peerDeviceId,mediaProfile:callAudioSession.mediaProfile,
       sendBody:body=>callSessionControl.sendMediaReadiness({callId:call.callId,membershipEpoch:call.membershipEpoch||1,recipientDeviceId:peerDeviceId,body}),
       onStatus:(label,detail)=>setActiveCallStatus(label,detail),
+      onError:error=>{if(activeCallState===call)void failEndpointCallSetup(error);},
       onMutual:()=>{
         if(!activeCallState||activeCallState.callId!==call.callId)return;
         // The audio session can only decode what the QUIC companion really received.
@@ -1881,9 +1878,15 @@
     });
     callMediaReadiness=readiness;
     await readiness.begin();
+    if(pendingCallMediaDeclaration){
+      const pending=pendingCallMediaDeclaration;pendingCallMediaDeclaration=null;
+      try { if(pending.callId===call.callId)await readiness.acceptPeer(pending); }
+      finally { pending.payload.fill(0); }
+    }
     return readiness;
   }
-  function stopCallMediaReadiness(){
+  function stopCallMediaReadiness(preservePending=false){
+    if(!preservePending && pendingCallMediaDeclaration){pendingCallMediaDeclaration.payload.fill(0);pendingCallMediaDeclaration=null;}
     if(!callMediaReadiness)return;
     try{callMediaReadiness.close();}catch{/* already closed */}
     callMediaReadiness=null;
@@ -2044,7 +2047,10 @@
   }
   function markWebCallConnected(){
     if(!activeCallState)return;
-    if(!callLifecycleGate(lifecycle=>lifecycle.mediaReady()))return;
+    if(!callLifecycleGate(lifecycle=>{
+      if(lifecycle.phase==='reconnecting')lifecycle.resumeConnected();
+      else lifecycle.mediaReady();
+    }))return;
     if(callLifecycle.phase!=='connected'){
       setActiveCallStatus('LOCAL MEDIA READY · PEER PROOF PENDING','This endpoint is capturing and playing encrypted audio, but the peer has not yet signed the readiness proof for this call. The call is not shown as Connected until it does.');
       return;
@@ -2325,35 +2331,48 @@
     const button=$('callStartControl'),status=$('callControlStatus');
     if(!contact||contact.deleted||contact.blocked||contact.historyOnly){status.textContent='Calls are available only in an active contact chat.';return;}
     if(activeCallState){status.textContent='A call-control session is already active.';return;}
-    const devices=contact.devices.filter(device=>device?.id&&device.id!==state.device?.id).map(device=>device.id);
+    const devices=(Array.isArray(contact.devices)?contact.devices:[]).filter(device=>device?.id&&device.id!==state.device?.id).map(device=>device.id);
     if(!devices.length){status.textContent='No other signed-in device is currently listed for this contact.';return;}
-    // Permission requirements are stated before anything opens, not discovered mid-call: the
-    // mandatory set blocks here (nothing is sent, no room is created), and the optional set is
-    // reported so the caller knows what may degrade. Web notifications are never mandatory.
-    const permissions=callPermissionState();
-    if(!permissions.ready){
-      status.textContent=`A call cannot start until these are allowed: ${permissions.blocking.map(item=>item.id.replace(/_/g,' ')).join(', ')}.`;
+    if(callReadinessMode===2){
+      status.textContent='Video calling is not available yet. No call was started and camera access was not requested.';
       return;
     }
+    // Explicit user action: request actual browser permission, then release the temporary
+    // tracks. Capture for media starts only after endpoint key confirmation.
+    const view=callPreviewState;
+    button.disabled=true;
+    status.textContent=callReadinessMode===2?'Requesting microphone and camera access…':'Requesting microphone access…';
+    try {
+      if(!window.SereinCallPermissions?.requestCapture)throw new Error('The browser permission module is unavailable.');
+      await window.SereinCallPermissions.requestCapture(callReadinessMode);
+    } catch(error) {
+      status.textContent=error.message||'Could not request media permissions.';
+      button.disabled=false;
+      return;
+    }
+    if(callPreviewState!==view || !$('callReadinessDialog').open){button.disabled=false;return;}
     button.disabled=true;status.textContent='Opening authenticated QUIC/MOQT and preparing a signed invite…';
     try{
       await ensureCallSession();
+      if(callPreviewState!==view || !$('callReadinessDialog').open){button.disabled=false;return;}
       const callId=crypto.randomUUID(),recipientDeviceId=[...devices].sort()[0];
-      activeCallState={callId,contactId:contact.id,name:contact.name||contact.username,mediaMode:callReadinessMode,recipientDeviceId,isCaller:true,membershipEpoch:1,status:'CALLING · REQUEST SENT'};
+      activeCallState={callId,contactId:contact.id,name:contact.name||contact.username,mediaMode:callReadinessMode,recipientDeviceId,isCaller:true,requestSent:false,membershipEpoch:1,status:'CALLING · REQUEST SENT'};
       await ensureCallLifecycle(callId);
       callPreviewState={...(callPreviewState||{}),contactId:contact.id,name:contact.name||contact.username,mediaKind:callReadinessMode,callId,minimized:false};
       await callSessionControl.createOneToOne({callId,recipientUserId:contact.id,recipientDeviceIds:devices,mediaMode:callReadinessMode});
+      if(!activeCallState || activeCallState.callId!==callId)return;
+      activeCallState.requestSent=true;
       callDeadlines?.arm(callId,'ringing');
       $('callAudioStart').disabled=true;$('callAudioStart').textContent='Waiting for endpoint setup';
       $('callPreviewStatus').textContent='CALLING · WAITING FOR HUB';
       $('callPreviewModeNote').textContent='Signed call request sent through QUIC/MOQT. No camera, microphone, endpoint setup, or media is active.';$('callPreviewAudio').disabled=true;$('callPreviewVideo').disabled=true;
       status.textContent='Signed call request sent through the authenticated QUIC session. Waiting for the hub response; no media is active.';
-      button.textContent='End call request';button.disabled=false;
+      button.textContent='End call request';button.disabled=false;paintCallStagePhase();paintCallDock();
     }catch(error){
       activeCallState=null;
       if(callPreviewState)callPreviewState.callId=null;
       status.textContent=`Call request was not started: ${error.message||'authenticated QUIC companion unavailable'}`;
-      button.disabled=false;
+      button.disabled=false;paintCallStagePhase();paintCallDock();
     }
   }
   /**
@@ -2459,39 +2478,50 @@
       setActiveCallStatus('AUDIO STOPPED · NOT CONNECTED','Microphone capture and audio playback stopped. The signed call setup remains active.');
       return;
     }
-    button.disabled=true;$('callControlStatus').textContent='Requesting microphone permission and negotiating encrypted audio tracks…';
+    button.disabled=true;$('callControlStatus').textContent='Starting encrypted audio tracks…';
+    const call=activeCallState;
+    let session=null;
     try{
-      const peerDeviceId=callPeerDeviceId(activeCallState);
-      callAudioSession=window.SereinCallAudioSession.create({
+      const peerDeviceId=callPeerDeviceId(call);
+      const audioProfile=await resolveCallAudioProfile(state.contacts.find(item=>item.id===call.contactId)||state.selected);
+      if(activeCallState!==call || !callHandshakeCoordinator?.mediaReady || !callSessionTransport)
+        throw new Error('Call ended during audio setup.');
+      session=window.SereinCallAudioSession.create({
         core:window.SereinCore,transport:callSessionTransport,handshake:callHandshakeCoordinator,
         onLevel:noteCallAudioLevel,
-        callId:activeCallState.callId,membershipEpoch:activeCallState.membershipEpoch||1,
-        localDeviceId:state.device.id,peerDeviceId,initiator:!!activeCallState.isCaller,
-        audioProfile:await resolveCallAudioProfile(state.contacts.find(item=>item.id===activeCallState.contactId)||state.selected),
-        onStatus:(label,detail)=>{setActiveCallStatus(label,detail);$('callControlStatus').textContent=detail;},
-        // Local evidence for the readiness proof: a live encoder+decoder pair and a
-        // frame that really decoded from the peer. Neither is inferred from setup.
-        onLocalMediaReady:()=>callMediaReadiness?.noteLocalMedia({encoderStarted:true,decoderReady:true}),
-        onInboundFrameDecoded:frames=>{if(Number.isInteger(frames)&&frames>=0)callDecodedInboundFrames=Math.max(callDecodedInboundFrames,frames);callMediaReadiness?.noteInboundFrameDecoded(frames);},
-        onReady:()=>markWebCallConnected(),
+        callId:call.callId,membershipEpoch:call.membershipEpoch||1,
+        localDeviceId:state.device.id,peerDeviceId,initiator:!!call.isCaller,audioProfile,
+        onStatus:(label,detail)=>{if(activeCallState===call){setActiveCallStatus(label,detail);$('callControlStatus').textContent=detail;}},
+        onLocalMediaReady:()=>{if(activeCallState===call)callMediaReadiness?.noteLocalMedia({encoderStarted:true,decoderReady:true});},
+        onInboundFrameDecoded:frames=>{if(activeCallState!==call)return;if(Number.isInteger(frames)&&frames>=0)callDecodedInboundFrames=Math.max(callDecodedInboundFrames,frames);callMediaReadiness?.noteInboundFrameDecoded(frames);},
+        onReady:()=>{if(activeCallState===call)markWebCallConnected();},
       });
-      await callAudioSession.start();
-      await startCallMediaReadiness(activeCallState);
+      callAudioSession=session;
+      await startCallMediaReadiness(call);
+      if(activeCallState!==call || callAudioSession!==session)throw new Error('Call ended during audio setup.');
+      await session.start();
+      if(activeCallState!==call || callAudioSession!==session)throw new Error('Call ended during audio setup.');
       refreshWebCallControls();
       button.textContent='Stop audio';
     }catch(error){
-      stopCallMediaReadiness();
-      if(callAudioSession){await callAudioSession.stop().catch(()=>{});callAudioSession=null;}
-      setActiveCallStatus('AUDIO START FAILED · NOT CONNECTED',error.message||'Audio capture or media setup failed.');
-      $('callControlStatus').textContent=error.message||'Audio capture or media setup failed.';
-      button.textContent='Enable encrypted audio';
+      if(callAudioSession===session && session){stopCallMediaReadiness();callAudioSession=null;}
+      if(session)await session.stop().catch(()=>{});
+      if(activeCallState===call){
+        setActiveCallStatus('AUDIO START FAILED · NOT CONNECTED',error.message||'Audio capture or media setup failed.');
+        $('callControlStatus').textContent=error.message||'Audio capture or media setup failed.';
+        button.textContent='Enable encrypted audio';
+      }
     }finally{button.disabled=false;}
   }
   async function endCallControl(){
     stopCallVideoPlane();
     const button=$('callStartControl'),status=$('callControlStatus');
     if(!activeCallState||!callSessionControl){status.textContent='There is no active call-control session to end.';return;}
-    button.disabled=true;status.textContent='Sending signed end/leave request over QUIC/MOQT…';
+    button.disabled=true;status.textContent='Stopping local audio and sending signed end/leave request…';
+    const stoppedAudio=callAudioSession;
+    callAudioSession=null;
+    stopCallMediaReadiness();
+    if(stoppedAudio)await stoppedAudio.stop().catch(()=>{});
     try{
       const call=activeCallState;
       if(call.isCaller)await callSessionControl.endCall({callId:call.callId,membershipEpoch:call.membershipEpoch||1,recipientDeviceId:callPeerDeviceId(call)});
@@ -2514,8 +2544,13 @@
   async function answerIncomingCall(){
     const invite=incomingCallState;
     if(!invite)return;
-    const button=$('callAnswerIncoming');button.disabled=true;$('incomingCallStatus').textContent='Claiming this device’s answer through the authenticated QUIC hub…';
+    const button=$('callAnswerIncoming');button.disabled=true;
+    $('incomingCallStatus').textContent='Requesting microphone access…';
     try{
+      if(!window.SereinCallPermissions?.requestCapture)throw new Error('The browser permission module is unavailable.');
+      await window.SereinCallPermissions.requestCapture(1);
+      if(incomingCallState!==invite){button.disabled=false;return;}
+      $('incomingCallStatus').textContent='Claiming this device’s answer through the authenticated QUIC hub…';
       await ensureCallSession();
       const contact=invite.contact;
       activeCallState={callId:invite.call_id,contactId:contact.id,name:contact.name||contact.username,mediaMode:invite.media_mode==='video'?2:1,callerDeviceId:invite.caller_device_id,isCaller:false,membershipEpoch:invite.membership_epoch,status:'CONNECTING · MEDIA NOT READY'};
@@ -2531,6 +2566,8 @@
       callDeadlines?.arm(invite.call_id,'setup');
       $('callIncomingDialog').close();incomingCallState=null;
       $('callPreviewContact').textContent=activeCallState.name;
+      $('callPreviewInitials').textContent=activeCallState.name.trim().split(/\s+/).filter(Boolean).slice(0,2).map(part=>part[0]||'').join('').toUpperCase()||'S';
+      setCallPreviewMode(activeCallState.mediaMode);paintCallStagePhase();paintCallDock();
       $('callAudioStart').disabled=true;$('callAudioStart').textContent='Waiting for endpoint setup';
       $('callPreviewStatus').textContent='CONNECTING · MEDIA NOT READY';
       $('callPreviewModeNote').textContent='This device won the answer request. Endpoint handshake and media are not available; do not treat this as connected.';$('callPreviewAudio').disabled=true;$('callPreviewVideo').disabled=true;$('callStartControl').textContent='Leave setup';$('callStartControl').disabled=false;
@@ -2582,7 +2619,7 @@
       showCallTerminal({title:'CALL ALREADY ACTIVE',reason:'Another call-control session is still active on this device.',canRetry:false});
       return;
     }
-    openCallReadiness(terminal.mediaKind===2?1:terminal.mediaKind||1);
+    openCallReadiness(terminal.mediaKind||1);
     await startCallControl();
   }
   function openCallReadiness(mediaKind){
@@ -2603,8 +2640,8 @@
       $('callStartControl').textContent=activeCallState.isCaller?'End call request':'Leave setup';
       $('callPreviewAudio').disabled=true;$('callPreviewVideo').disabled=true;
     }else{
-      $('callPreviewStatus').textContent='CALL CONTROL · NOT CONNECTED';
-      $('callControlStatus').textContent='Call control may be available through the approved native companion. No call or media is active.';
+      $('callPreviewStatus').textContent='CALL NOT STARTED';
+      $('callControlStatus').textContent=mediaKind===2?'Video calling is not available yet.':'Start a call to request microphone access.';
       $('callStartControl').textContent='Start call request';$('callStartControl').disabled=false;
       $('callPreviewAudio').disabled=false;$('callPreviewVideo').disabled=false;
     }
@@ -2616,11 +2653,12 @@
     paintCallDock();
     if(activeCallState){$('callPreviewStatus').textContent=activeCallState.status;$('callPreviewModeNote').textContent=activeCallState.detail||'Call control is active; media is not ready.';}
     $('callPreviewMinimized').hidden=true;
-    $('callAddPerson').hidden=false;
+    $('callAddPerson').hidden=true;
     if(!$('callReadinessDialog').open)$('callReadinessDialog').showModal();
   }
   function minimizeCallReadiness(){
     if(!callPreviewState)return;
+    if(!activeCallState || activeCallState.callId!==callPreviewState.callId || activeCallState.requestSent===false){if(!activeCallState)clearCallPreview();return;}
     callPreviewState.minimized=true;
     renderCallPreviewMinibar();
     closingCallPreviewProgrammatically=true;
@@ -2651,6 +2689,7 @@
     $('settingsOpen').addEventListener('click',()=>showSettings());$('settingsBack').addEventListener('click',()=>{$('settings').classList.add('hidden');if(state.selected){$('conversation').classList.remove('hidden');el.app.classList.add('chat-open');markSelectedConversationViewed();}else{$('emptyState').classList.remove('hidden');el.app.classList.remove('chat-open');}});document.querySelectorAll('.settings-nav button[data-section]').forEach(b=>b.addEventListener('click',()=>showSettings(b.dataset.section)));$('createBackupOpen').addEventListener('click',()=>openBackupDialog('create'));$('restoreBackupOpen').addEventListener('click',()=>openBackupDialog('restore'));$('backupDialogClose').addEventListener('click',()=>$('backupDialog').close());$('backupDialogCancel').addEventListener('click',()=>$('backupDialog').close());$('backupDialog').addEventListener('cancel',event=>{if($('backupDialogSubmit').disabled)event.preventDefault();});$('backupDialog').addEventListener('close',()=>{$('backupPassword').value='';$('backupFileInput').value='';$('backupLegacyPasswordLabel').classList.add('hidden');$('backupDialogStatus').textContent='';});$('backupFileInput').addEventListener('change',inspectSelectedBackup);$('backupForm').addEventListener('submit',handleBackupDialogSubmit);$('attachmentPreviewClose').addEventListener('click',()=>$('attachmentPreviewDialog').close());$('attachmentPreviewDone').addEventListener('click',()=>$('attachmentPreviewDialog').close());$('attachmentPreviewDialog').addEventListener('cancel',event=>{event.preventDefault();$('attachmentPreviewDialog').close();});document.addEventListener('keydown',event=>{const preview=$('attachmentPreviewDialog');if(event.key==='Escape'&&preview.open){event.preventDefault();event.stopPropagation();preview.close();}},true);$('attachmentPreviewDialog').addEventListener('close',()=>{for(const id of ['attachmentPreviewVideo','attachmentPreviewAudio'])$(id).pause();clearAttachmentPreview();});
     document.querySelectorAll('[data-theme-choice]').forEach(b=>b.addEventListener('click',()=>setTheme(b.dataset.themeChoice)));$('fontScale').addEventListener('change',e=>{applyFontScale(e.target.value);persistSettings({font_scale:e.target.value});});$('presenceVisibility').addEventListener('change',e=>persistSettings({presence_visibility:e.target.value}));$('allowContactRequests').addEventListener('click',e=>{const enabled=e.currentTarget.getAttribute('aria-pressed')!=='true';setPrivacySwitch('allowContactRequests',enabled);persistSettings({allow_contact_requests:enabled});});$('discoverableByEmail').addEventListener('click',e=>{const enabled=e.currentTarget.getAttribute('aria-pressed')!=='true';setPrivacySwitch('discoverableByEmail',enabled);persistSettings({discoverable_by_email:enabled});});$('motionToggle').addEventListener('click',e=>{const on=e.currentTarget.classList.toggle('on');document.documentElement.classList.toggle('reduce-motion',on);persistSettings({reduce_motion:on});});$('notificationToggle').addEventListener('click',toggleBrowserNotifications);bindWebPushRow();bindWebPushWakeUps();$('unreadBadgeToggle').addEventListener('click',toggleUnreadBadge);$('notificationSoundPreview').addEventListener('click',playIncomingTone);document.addEventListener('pointerdown',()=>{if(!state.settings.notification_sound)return;const AudioContextClass=window.AudioContext||window.webkitAudioContext;if(!AudioContextClass)return;try{state.notificationAudioContext=state.notificationAudioContext||new AudioContextClass();if(state.notificationAudioContext.state==='suspended')state.notificationAudioContext.resume().catch(()=>{});}catch{}});$('notificationSoundToggle').addEventListener('click',()=>{const enabled=!state.settings.notification_sound;state.settings.notification_sound=enabled;try{localStorage.setItem(NOTIFICATION_SOUND_KEY,String(enabled));}catch{}if(enabled)try{const AudioContextClass=window.AudioContext||window.webkitAudioContext;if(AudioContextClass){state.notificationAudioContext=state.notificationAudioContext||new AudioContextClass();if(state.notificationAudioContext.state==='suspended')state.notificationAudioContext.resume().catch(()=>{});}}catch{}syncNotificationControls();toast(enabled?'In-tab message sound enabled on this device.':'In-tab message sound turned off.');});window.addEventListener('focus',()=>{syncNotificationControls();markSelectedConversationViewed();if(state.user)refreshContacts().catch(()=>{});});window.addEventListener('focus',()=>{if(state.user)syncMessageDeletions().catch(()=>{});});document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){syncNotificationControls();markSelectedConversationViewed();if(state.user)refreshContacts().catch(()=>{});}});document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&state.user)syncMessageDeletions().catch(()=>{});});window.addEventListener('storage',event=>{if(!state.user)return;if(event.key===UNREAD_BADGE_KEY){state.unreadBadgeEnabled=event.newValue!=='false';syncUnreadIndicators();return;}if(event.key!==metaKey())return;let meta={};try{meta=JSON.parse(event.newValue||'{}');}catch{}for(const contact of state.contacts){const item=meta[contact.user_id]||{};contact.unread=Math.max(0,Number(item.unread)||0);contact.favorite=!!item.favorite;}syncUnreadIndicators();renderContacts($('search').value);});
     const confirmAndSignOut=async()=>{if(!await askConfirmation({title:'Sign out of this device?',message:'This revokes this device’s session and removes its public-key registration. Your other signed-in devices stay connected.'+(state.pendingAttachment?' The staged attachment will be discarded.':''),confirmLabel:'Sign out',danger:true}))return;if(state.pendingAttachment)clearComposerAttachment();const revoked=await disconnect({requireServerRevocation:true});if(!revoked)toast('Could not reach the account service; this device is still signed in. Retry sign out when online.');};$('logout').addEventListener('click',confirmAndSignOut);$('disconnectDevice').addEventListener('click',confirmAndSignOut);$('revokeOthers').addEventListener('click',terminateOthers);$('historySyncRequest').addEventListener('click',requestHistorySync);$('promoteMainDevice').addEventListener('click',promoteCurrentDevice);$('rotateDeviceKeys').addEventListener('click',()=>rotateCurrentDeviceKeys().catch(error=>toast(`Key rotation was not completed: ${error.message}`)));$('chatInfo').setAttribute('aria-controls','contactProfilePanel');$('chatInfo').setAttribute('aria-expanded','false');$('chatInfo').addEventListener('click',openContactProfile);$('chatAvatar').addEventListener('click',openContactProfile);$('chatAvatar').setAttribute('role','button');$('chatAvatar').setAttribute('tabindex','0');$('chatAvatar').setAttribute('aria-label','Open contact profile');$('chatAvatar').addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();openContactProfile();}});$('chatName').addEventListener('click',openContactProfile);$('chatMenu').addEventListener('click',toggleSelectedFavorite);$('profileBack').addEventListener('click',()=>{if($('contactProfilePanel').classList.contains('media-library-open'))closeMediaLibrary();else closeContactProfilePanel();});$('profileClose').addEventListener('click',()=>closeContactProfilePanel());$('profileMessage').addEventListener('click',()=>{closeContactProfilePanel();el.messageInput.focus();});$('profileAudio').addEventListener('click',()=>openCallReadiness(1));$('profileVideo').addEventListener('click',()=>openCallReadiness(2));$('chatAudioPreview').addEventListener('click',()=>openCallReadiness(1));$('chatVideoPreview').addEventListener('click',()=>openCallReadiness(2));$('callPreviewMinimize').addEventListener('click',minimizeCallReadiness);
+$('callHeaderAddPerson').addEventListener('click',()=>{if(!$('callHeaderAddPerson').disabled)openAddPerson();});
 $('callPreviewMore').addEventListener('click',toggleCallMorePanel);
 $('callPreviewMoreDock').addEventListener('click',toggleCallMorePanel);
 $('callPreviewMessageDock').addEventListener('click',()=>{closeCallReadinessSurface();closeContactProfilePanel();el.messageInput.focus();});$('callPreviewResume').addEventListener('click',()=>resumeCallReadiness().catch(error=>toast(`Call could not be reopened: ${error.message}`)));$('callPreviewDismiss').addEventListener('click',dismissMinimizedCall);$('callStartControl').addEventListener('click',()=>activeCallState?endCallControl():startCallControl());$('callAudioStart').addEventListener('click',startCallAudio);$('callAnswerIncoming').addEventListener('click',answerIncomingCall);$('callDeclineIncoming').addEventListener('click',declineIncomingCall);$('callReadinessDialog').addEventListener('close',()=>{if(closingCallPreviewProgrammatically){closingCallPreviewProgrammatically=false;return;}if(callPreviewState&&!callPreviewState.minimized){if(activeCallState&&callPreviewState.callId===activeCallState.callId){callPreviewState.minimized=true;renderCallPreviewMinibar();}else{callPreviewState=null;$('callPreviewMinimized').hidden=true;}}});$('callReadinessClose').addEventListener('click',closeCallReadinessSurface);$('callReadinessDialog').addEventListener('cancel',event=>{if(activeCallState&&callPreviewState?.callId===activeCallState.callId){event.preventDefault();minimizeCallReadiness();}});$('callPreviewEnd').addEventListener('click',()=>{if(activeCallState)void endCallControl();else clearCallPreview();});$('callPreviewAudio').addEventListener('click',()=>setCallPreviewMode(1));$('callPreviewVideo').addEventListener('click',()=>setCallPreviewMode(2));$('callTerminalRetry').addEventListener('click',()=>{void retryEndedCall();});

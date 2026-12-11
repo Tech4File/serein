@@ -96,6 +96,14 @@ final class SereinCallSessionControl {
                  callID: callID, epoch: membershipEpoch, recipient: peerDeviceID, body: body)
     }
 
+    func sendMediaReadiness(callID: UUID, membershipEpoch: UInt64, peerDeviceID: UUID, body: Data) throws {
+        guard body.count >= 3, body.count <= 202, body[body.startIndex] == 1,
+              body[body.startIndex + 1] == 1 || body[body.startIndex + 1] == 2 else {
+            throw SereinCoreBridge.RatchetError.invalidInput
+        }
+        try send(kind: 11, callID: callID, epoch: membershipEpoch, recipient: peerDeviceID, body: body)
+    }
+
     /// Forwards an endpoint handshake share/signature/confirmation produced by
     /// the shared Rust core. The hub routes it opaquely; this device never
     /// interprets the relayed payload.

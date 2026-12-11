@@ -1493,3 +1493,24 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { border-radiu
   .cs-pip,
   .cs-speaking-ring { transition: none; animation: none; }
 }
+
+/* Keep reaction results usable above their disclosure, including short windows. */
+.emoji-picker { height: min(70dvh, 520px, calc(100dvh - 145px)); max-height: min(70dvh, 520px, calc(100dvh - 145px)); }
+.gif-results { align-content: start; grid-auto-rows: minmax(100px, auto); }
+.gif-provider-note { font-size: .68rem; line-height: 1.3; }
+@media (max-height: 520px) {
+  .emoji-picker { height: min(78dvh, calc(100dvh - 80px)); max-height: min(78dvh, calc(100dvh - 80px)); }
+  .emoji-picker-head { padding-top: 7px; padding-bottom: 7px; }
+  .emoji-picker-intro span { display: none; }
+}
+.call-stage-dock[hidden], .call-stage-icon[hidden], .call-stage-mode[hidden] { display: none !important; }
+
+#callPreviewMore { display: none !important; }
+.call-stage-limit { display: none; }
+
+.emoji-panel, .gif-panel { max-height: none; }
+@media (max-width: 430px) {
+  .emoji-picker-head { flex-direction: row; justify-content: space-between; gap: 5px; }
+  .emoji-picker-intro span { display: none; }
+}
+.call-stage-dock-button[hidden], .call-stage-end[hidden] { display: none !important; }

@@ -386,10 +386,11 @@ enum SereinCoreBridge {
 
         func declareBody() throws -> Data {
             lock.lock(); defer { lock.unlock() }
+            let value = try requireHandle()
             var output = Data(count: 128)
             let written = output.withUnsafeMutableBytes { raw in
-                serein_core_media_readiness_declare_body(try requireHandle(),
-                    raw.bindMemory(to: UInt8.self).baseAddress!, output.count)
+                serein_core_media_readiness_declare_body(value,
+                    raw.bindMemory(to: UInt8.self).baseAddress!, 128)
             }
             guard written > 0, written <= output.count else { throw RatchetError.operationFailed }
             output.removeSubrange(written..<output.count)
@@ -398,10 +399,11 @@ enum SereinCoreBridge {
         func proofBody(decodedFrames: UInt32) throws -> Data {
             guard decodedFrames > 0 else { throw RatchetError.invalidInput }
             lock.lock(); defer { lock.unlock() }
+            let value = try requireHandle()
             var output = Data(count: 128)
             let written = output.withUnsafeMutableBytes { raw in
-                serein_core_media_readiness_proof_body(try requireHandle(), decodedFrames,
-                    raw.bindMemory(to: UInt8.self).baseAddress!, output.count)
+                serein_core_media_readiness_proof_body(value, decodedFrames,
+                    raw.bindMemory(to: UInt8.self).baseAddress!, 128)
             }
             guard written > 0, written <= output.count else { throw RatchetError.operationFailed }
             output.removeSubrange(written..<output.count)
@@ -422,9 +424,10 @@ enum SereinCoreBridge {
         }
         func nonce() throws -> Data {
             lock.lock(); defer { lock.unlock() }
+            let value = try requireHandle()
             var output = Data(count: 32)
             let written = output.withUnsafeMutableBytes { raw in
-                serein_core_media_readiness_nonce(try requireHandle(), raw.bindMemory(to: UInt8.self).baseAddress!, output.count)
+                serein_core_media_readiness_nonce(value, raw.bindMemory(to: UInt8.self).baseAddress!, 32)
             }
             guard written == 32 else { throw RatchetError.operationFailed }
             return output
@@ -648,6 +651,62 @@ enum SereinCoreBridge {
             packets.append(CallMediaObject(objectID: objectID, payload: records.subdata(in: offset..<(offset + size)))); offset += size
         }
         return packets
+    }
+
+    /// Produce public-track objects using the same Rust framing as Web and Android.
+    static func frameCallMediaObjects(_ frame: Data, firstObjectID: UInt64,
+                                      callID: UUID, epoch: UInt64, senderID: UUID) throws -> [CallMediaObject] {
+        let packets = try packetizeCallFrame(frame, firstObjectID: firstObjectID)
+        var records = Data()
+        for packet in packets {
+            var objectID = packet.objectID.bigEndian
+            var size = UInt16(packet.payload.count).bigEndian
+            withUnsafeBytes(of: &objectID) { records.append(contentsOf: $0) }
+            withUnsafeBytes(of: &size) { records.append(contentsOf: $0) }
+            records.append(packet.payload)
+        }
+        var callUUID = callID.uuid, senderUUID = senderID.uuid
+        let call = withUnsafeBytes(of: &callUUID) { Data($0) }
+        let sender = withUnsafeBytes(of: &senderUUID) { Data($0) }
+        let capacity = records.count + packets.count * 46
+        var result = Data(count: capacity)
+        let written = withCallBytePointers([records, call, sender]) { ptr in
+            result.withUnsafeMutableBytes { output in
+                serein_core_call_media_objects_encode(ptr[0], records.count, 1, ptr[1], epoch, ptr[2],
+                    output.bindMemory(to: UInt8.self).baseAddress!, capacity)
+            }
+        }
+        guard written > 0, written <= capacity else { throw RatchetError.operationFailed }
+        result.removeSubrange(Int(written)..<result.count)
+        var framed: [CallMediaObject] = []
+        var offset = 0
+        while offset < result.count {
+            guard offset + 10 <= result.count else { throw RatchetError.operationFailed }
+            let objectID = result[offset..<(offset + 8)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            offset += 8
+            let size = (Int(result[offset]) << 8) | Int(result[offset + 1]); offset += 2
+            guard (136...946).contains(size), offset + size <= result.count else { throw RatchetError.operationFailed }
+            framed.append(CallMediaObject(objectID: objectID, payload: result.subdata(in: offset..<(offset + size))))
+            offset += size
+        }
+        return framed
+    }
+
+    static func extractCallMediaObject(_ object: Data, callID: UUID, epoch: UInt64, senderID: UUID) throws -> Data {
+        guard (136...946).contains(object.count), epoch > 0 else { throw RatchetError.invalidInput }
+        var callUUID = callID.uuid, senderUUID = senderID.uuid
+        let call = withUnsafeBytes(of: &callUUID) { Data($0) }
+        let sender = withUnsafeBytes(of: &senderUUID) { Data($0) }
+        var fragment = Data(count: 900)
+        let written = withCallBytePointers([object, call, sender]) { ptr in
+            fragment.withUnsafeMutableBytes { output in
+                serein_core_call_media_object_extract(ptr[0], object.count, 1, ptr[1], epoch, ptr[2],
+                    output.bindMemory(to: UInt8.self).baseAddress!, 900)
+            }
+        }
+        guard written > 0, written <= 900 else { throw RatchetError.invalidInput }
+        fragment.removeSubrange(Int(written)..<fragment.count)
+        return fragment
     }
 
     final class CallPacketReassembler {

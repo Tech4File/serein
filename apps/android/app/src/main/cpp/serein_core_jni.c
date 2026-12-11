@@ -787,9 +787,9 @@ Java_io_serein_chat_SereinCallNativeTransport_nativeSendMediaObject(JNIEnv *env,
     (void)ignored;
     if(raw_handle==0||payload_array==NULL||track_alias<=0||group_id<=0||object_id<0)return -1;
     jsize requested=(*env)->GetArrayLength(env,payload_array);
-    if(requested<=0||requested>900)return -1;
+    if(requested<=0||requested>946)return -1;
     jsize length=0;uint8_t *payload=read_array(env,payload_array,requested,&length);
-    if(payload==NULL||length<=0||length>900){wipe_free(payload,length>0?(size_t)length:0);return -1;}
+    if(payload==NULL||length<=0||length>946){wipe_free(payload,length>0?(size_t)length:0);return -1;}
     int32_t result=serein_call_client_send_media_object((SereinCallClientHandle *)(uintptr_t)raw_handle,
         (uint64_t)track_alias,(uint64_t)group_id,(uint64_t)object_id,payload,(size_t)length);
     wipe_free(payload,(size_t)length);return (jint)result;
@@ -810,4 +810,41 @@ JNIEXPORT void JNICALL
 Java_io_serein_chat_SereinCallNativeTransport_nativeClose(JNIEnv *env, jclass ignored, jlong raw_handle) {
     (void)env; (void)ignored;
     serein_call_client_close((SereinCallClientHandle *)(uintptr_t)raw_handle);
+}
+
+/* Public media-object track framing and validation are shared Rust operations. */
+JNIEXPORT jbyteArray JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeFrameMediaObjects(JNIEnv *env, jclass ignored,
+    jbyteArray frame_array, jlong first_id, jbyteArray call_array, jlong epoch, jbyteArray sender_array) {
+    (void)ignored; jsize frame_len = 0;
+    uint8_t *frame = read_array(env, frame_array, -1, &frame_len);
+    uint8_t *call = read_array(env, call_array, 16, NULL), *sender = read_array(env, sender_array, 16, NULL);
+    jbyteArray result = NULL; uint8_t *records = NULL, *objects = NULL; size_t cap = 0, object_cap = 0;
+    if (!frame || !call || !sender || frame_len < 101 || frame_len > 2 * 1024 * 1024 || first_id < 0 || epoch <= 0) goto done;
+    size_t body = (size_t)frame_len - 69u, count = (body + 810u) / 811u;
+    cap = body + count * 99u; object_cap = cap + count * 46u;
+    records = (uint8_t *)calloc(cap, 1); objects = (uint8_t *)calloc(object_cap, 1);
+    if (!records || !objects) goto done;
+    intptr_t n = serein_core_call_packetize(frame, (size_t)frame_len, (uint64_t)first_id, records, cap);
+    if (n <= 0) goto done;
+    intptr_t written = serein_core_call_media_objects_encode(records, (size_t)n, 1, call, (uint64_t)epoch, sender, objects, object_cap);
+    if (written > 0 && (size_t)written <= object_cap) result = copy_to_java(env, objects, (size_t)written);
+done:
+    wipe_free(frame, frame_len > 0 ? (size_t)frame_len : 0); wipe_free(call, 16); wipe_free(sender, 16);
+    wipe_free(records, cap); wipe_free(objects, object_cap); return result;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeExtractMediaObject(JNIEnv *env, jclass ignored,
+    jbyteArray object_array, jbyteArray call_array, jlong epoch, jbyteArray sender_array) {
+    (void)ignored; jsize size = 0;
+    uint8_t *object = read_array(env, object_array, -1, &size);
+    uint8_t *call = read_array(env, call_array, 16, NULL), *sender = read_array(env, sender_array, 16, NULL);
+    uint8_t output[900] = {0}; jbyteArray result = NULL;
+    if (object && call && sender && size > 0 && size <= 946 && epoch > 0) {
+        intptr_t n = serein_core_call_media_object_extract(object, (size_t)size, 1, call, (uint64_t)epoch, sender, output, sizeof(output));
+        if (n > 0 && n <= 900) result = copy_to_java(env, output, (size_t)n);
+    }
+    wipe_free(object, size > 0 ? (size_t)size : 0); wipe_free(call, 16); wipe_free(sender, 16);
+    wipe_bytes(output, sizeof(output)); return result;
 }

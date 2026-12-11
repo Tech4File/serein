@@ -31,7 +31,7 @@ const MAX_TIMEOUT_MS: u64 = 500;
 const MAX_TRACK_REQUESTS: usize = 16;
 const MAX_NATIVE_EVENTS: usize = 64;
 const MAX_NATIVE_EVENT_BATCH_BYTES: usize = 128 * 1024;
-const MAX_MEDIA_OBJECT_PAYLOAD_BYTES: usize = serein_core::call_packet::MAX_OBJECT_BYTES;
+const MAX_MEDIA_OBJECT_PAYLOAD_BYTES: usize = serein_core::call_packet::MAX_MEDIA_OBJECT_BYTES;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct TrackBinding {
@@ -362,9 +362,12 @@ fn fragment_matches_binding(
     group_id: u64,
     binding: TrackBinding,
 ) -> bool {
-    let Ok(fragment) = serein_core::call_packet::parse_fragment(payload) else {
+    let Ok((track, packet)) = serein_core::call_packet::decode_media_object(payload) else { return false };
+    if track.call_id != binding.call_id || track.sender_device_id != binding.sender_device
+        || track.membership_epoch != binding.membership_epoch || track.media_kind != binding.media_kind {
         return false;
-    };
+    }
+    let Ok(fragment) = serein_core::call_packet::parse_fragment(packet) else { return false };
     let header = fragment.frame_header;
     fragment.object_id() == Some(object_id)
         && group_id == binding.membership_epoch
@@ -526,6 +529,12 @@ pub unsafe extern "C" fn serein_call_client_send_track_request(
     }
 }
 
+fn clear_published_tracks(bindings: &mut HashMap<u64, TrackBinding>, object_ids: &mut HashMap<u64, u64>, call_id: [u8; 16]) {
+    bindings.retain(|alias, binding| {
+        if binding.call_id == call_id { object_ids.remove(alias); false } else { true }
+    });
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn serein_call_client_clear_call_tracks(
     handle: *mut SereinCallClientHandle,
@@ -541,14 +550,9 @@ pub unsafe extern "C" fn serein_call_client_clear_call_tracks(
         Err(_) => return -1,
     };
     let handle = unsafe { &mut *handle };
-    handle
-        .published_aliases
-        .retain(|_, binding| binding.call_id != call_id);
-    let published_aliases: Vec<u64> = handle
-        .published_aliases
-        .iter()
-        .filter_map(|(alias, binding)| (binding.call_id == call_id).then_some(*alias))
-        .collect();
+    // Capture aliases before removal: their object-id state must be cleared too,
+    // otherwise the next call's alias 1 starts at object 1 and is rejected.
+    clear_published_tracks(&mut handle.published_aliases, &mut handle.published_last_object_ids, call_id);
     let subscribed_aliases: Vec<u64> = handle
         .subscribed_aliases
         .iter()
@@ -560,9 +564,6 @@ pub unsafe extern "C" fn serein_call_client_clear_call_tracks(
     handle
         .pending_track_requests
         .retain(|_, pending| pending.binding.call_id != call_id);
-    for alias in published_aliases {
-        handle.published_last_object_ids.remove(&alias);
-    }
     for alias in subscribed_aliases {
         handle.received_object_replay.remove(&alias);
     }
@@ -666,13 +667,12 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                 serde_json::json!({"kind":"control","message_type":message_type,"body_b64":URL_SAFE_NO_PAD.encode(body)})
             }
             QuicMoqClientEvent::Object(object) => {
-                let Some(binding) = client_handle
-                    .subscribed_aliases
-                    .get(&object.track_alias)
-                    .copied()
-                else {
-                    continue;
-                };
+                // Aliases are local to the subscriber/relay. Attribute by the
+                // core-validated public track, not by the publisher's alias.
+                let Ok((track, _)) = serein_core::call_packet::decode_media_object(&object.payload) else { continue };
+                let Some((&subscription_alias, &binding)) = client_handle.subscribed_aliases.iter().find(|(_, binding)|
+                    binding.call_id == track.call_id && binding.membership_epoch == track.membership_epoch
+                    && binding.sender_device == track.sender_device_id && binding.media_kind == track.media_kind) else { continue };
                 let Some(object_id) = object.object_id else {
                     set_error("call_media_object_id_missing");
                     return ptr::null_mut();
@@ -692,7 +692,7 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                 }
                 let Some(replay_window) = client_handle
                     .received_object_replay
-                    .get_mut(&object.track_alias)
+                    .get_mut(&subscription_alias)
                 else {
                     set_error("call_media_replay_state_missing");
                     return ptr::null_mut();
@@ -841,6 +841,19 @@ pub unsafe extern "C" fn serein_call_client_android_init(
 mod tests {
     use super::*;
     #[test]
+    fn clearing_published_call_removes_only_its_alias_and_object_counter() {
+        let binding = |call_id| TrackBinding { call_id, membership_epoch: 1,
+            sender_device: [3; 16], recipient_device: [4; 16], media_kind: 1 };
+        let mut bindings = HashMap::from([(1, binding([1; 16])), (2, binding([2; 16]))]);
+        let mut ids = HashMap::from([(1, 88), (2, 99)]);
+        clear_published_tracks(&mut bindings, &mut ids, [1; 16]);
+        assert!(!bindings.contains_key(&1));
+        assert!(!ids.contains_key(&1));
+        assert!(bindings.contains_key(&2));
+        assert_eq!(ids.get(&2), Some(&99));
+    }
+
+    #[test]
     fn origin_parser_accepts_https_authority_ports_and_rejects_paths() {
         assert_eq!(origin_host("https://example.test").unwrap(), "example.test");
         assert_eq!(
@@ -929,10 +942,13 @@ mod tests {
             let fragment = serein_core::call_packet::parse_fragment(packet).unwrap();
             let object_id = fragment.object_id().unwrap();
             assert_eq!(object_id, 77 + index as u64);
-            assert!(fragment_matches_binding(packet, object_id, 9, binding));
-            assert!(!fragment_matches_binding(packet, object_id, 8, binding));
+            let track = serein_core::call_packet::MediaObjectTrack { media_kind: 1, call_id, membership_epoch: 9, sender_device_id: sender };
+            let wire = serein_core::call_packet::encode_media_object(&track, packet).unwrap();
+            assert!(!fragment_matches_binding(packet, object_id, 9, binding));
+            assert!(fragment_matches_binding(&wire, object_id, 9, binding));
+            assert!(!fragment_matches_binding(&wire, object_id, 8, binding));
             assert!(!fragment_matches_binding(
-                packet,
+                &wire,
                 object_id,
                 9,
                 TrackBinding {
@@ -940,7 +956,7 @@ mod tests {
                     ..binding
                 }
             ));
-            assert!(!fragment_matches_binding(packet, object_id + 1, 9, binding));
+            assert!(!fragment_matches_binding(&wire, object_id + 1, 9, binding));
         }
         assert!(!fragment_matches_binding(
             b"not-a-call-packet",

@@ -2657,7 +2657,6 @@ impl CallHub {
         Ok((call.caller_user_id, recipients))
     }
 
-    #[cfg(test)]
     /// Current membership epoch of one live call; the epoch advances on every
     /// membership change so stale-epoch traffic dies with it.
     pub fn call_epoch(&self, call_id: Uuid) -> Result<u64, HubError> {

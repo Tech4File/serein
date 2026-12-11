@@ -98,6 +98,33 @@ int main(int argc, char **argv) {
     if (serein_core_call_lifecycle_connected_elapsed_ms(resume, 40) != 20) return 55;
     serein_core_call_lifecycle_free(resume);
 
+    /* Two native ABI endpoints exchange the exact shared-core readiness bodies.
+       Transport signature verification and actual microphone audio are not simulated here. */
+    {
+        uint8_t na[32] = {11}, nb[32] = {12}, a_body[128], b_body[128];
+        SereinMediaReadiness *a = serein_core_media_readiness_new(2, 16000, 640, na);
+        SereinMediaReadiness *b = serein_core_media_readiness_new(2, 16000, 640, nb);
+        if (!a || !b) return 70;
+        intptr_t al = serein_core_media_readiness_declare_body(a, a_body, sizeof(a_body));
+        intptr_t bl = serein_core_media_readiness_declare_body(b, b_body, sizeof(b_body));
+        if (al <= 2 || bl <= 2 || a_body[0] != 1 || a_body[1] != 1) return 71;
+        if (serein_core_media_readiness_accept(a, b_body[1], b_body + 2, (size_t)bl - 2) != 1) return 72;
+        if (serein_core_media_readiness_accept(b, a_body[1], a_body + 2, (size_t)al - 2) != 1) return 73;
+        if (serein_core_media_readiness_proof_body(a, 1, a_body, sizeof(a_body)) >= 0) return 74;
+        if (serein_core_media_readiness_local_ready(a, 1, 1) != 1 ||
+            serein_core_media_readiness_local_ready(b, 1, 1) != 1) return 75;
+        if (serein_core_media_readiness_proof_body(a, 0, a_body, sizeof(a_body)) >= 0) return 76;
+        al = serein_core_media_readiness_proof_body(a, 1, a_body, sizeof(a_body));
+        bl = serein_core_media_readiness_proof_body(b, 1, b_body, sizeof(b_body));
+        if (al <= 2 || bl <= 2 || a_body[1] != 2 || b_body[1] != 2) return 77;
+        if (serein_core_media_readiness_status(a) & 4) return 78;
+        if (serein_core_media_readiness_accept(a, b_body[1], b_body + 2, (size_t)bl - 2) != 1 ||
+            serein_core_media_readiness_accept(b, a_body[1], a_body + 2, (size_t)al - 2) != 1) return 79;
+        if (!(serein_core_media_readiness_status(a) & 4) || !(serein_core_media_readiness_status(b) & 4)) return 80;
+        if (serein_core_media_readiness_accept(a, b_body[1], b_body + 2, (size_t)bl - 2) >= 0) return 81;
+        serein_core_media_readiness_free(a); serein_core_media_readiness_free(b);
+    }
+
     /* The shared audio-profile rule every client build consumes. */
     if (serein_core_call_audio_profile(SEREIN_CALL_PLATFORM_WEB, SEREIN_CALL_PLATFORM_ANDROID) != SEREIN_CALL_AUDIO_PROFILE_OPUS) return 56;
     if (serein_core_call_audio_profile(SEREIN_CALL_PLATFORM_WEB, SEREIN_CALL_PLATFORM_IOS) != SEREIN_CALL_AUDIO_PROFILE_PCM16) return 57;

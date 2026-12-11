@@ -54,6 +54,10 @@ final class SereinAndroidCallController implements AutoCloseable {
     private boolean endpointReadyNotified;
     private SereinCallHandshakeCoordinator handshake;
     private SereinCoreNative.CallLifecycle callLifecycle;
+    private SereinCoreNative.MediaReadiness mediaReadiness;
+    private SereinCallControlConsumer.VerifiedControl earlyMediaDeclaration;
+    private boolean readinessPeerDeclared, readinessLocalEvidence, readinessProofSent, readinessCompleted;
+    private boolean rejoinPeerVerified;
     private volatile SereinAndroidCallMediaController mediaController;
     /** Negotiated call audio profile bound into the handshake transcript. */
     private volatile int activeMediaProfile = SereinCallAudioProfile.OPUS;
@@ -161,11 +165,11 @@ final class SereinAndroidCallController implements AutoCloseable {
                     outboundAudioHandle, inboundAudioHandle,
                     activeCallId, localDevice, activePeerDeviceId, activeMembershipEpoch, activeMediaProfile,
                     callLifecycle, mediaListener(false), false);
-            try { mediaController.start(); }
-            catch (RuntimeException failure) {
+            try { beginMediaReadinessLocked(); mediaController.start(); }
+            catch (Exception failure) {
                 UUID failedCall = activeCallId;
                 clearCallState(failedCall);
-                throw failure;
+                throw new IllegalStateException("Signed media readiness could not start.", failure);
             }
         }
     }
@@ -182,7 +186,18 @@ final class SereinAndroidCallController implements AutoCloseable {
                 failCurrentMedia(message);
             }
             @Override public void onTransportClosed(String reason) { handleCallTransportLoss(reason); }
-            @Override public void onReconnectMediaReady() { resumeAfterReconnect(); }
+            @Override public void onReconnectMediaReady() { }
+            @Override public void onBidirectionalMediaReady() {
+                try { synchronized (callLock) {
+                    if (mediaReadiness == null || mediaController == null || mediaController.isResuming() != resuming) return;
+                    mediaReadiness.noteLocalReady(true, true);
+                    readinessLocalEvidence = true;
+                    advanceMediaReadinessLocked(resuming);
+                }} catch (Exception failure) {
+                    if (resuming) failReconnect("Signed media readiness failed: " + safeMessage(failure));
+                    else failCurrentMedia("Signed media readiness failed: " + safeMessage(failure));
+                }
+            }
         };
     }
 
@@ -224,6 +239,7 @@ final class SereinAndroidCallController implements AutoCloseable {
                 return null;
             }
             reconnectWindow = fresh;
+            resetMediaReadinessLocked();
             SereinAndroidCallMediaController audio = mediaController;
             mediaController = null;
             // Capture stops immediately; the confirmed keys and media handles survive.
@@ -235,7 +251,17 @@ final class SereinAndroidCallController implements AutoCloseable {
     private SereinCallReconnectWindow.Listener reconnectListener() {
         return new SereinCallReconnectWindow.Listener() {
             @Override public void onReconnectStatus(String message) { main.post(() -> listener.onMediaStatus(message)); }
-            @Override public void onReconnectVerified() {
+            @Override public void onReconnectVerified() throws Exception {
+                synchronized (callLock) {
+                    if (callLifecycle == null || activePeerDeviceId == null || activeCallId == null)
+                        throw new IllegalStateException("Reconnect call context expired.");
+                    callLifecycle.peerIdentityVerified();
+                    callLifecycle.verifyMembershipEpoch(activeMembershipEpoch, activeMembershipEpoch);
+                    callLifecycle.confirmLayer1();
+                    callLifecycle.confirmLayer2();
+                    rejoinPeerVerified = true;
+                    advanceMediaReadinessLocked(true);
+                }
                 main.post(() -> listener.onMediaStatus("RECONNECT VERIFIED · REATTACHING ENCRYPTED AUDIO: "
                         + "the peer proved the same two call key layers. The call is still not Connected until "
                         + "encrypted audio flows in both directions again."));
@@ -295,8 +321,8 @@ final class SereinAndroidCallController implements AutoCloseable {
                     outboundAudioHandle, inboundAudioHandle, activeCallId,
                     UUID.fromString(engine.localDeviceId()), activePeerDeviceId, activeMembershipEpoch,
                     activeMediaProfile, callLifecycle, mediaListener(true), true);
-            try { mediaController.start(); }
-            catch (RuntimeException failure) { failReconnect("audio could not be reattached after reconnect: " + safeMessage(failure)); }
+            try { beginMediaReadinessLocked(); mediaController.start(); }
+            catch (Exception failure) { failReconnect("audio could not be reattached after reconnect: " + safeMessage(failure)); }
         }
     }
 
@@ -411,7 +437,20 @@ final class SereinAndroidCallController implements AutoCloseable {
             if (currentConsumer == null) return;
             SereinCallControlConsumer.VerifiedControl verified = currentConsumer.consume(event);
             if (verified == null) return;
+            if (verified.kind == 11) {
+                try { synchronized (callLock) { acceptMediaReadinessLocked(verified); } }
+                finally { Arrays.fill(verified.payload, (byte) 0); }
+                return;
+            }
             if (verified.kind == SereinCallRejoinDriver.KIND_REJOIN_PROOF) {
+                synchronized (callLock) {
+                    if (!verified.callId.equals(activeCallId) || !verified.senderDeviceId.equals(activePeerDeviceId)
+                            || !verified.senderUserId.equals(UUID.fromString(engine.contactId()))
+                            || verified.membershipEpoch != activeMembershipEpoch) {
+                        Arrays.fill(verified.payload, (byte) 0);
+                        throw new SecurityException("Reconnect proof is not from the active call peer and epoch.");
+                    }
+                }
                 // Reconnect proof: only meaningful inside this call's bounded window.
                 SereinCallReconnectWindow window = reconnectWindow;
                 byte[] payload = verified.payload;
@@ -433,6 +472,77 @@ final class SereinAndroidCallController implements AutoCloseable {
             return;
         }
         if ("setup_failed".equals(kind) || "declined".equals(kind) || "ended".equals(kind) || "expired".equals(kind)) clearCallState(eventCallId);
+    }
+
+    // The Rust state machine validates the two nonce-bound messages. Native code only
+    // transports its bodies and supplies evidence from actual encrypted audio playback.
+    private void beginMediaReadinessLocked() throws Exception {
+        if (mediaReadiness != null || activeCallId == null || activePeerDeviceId == null || control == null)
+            throw new IllegalStateException("Media readiness context is unavailable.");
+        byte[] nonce = new byte[32];
+        try {
+            SereinDeviceCrypto.secureRandomBytes(nonce);
+            int rate = activeMediaProfile == SereinCallAudioProfile.PCM16 ? 16000 : 48000;
+            int frame = activeMediaProfile == SereinCallAudioProfile.PCM16 ? 640 : 960;
+            mediaReadiness = SereinCoreNative.createMediaReadiness(activeMediaProfile, rate, frame, nonce);
+        } finally { Arrays.fill(nonce, (byte) 0); }
+        byte[] body = mediaReadiness.declareBody();
+        try { control.sendMediaReadiness(activeCallId, activeMembershipEpoch, activePeerDeviceId.toString(), body); }
+        finally { if (body != null) Arrays.fill(body, (byte) 0); }
+        if (earlyMediaDeclaration != null) {
+            SereinCallControlConsumer.VerifiedControl pending = earlyMediaDeclaration; earlyMediaDeclaration = null;
+            try { acceptMediaReadinessLocked(pending); }
+            finally { Arrays.fill(pending.payload, (byte) 0); }
+        }
+    }
+
+    private void acceptMediaReadinessLocked(SereinCallControlConsumer.VerifiedControl value) throws Exception {
+        if (activeCallId == null || !activeCallId.equals(value.callId)
+                || activePeerDeviceId == null || !activePeerDeviceId.equals(value.senderDeviceId)
+                || !UUID.fromString(engine.contactId()).equals(value.senderUserId)
+                || !UUID.fromString(engine.localDeviceId()).equals(value.recipientDeviceId))
+            throw new SecurityException("Media readiness is not from the active pinned peer.");
+        if (mediaReadiness == null) {
+            // A declaration may arrive before participant_joined or microphone permission.
+            // Only one signed declaration can be retained; its epoch is checked on replay.
+            if (value.phase != 1 || earlyMediaDeclaration != null)
+                throw new SecurityException("Unexpected early media readiness message.");
+            earlyMediaDeclaration = new SereinCallControlConsumer.VerifiedControl(value.callId, value.membershipEpoch,
+                    value.senderUserId, value.senderDeviceId, value.recipientDeviceId, value.kind, value.phase, value.payload);
+            return;
+        }
+        if (value.membershipEpoch != activeMembershipEpoch) throw new SecurityException("Stale media readiness epoch.");
+        mediaReadiness.accept(value.phase, value.payload);
+        if (value.phase == 1) readinessPeerDeclared = true;
+        advanceMediaReadinessLocked(mediaController != null && mediaController.isResuming());
+    }
+
+    private void advanceMediaReadinessLocked(boolean resuming) throws Exception {
+        if (mediaReadiness == null || readinessCompleted) return;
+        if (readinessLocalEvidence && readinessPeerDeclared && !readinessProofSent) {
+            byte[] proof = mediaReadiness.proofBody(1); // callback means >=1 authenticated decoded frame
+            readinessProofSent = true;
+            try { control.sendMediaReadiness(activeCallId, activeMembershipEpoch, activePeerDeviceId.toString(), proof); }
+            finally { if (proof != null) Arrays.fill(proof, (byte) 0); }
+        }
+        if (!mediaReadiness.mutual() || (resuming && !rejoinPeerVerified)) return;
+        callLifecycle.confirmMutualMedia();
+        readinessCompleted = true;
+        if (resuming) { resumeAfterReconnect(); return; }
+        callLifecycle.mediaReady();
+        if (callLifecycle.phase() != SereinCallReconnectWindow.PHASE_CONNECTED)
+            throw new IllegalStateException("Shared lifecycle refused Connected.");
+        main.post(() -> listener.onMediaStatus("Connected: encrypted " + SereinCallAudioProfile.describe(activeMediaProfile)
+                + " is flowing in both directions through QUIC/MOQT."));
+    }
+
+    private void resetMediaReadinessLocked() {
+        if (mediaReadiness != null) mediaReadiness.close();
+        mediaReadiness = null;
+        if (earlyMediaDeclaration != null) Arrays.fill(earlyMediaDeclaration.payload, (byte) 0);
+        earlyMediaDeclaration = null;
+        readinessPeerDeclared = readinessLocalEvidence = readinessProofSent = readinessCompleted = false;
+        rejoinPeerVerified = false;
     }
 
     private void startHandshakeLocked(JSONObject event) throws Exception {
@@ -581,6 +691,7 @@ final class SereinAndroidCallController implements AutoCloseable {
         SereinCallControlConsumer currentConsumer = consumer;
         synchronized (callLock) {
             if (callId != null && activeCallId != null && !activeCallId.equals(callId)) return;
+            resetMediaReadinessLocked();
             old = handshake; handshake = null;
             oldMedia = mediaController; mediaController = null;
             oldLifecycle = callLifecycle; callLifecycle = null;

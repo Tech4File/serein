@@ -188,6 +188,9 @@ impl QuicCallMediaSession {
         if self.subscribed_aliases.len() >= MAX_QUIC_CALL_MEDIA_ALIASES_PER_SESSION {
             return None;
         }
+        // All shipped endpoints publish audio/video on aliases 1/2. Keep those
+        // available even when subscription reaches the relay first.
+        if self.next_subscriber_alias < 2 { self.next_subscriber_alias = 2; }
         for _ in 0..=MAX_QUIC_CALL_MEDIA_ALIASES_PER_SESSION {
             self.next_subscriber_alias = self.next_subscriber_alias.wrapping_add(1);
             if self.next_subscriber_alias == 0 {
@@ -2039,6 +2042,15 @@ async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
     media_sessions: &mut HashMap<Vec<u8>, QuicCallMediaSession>,
 ) -> serein_core::quic::moqt::RequestResponse {
     use serein_core::quic::moqt::{RequestOkMessage, RequestResponse, SubscribeOkMessage};
+    // Track aliases belong to a specific volatile room epoch. Reclaim ended or
+    // superseded routes before allocating a new alias on a persistent transport.
+    for session in media_sessions.values_mut() {
+        session.published_aliases.retain(|_, route| call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch));
+        session.subscribed_aliases.retain(|_, route| call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch));
+        session.published_object_high_water.retain(|alias, _| session.published_aliases.contains_key(alias));
+        session.packet_reassemblers.retain(|alias, _| session.published_aliases.contains_key(alias));
+        session.next_subscriber_object_id.retain(|alias, _| session.subscribed_aliases.contains_key(alias));
+    }
     match request {
         quic_moq::MoqtRequest::Publish(message) => {
             if !message.parameters.is_empty() || !message.properties.is_empty() {
@@ -2089,21 +2101,9 @@ async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
             else {
                 return quic_request_error(1, "request is not authorized");
             };
-            let publisher_exists =
-                connections
-                    .get(&route.sender_device_id)
-                    .is_some_and(|(_, sessions)| {
-                        sessions.keys().any(|publisher_connection| {
-                            media_sessions
-                                .get(publisher_connection)
-                                .is_some_and(|session| {
-                                    session
-                                        .published_aliases
-                                        .values()
-                                        .any(|published| *published == route)
-                                })
-                        })
-                    });
+            // The roster and route have already been authorized above. Reserve the
+            // subscription even if the peer has not published yet: publication and
+            // subscription are independent asynchronous operations on all clients.
             let session = media_sessions.entry(connection_id.to_vec()).or_default();
             // Subscribing twice to the same authorized track is not an error: the caller already
             // holds that subscription, so the answer is the alias it can use. Refusing here would
@@ -2119,9 +2119,6 @@ async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
                     parameters: vec![],
                     properties: vec![],
                 });
-            }
-            if !publisher_exists {
-                return quic_request_error(1, "request is not authorized");
             }
             let Some(alias) = session.allocate_subscriber_alias() else {
                 return quic_request_error(9, "subscription capacity exceeded");
@@ -11434,6 +11431,28 @@ mod tests {
                 }
             }
         });
+
+        // Subscription is valid before the peer publishes, but not for a stranger.
+        let mut early_sessions = HashMap::new();
+        let early_connections = HashMap::new();
+        let early = super::authorize_quic_moqt_request(
+            &hub, &directory, recipient_user_id, recipient_device_id, b"early",
+            subscribe_request(91, audio_track_name(call_id, epoch, caller_device_id)),
+            &early_connections, &mut early_sessions,
+        ).await;
+        assert!(matches!(early, RequestResponse::SubscribeOk(ref ok) if ok.track_alias > 2));
+        let publish_after_subscribe = super::authorize_quic_moqt_request(
+            &hub, &directory, recipient_user_id, recipient_device_id, b"early",
+            publish_request(93, audio_track_name(call_id, epoch, recipient_device_id), 1),
+            &early_connections, &mut early_sessions,
+        ).await;
+        assert!(matches!(publish_after_subscribe, RequestResponse::PublishOk(_)));
+        let stranger = super::authorize_quic_moqt_request(
+            &hub, &directory, Uuid::from_u128(0xff1), Uuid::from_u128(0xff2), b"stranger",
+            subscribe_request(92, audio_track_name(call_id, epoch, caller_device_id)),
+            &early_connections, &mut early_sessions,
+        ).await;
+        assert!(matches!(stranger, RequestResponse::Error(_)));
 
         let (caller_result, recipient_result) = tokio::join!(
             start_test_quic_client(

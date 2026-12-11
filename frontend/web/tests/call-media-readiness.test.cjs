@@ -150,3 +150,42 @@ test('the driver never fabricates readiness without the shared core', async () =
   a.close();
   b.close();
 });
+
+test('mutual readiness waits for the signed local proof send to finish', async () => {
+  const core = loadCore(), Driver = loadDriver(), sent = [];
+  let releaseProof;
+  const held = new Promise(resolve => { releaseProof = resolve; });
+  const make = name => Driver.create({ core, callId: '11111111-1111-4111-8111-111111111111', membershipEpoch: 2,
+    recipientDeviceId: '22222222-2222-4222-8222-222222222222', mediaProfile: PCM16,
+    sendBody: async body => { sent.push({ name, body: body.slice() }); if (name === 'a' && body[1] === 2) await held; } });
+  const a = make('a'), b = make('b');
+  const deliver = async entry => { const decoded = await core.decodeCallSetupBody({kind:'media_ready', body:entry.body});
+    await (entry.name === 'a' ? b : a).acceptPeer(decoded); };
+  await a.begin(); await b.begin();
+  await deliver(sent.shift()); await deliver(sent.shift());
+  a.noteLocalMedia({encoderStarted:true, decoderReady:true}); b.noteLocalMedia({encoderStarted:true, decoderReady:true});
+  a.noteInboundFrameDecoded(1); b.noteInboundFrameDecoded(1);
+  const aProof = sent.shift(), bProof = sent.shift();
+  await deliver(bProof);
+  assert.equal(a.mutual, false, 'a local proof still in flight must not claim mutual readiness');
+  releaseProof(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(a.mutual, true);
+  await deliver(aProof);
+  assert.equal(b.mutual, true);
+  a.close(); b.close();
+});
+
+test('a failed proof send is reported rather than silently ignored', async () => {
+  const core=loadCore(), Driver=loadDriver(), sent=[], errors=[];
+  const make=(name, fail)=>Driver.create({core,callId:'11111111-1111-4111-8111-111111111111',membershipEpoch:2,
+    recipientDeviceId:'22222222-2222-4222-8222-222222222222',mediaProfile:PCM16,
+    sendBody:async body=>{ if(fail && body[1]===2)throw new Error('send failed'); sent.push({name,body:body.slice()}); },
+    onError:error=>errors.push(error.message)});
+  const a=make('a',true), b=make('b',false);
+  await a.begin();await b.begin();
+  while(sent.length){const entry=sent.shift(), decoded=await core.decodeCallSetupBody({kind:'media_ready',body:entry.body}); await (entry.name==='a'?b:a).acceptPeer(decoded);}
+  a.noteLocalMedia({encoderStarted:true,decoderReady:true});a.noteInboundFrameDecoded(1);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(errors,['send failed']); assert.equal(a.mutual,false);
+  a.close();b.close();
+});

@@ -546,6 +546,34 @@ final class SereinCoreNative {
         return packets.toArray(new CallMediaObject[0]);
     }
 
+    private static native byte[] nativeFrameMediaObjects(byte[] frame, long firstId, byte[] call, long epoch, byte[] sender);
+    private static native byte[] nativeExtractMediaObject(byte[] object, byte[] call, long epoch, byte[] sender);
+    private static byte[] callUuidBytes(java.util.UUID value) {
+        return java.nio.ByteBuffer.allocate(16).putLong(value.getMostSignificantBits()).putLong(value.getLeastSignificantBits()).array();
+    }
+    static CallMediaObject[] frameCallMediaObjects(byte[] frame, long firstId, java.util.UUID call, long epoch, java.util.UUID sender) {
+        requireLoaded();
+        byte[] records = nativeFrameMediaObjects(frame, firstId, callUuidBytes(call), epoch, callUuidBytes(sender));
+        if (records == null) throw new IllegalArgumentException("Shared-core media object framing failed.");
+        java.util.ArrayList<CallMediaObject> result = new java.util.ArrayList<>();
+        try {
+            for (int offset = 0; offset < records.length;) {
+                if (offset + 10 > records.length) throw new IllegalStateException("Truncated media object record.");
+                long id = 0; for (int i = 0; i < 8; i++) id = (id << 8) | (records[offset + i] & 255L);
+                offset += 8; int size = ((records[offset] & 255) << 8) | (records[offset + 1] & 255); offset += 2;
+                if (size < 136 || size > 946 || offset + size > records.length) throw new IllegalStateException("Invalid media object record.");
+                result.add(new CallMediaObject(id, java.util.Arrays.copyOfRange(records, offset, offset + size))); offset += size;
+            }
+            return result.toArray(new CallMediaObject[0]);
+        } finally { java.util.Arrays.fill(records, (byte) 0); }
+    }
+    static byte[] extractCallMediaObject(byte[] object, java.util.UUID call, long epoch, java.util.UUID sender) {
+        requireLoaded();
+        byte[] fragment = nativeExtractMediaObject(object, callUuidBytes(call), epoch, callUuidBytes(sender));
+        if (fragment == null) throw new SecurityException("Media object did not match the subscribed call track.");
+        return fragment;
+    }
+
     static final class CallPacketReassembler implements AutoCloseable {
         private long handle;
         CallPacketReassembler() { requireLoaded(); handle = nativeNewCallPacketReassembler(); if (handle == 0) throw new IllegalStateException("Call packet reassembler allocation failed."); }

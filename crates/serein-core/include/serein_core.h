@@ -355,6 +355,13 @@ uint32_t serein_core_call_audio_frame_bytes(uint16_t profile);
 typedef struct SereinCallPacketReassembler SereinCallPacketReassembler;
 intptr_t serein_core_call_packetize(const uint8_t *encrypted_frame, size_t frame_len,
     uint64_t first_object_id, uint8_t *records_out, size_t records_capacity);
+/* Frame packet records for the relay and extract only an exact subscribed track. */
+intptr_t serein_core_call_media_objects_encode(const uint8_t *records, size_t records_len,
+    uint8_t media_kind, const uint8_t call_id[16], uint64_t epoch, const uint8_t sender_id[16],
+    uint8_t *output, size_t capacity);
+intptr_t serein_core_call_media_object_extract(const uint8_t *object, size_t object_len,
+    uint8_t media_kind, const uint8_t call_id[16], uint64_t epoch, const uint8_t sender_id[16],
+    uint8_t *output, size_t capacity);
 SereinCallPacketReassembler *serein_core_call_packet_reassembler_new(void);
 intptr_t serein_core_call_packet_reassembler_push(SereinCallPacketReassembler *handle,
     const uint8_t *packet, size_t packet_len, uint64_t object_id, uint64_t monotonic_ms,

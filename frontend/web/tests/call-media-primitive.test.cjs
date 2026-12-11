@@ -89,7 +89,7 @@ test('native mobile QUIC/MOQT clients expose bounded canonical call-track and en
   assert.match(ios, /func clearCallTracks\(/);
 });
 
-test('browser audio requests capture only after pinned endpoint confirmation and does not imply mutual readiness', () => {
+test('browser media capture starts only after pinned endpoint confirmation and does not imply mutual readiness', () => {
   const readme = read('README.md');
   const androidManifest = read('apps/android/app/src/main/AndroidManifest.xml');
   const iosProject = read('apps/ios/SereinChat.xcodeproj/project.pbxproj');
@@ -109,8 +109,8 @@ test('browser audio requests capture only after pinned endpoint confirmation and
   // audio background mode, exactly like Android declares RECORD_AUDIO.
   assert.match(iosProject, /INFOPLIST_KEY_NSMicrophoneUsageDescription/);
   assert.match(iosProject, /INFOPLIST_KEY_UIBackgroundModes = audio/);
-  assert.match(webUi, /id="profileAudio"[^>]*aria-label="Test audio call readiness"/);
-  assert.match(webUi, /id="profileVideo"[^>]*aria-label="Test video call readiness"/);
+  assert.match(webUi, /id="profileAudio"[^>]*aria-label="Audio call"/);
+  assert.match(webUi, /id="profileVideo"[^>]*aria-label="Video call"/);
   assert.match(webUi, /id="callReadinessDialog"/);
   assert.match(webUi, /id="callPreviewAudio"[^>]*aria-pressed="true"/);
   assert.match(webUi, /id="callPreviewVideo"[^>]*aria-pressed="false"/);
@@ -560,7 +560,9 @@ test('iOS call coordinator drives the signed lifecycle and only reports Connecte
   assert.match(coordinator, /SereinCallAudioMedia\(/);
   assert.match(read('apps/ios/SereinChat/SereinCallAudioMedia.swift'),
     /guard sentAny, receivedAny, publishReady, subscribeReady else \{ return \}/);
-  assert.match(coordinator, /try\? lifecycle\?\.mediaReady\(\)/);
+  assert.match(coordinator, /guard lifecycle\.mutualMediaReady else/);
+  assert.match(coordinator, /try lifecycle\.mediaReady\(\)/);
+  assert.doesNotMatch(coordinator, /try\? lifecycle\?\.mediaReady\(\)/);
   assert.match(coordinator, /case connected/);
   assert.match(view, /calls\.mediaConnected \? "Encrypted audio verified in both directions"/);
   assert.match(view, /calls\.toggleMute\(\)/);
@@ -605,12 +607,12 @@ test('Android audio lifecycle is permission-gated, bounded, and reports connecte
   assert.match(controller, /hubMemberJoined \|\| !endpointKeysConfirmed/);
   assert.match(controller, /callLifecycle\.verifyMembershipEpoch\(joinedEpoch, joinedEpoch\)/);
   assert.match(controller, /activeCallId, localDevice, activePeerDeviceId, activeMembershipEpoch,\s*activeMediaProfile/);
-  assert.match(adapter, /lifecycle\.mediaReady\(\)/);
+  assert.match(controller, /callLifecycle\.mediaReady\(\)/);
   assert.match(controller, /handshake\.localOutboundMediaSession\(1\)/);
   assert.match(controller, /handshake\.localInboundMediaSession\(1\)/);
   assert.match(controller, /mediaController == null \? 250 : 10/);
   assert.match(controller, /audio\.handleTransportEvent\(raw\)/);
-  assert.match(adapter, /lifecycle\.mediaReady\(\)/);
+  assert.match(controller, /callLifecycle\.mediaReady\(\)/);
   assert.match(media, /SAMPLE_RATE = 48_000/);
   assert.match(media, /SAMPLES_PER_PACKET = 960/);
   assert.match(media, /MAX_OPUS_PACKET_BYTES = 1275/);

@@ -610,6 +610,30 @@ pub unsafe extern "C" fn serein_core_call_media_objects_encode(
     write as isize
 }
 
+/// Validate a received public media object against the exact subscribed track and
+/// copy its encrypted fragment. This keeps native adapters from parsing routing
+/// metadata independently; the reassembler and media session still authenticate it.
+///
+/// # Safety
+/// Pointers must reference valid, non-overlapping regions of their stated sizes.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_media_object_extract(
+    object: *const u8, object_len: usize, media_kind: u8, call_id: *const u8,
+    membership_epoch: u64, sender_device_id: *const u8, output: *mut u8, capacity: usize,
+) -> isize {
+    if object.is_null() || call_id.is_null() || sender_device_id.is_null() || output.is_null()
+        || object_len > MAX_MEDIA_OBJECT_BYTES { return -1; }
+    let data = unsafe { std::slice::from_raw_parts(object, object_len) };
+    let (track, fragment) = match decode_media_object(data) { Ok(v) => v, Err(_) => return -1 };
+    let expected_call = unsafe { std::slice::from_raw_parts(call_id, 16) };
+    let expected_sender = unsafe { std::slice::from_raw_parts(sender_device_id, 16) };
+    if track.media_kind != media_kind || track.call_id != expected_call
+        || track.membership_epoch != membership_epoch || track.sender_device_id != expected_sender { return -1; }
+    if capacity < fragment.len() { return -5; }
+    unsafe { std::ptr::copy_nonoverlapping(fragment.as_ptr(), output, fragment.len()) };
+    fragment.len() as isize
+}
+
 #[no_mangle]
 pub extern "C" fn serein_core_call_packet_reassembler_new() -> *mut SereinCallPacketReassembler {
     Box::into_raw(Box::new(SereinCallPacketReassembler(Mutex::new(
@@ -1043,6 +1067,36 @@ mod media_object_tests {
         let mut wrong_call = track;
         wrong_call.call_id = [0x44; 16];
         assert!(decode_media_object(&encode_media_object(&wrong_call, &fragment).unwrap()).is_err());
+    }
+
+    #[test]
+    fn native_ffi_extracts_only_the_exact_track_for_encrypted_audio() {
+        use crate::call_media::{CallMediaContext, CallMediaSession, MediaKind};
+        for profile in [1, 2] {
+            let context = CallMediaContext { call_id: [17; 16], sender_device_id: [34; 16],
+                recipient_device_id: [51; 16], direction: 0, media_kind: MediaKind::Audio, codec_profile: profile };
+            let mut tx = CallMediaSession::new(&[1; 32], &[2; 32], context).unwrap();
+            let mut rx = CallMediaSession::new(&[1; 32], &[2; 32], context).unwrap();
+            let raw = if profile == 2 { vec![0x35; 640] } else { vec![0x57; 100] };
+            let encrypted = tx.encrypt(&raw).unwrap();
+            let packets = packetize_encrypted_frame(&encrypted, 7).unwrap();
+            let track = MediaObjectTrack { media_kind: 1, call_id: context.call_id,
+                membership_epoch: 9, sender_device_id: context.sender_device_id };
+            let mut reassembler = CallPacketReassembler::default();
+            let mut complete = None;
+            for packet in packets.iter() {
+                let object = encode_media_object(&track, packet).unwrap();
+                let mut out = [0u8; 900];
+                let n = unsafe { serein_core_call_media_object_extract(object.as_ptr(), object.len(), 1,
+                    track.call_id.as_ptr(), 9, track.sender_device_id.as_ptr(), out.as_mut_ptr(), out.len()) };
+                assert_eq!(n as usize, packet.len());
+                assert_eq!(&out[..n as usize], packet.as_slice());
+                assert_eq!(unsafe { serein_core_call_media_object_extract(object.as_ptr(), object.len(), 1,
+                    track.call_id.as_ptr(), 10, track.sender_device_id.as_ptr(), out.as_mut_ptr(), out.len()) }, -1);
+                complete = reassembler.push(&out[..n as usize], 1).unwrap();
+            }
+            assert_eq!(rx.decrypt(&complete.unwrap()).unwrap(), raw);
+        }
     }
 
     #[test]

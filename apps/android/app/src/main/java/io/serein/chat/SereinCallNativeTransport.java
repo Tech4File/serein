@@ -53,7 +53,7 @@ final class SereinCallNativeTransport implements AutoCloseable {
 
     synchronized void sendMediaObject(long alias,long epoch,long objectId,byte[] encryptedFragment) {
         requireOpen();
-        if(alias<1||epoch<1||objectId<0||encryptedFragment==null||encryptedFragment.length==0||encryptedFragment.length>900
+        if(alias<1||epoch<1||objectId<0||encryptedFragment==null||encryptedFragment.length==0||encryptedFragment.length>946
                 ||nativeSendMediaObject(handle,alias,epoch,objectId,encryptedFragment)!=0)
             throw new IllegalStateException("Encrypted media fragment was rejected by the authenticated QUIC/MOQT session.");
     }

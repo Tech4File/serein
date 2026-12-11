@@ -30,7 +30,7 @@ test('an ended call always leaves a truthful terminal screen with a retry path',
   assert.match(app, /if\(brief\)setTimeout\(\(\)=>\{[\s\S]{0,160}\},1800\);/);
   // "Call again" re-opens the same contact and places a new signed request.
   assert.match(app, /async function retryEndedCall\(\)/);
-  assert.match(app, /openCallReadiness\(terminal\.mediaKind===2\?1:terminal\.mediaKind\|\|1\);/);
+  assert.match(app, /openCallReadiness\(terminal\.mediaKind\|\|1\);/);
   assert.match(app, /await startCallControl\(\);/);
   assert.match(app, /if\(activeCallState\)\{\s*showCallTerminal\(\{title:'CALL ALREADY ACTIVE'/);
 });
@@ -43,12 +43,14 @@ test('the terminal screen hides the live controls instead of leaving dead button
   assert.match(app, /function openCallReadiness\(mediaKind\)\{\s*hideCallTerminal\(\);/);
 });
 
-test('Web video is honest: the control cannot be used and never opens a camera', () => {
+test('Web video does not start a call until video media is implemented', () => {
   assert.match(html, /id="callPreviewVideo"[^>]*disabled[^>]*title="Video media is not implemented in this build/);
   assert.match(html, /id="callAnswerIncomingVideo"[^>]*disabled[^>]*title="Video media is not implemented in this build\."/);
   assert.match(app, /\$\('callPreviewVideo'\)\.disabled=true;/);
-  assert.match(app, /'Video call request from the peer · this build carries audio only and never opens the camera'/);
-  // No Web call surface ever requests a camera track.
+  assert.match(app, /Video calling is not available yet\. No call was started and camera access was not requested/);
+  const start = app.split('async function startCallControl(){')[1].split('async function ', 1)[0];
+  assert.ok(start.indexOf('if(callReadinessMode===2)') < start.indexOf('requestCapture(callReadinessMode)'));
+  // Audio media never opens a camera.
   assert.doesNotMatch(read('frontend/web/call-audio-session.js'), /getUserMedia\(\{[^}]*video: true/);
   assert.match(read('frontend/web/call-audio-session.js'), /video: false/);
 });

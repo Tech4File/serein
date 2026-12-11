@@ -29,7 +29,7 @@ test('C ABI, Android/JNI, and iOS wrappers expose the same volatile lifecycle co
 
 test('minimized Web call survives chat switches and can return to its original conversation', () => {
   assert.match(appSource, /async function openContact\(contact\)\{if\(callPreviewState&&callPreviewState\.contactId!==contact\.id\)\{if\(activeCallState&&callPreviewState\.callId===activeCallState\.callId\)minimizeCallReadiness\(\)/);
-  assert.match(appSource, /const visible=!!callPreviewState\?\.minimized/);
+  assert.match(appSource, /const active=!!callPreviewState\?\.minimized && !!activeCallState/);
   assert.match(appSource, /async function resumeCallReadiness\(\)[\s\S]*?await openContact\(contact\)/);
   assert.match(appSource, /function leaveConversation\(\)\{if\(activeCallState&&callPreviewState\?\.callId===activeCallState\.callId\)\{toast\(/);
   assert.match(appSource, /function dismissMinimizedCall\(\)[\s\S]*?if\(activeCallState&&callPreviewState\?\.callId===activeCallState\.callId\)\{void endCallControl\(\)/);

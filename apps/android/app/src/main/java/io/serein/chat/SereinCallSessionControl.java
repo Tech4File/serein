@@ -86,6 +86,12 @@ final class SereinCallSessionControl implements AutoCloseable {
         send(9, callId, epoch, remoteDeviceId, body);
     }
 
+    synchronized void sendMediaReadiness(UUID callId, long epoch, String remoteDeviceId, byte[] body) throws Exception {
+        if (body == null || body.length < 3 || body.length > 202 || body[0] != 1 || (body[1] != 1 && body[1] != 2))
+            throw new IllegalArgumentException("Invalid shared-core media readiness body.");
+        send(11, callId, epoch, remoteDeviceId, body);
+    }
+
     /** Accept intent 2 tells the hub this device carries no video. */
     private static final int ACCEPT_AS_REQUESTED = 1;
     private static final int ACCEPT_AUDIO_ONLY = 2;
