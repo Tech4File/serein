@@ -37,19 +37,7 @@
   .connection-chip svg { width: 14px; height: 14px; }
 }
 
-/* The auth view must remain a real scrolling document on short displays. */
-html.auth-visible, body.auth-visible {
-  width: 100%;
-  height: auto;
-  min-height: 100%;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overscroll-behavior-y: contain;
-}
-body.auth-visible { min-height: 100svh; min-height: 100dvh; }
-body.auth-visible #login { min-height: 100svh; min-height: 100dvh; height: auto; }
-body.auth-visible .auth-main { min-height: 100svh; min-height: 100dvh; height: auto; overflow: visible; }
-body.auth-visible .auth-card { flex: 0 0 auto; }
+/* Auth spacing on short and narrow displays. */
 @media (max-height: 760px) {
   body.auth-visible .auth-main { justify-content: flex-start; padding-block: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-bottom)); }
   body.auth-visible .auth-card { margin-block: 10px; padding-block: 12px; }

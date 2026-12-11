@@ -70,10 +70,9 @@ test('contact-profile header aligns navigation and title, with modern SVG action
   assert.match(androidConversation, /R\.drawable\.ic_nav_back_24/);
 });
 
-test('short auth view can scroll while respecting safe areas and mobile sizing', () => {
-  assert.match(css, /html\.auth-visible, body\.auth-visible[\s\S]*overflow-y:\s*auto/);
-  assert.match(css, /@media\s*\(max-height:\s*760px\)/);
-  assert.match(css, /env\(safe-area-inset-top\)/);
+test('short and narrow auth views keep the form aligned with safe areas', () => {
+  assert.match(css, /@media\s*\(max-height:\s*760px\)\s*\{\s*body\.auth-visible \.auth-main\s*\{[^}]*justify-content:\s*flex-start;[^}]*env\(safe-area-inset-top\)/);
+  assert.match(css, /@media\s*\(max-width:\s*760px\)\s*\{\s*body\.auth-visible \.auth-main\s*\{[^}]*env\(safe-area-inset-bottom\)/);
   assert.match(app, /auth-visible/);
 });
 

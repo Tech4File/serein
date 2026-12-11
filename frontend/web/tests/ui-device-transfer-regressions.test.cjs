@@ -20,11 +20,14 @@ const doubleRatchet = read('crates/serein-core/src/double_ratchet.rs');
 const securityDoc = fs.existsSync(path.join(root, 'SECURITY.md')) ? read('SECURITY.md') : '';
 const callMediaDoc = fs.existsSync(path.join(root, 'docs/CALL_MEDIA_PRIMITIVES.md')) ? read('docs/CALL_MEDIA_PRIMITIVES.md') : '';
 
-test('auth view remains vertically scrollable on short screens and at larger text scales', () => {
-  assert.match(authCss, /html\.auth-visible, body\.auth-visible\s*\{[^}]*overflow-y:\s*auto/s);
+test('auth view scrolls through the document without the body trapping scroll input', () => {
+  assert.match(authCss, /^html\.auth-visible\s*\{[^}]*\boverflow-y:\s*auto;/m);
+  assert.match(authCss, /^body\.auth-visible\s*\{[^}]*\boverflow:\s*visible;/m);
+  // Check the later-loaded stylesheet too: a body override can swallow input even when the document has a scrollbar.
+  const authStyles = `${authCss}\n${experienceCss}`;
+  assert.doesNotMatch(authStyles, /body\.auth-visible\s*(?:,\s*html\.auth-visible\s*)?\{[^}]*(?:\boverflow(?:-[xy])?:\s*(?:hidden|auto|scroll)|\boverscroll-behavior(?:-[xy])?:\s*(?:contain|none))\b/);
   assert.match(authCss, /body\.auth-visible #login, body\.auth-visible \.auth-main\s*\{[^}]*height:\s*auto/s);
   assert.match(authCss, /body\.auth-visible \.auth-card\s*\{\s*flex:\s*0 0 auto/s);
-  assert.doesNotMatch(authCss, /html\.auth-visible, body\.auth-visible\s*\{[^}]*overflow-y:\s*hidden/s);
 });
 
 test('security modal has one bounded content scroller and device summaries avoid vertical text squeeze', () => {

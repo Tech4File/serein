@@ -63,7 +63,24 @@
   .auth-card input, .auth-card select { max-width: 100%; }
 }
 
-/* Keep short auth viewports scrollable without clipping the centered form. */
-html.auth-visible, body.auth-visible { overflow-x: clip; overflow-y: auto; }
+/* Let the document scroll. A nested body scroll container can trap wheel and touch input. */
+html.auth-visible {
+  width: 100%;
+  height: auto;
+  min-height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+body.auth-visible {
+  width: 100%;
+  height: auto;
+  min-height: 100%;
+  min-height: 100svh;
+  min-height: 100dvh;
+  overflow: visible;
+  overscroll-behavior: auto;
+}
 body.auth-visible #login, body.auth-visible .auth-main { box-sizing: border-box; min-height: 100svh; min-height: 100dvh; height: auto; }
+body.auth-visible .auth-main { overflow: visible; }
 body.auth-visible .auth-card { flex: 0 0 auto; }
