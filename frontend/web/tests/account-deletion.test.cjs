@@ -39,7 +39,7 @@ test('deleted and recreated users stay in separate UUID conversations with lifec
   assert.match(web, /You and \$\{baseName\} are now friends/);
   assert.match(web, /deleted his account\. No new messages are allowed/);
   assert.match(web, /!state\.selected\.deleted/);
-  assert.match(web, /contact\?\.deleted\|\|contact\?\.historyOnly/);
+  assert.match(web, /contact\?\.deleted\s*\|\|\s*contact\?\.historyOnly/);
 });
 
 test('web deletion removes only the current account local rows and offers explicit confirmation', () => {
@@ -48,7 +48,7 @@ test('web deletion removes only the current account local rows and offers explic
   assert.match(web, /async function purgeDeletedAccountLocalData\(userId\)/);
   assert.match(web, /messageStore\.index\('accountKey'\)\.openCursor\(IDBKeyRange\.only\(userId\)\)/);
   assert.match(web, /serein:ecdh-p256:v1:\$\{userId\}:/);
-  assert.match(web, /deleteAccountPhrase'\)\.value!=='DELETE'/);
+  assert.match(web, /deleteAccountPhrase'\)\.value\s*!==\s*'DELETE'/);
   assert.match(html, /id="deleteAccountOpen"/);
   assert.match(html, /id="deleteAccountForm"/);
   assert.match(html, /pattern="DELETE"/);

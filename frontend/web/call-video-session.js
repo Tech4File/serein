@@ -315,6 +315,9 @@
         receiver.noteDecodeFailure();
         requestKeyframe('after_failure');
         return 'refused';
+      } finally {
+        // The bridge hands back a copy of the framed payload; the decoder has it now.
+        try { gated.payload?.fill?.(0); } catch { /* already released */ }
       }
       // A long delta run gets a refresh request before recovery becomes expensive.
       if (receiver.demand === 'periodic_refresh') requestKeyframe('periodic_refresh');

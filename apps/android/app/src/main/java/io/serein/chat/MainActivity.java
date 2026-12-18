@@ -38,6 +38,7 @@ public final class MainActivity extends Activity {
     private JSONArray contacts = new JSONArray();
     private String activePage = "Chats";
     private boolean registerMode;
+    private String returnToCallUserId;
     private boolean contactsLoaded;
     private String connectionStatus="Not checked";
     private String connectionCheckedOrigin="";
@@ -67,6 +68,7 @@ public final class MainActivity extends Activity {
         defaultWindowAnimations=getWindow().getAttributes().windowAnimations;
         applyReducedMotion(getSharedPreferences("serein",MODE_PRIVATE).getBoolean("reduce_motion",false));
         api = new SereinApi(this);
+        returnToCallUserId = getIntent().getStringExtra("return_to_call_user_id");
         // A call notification launches this activity with the wake-up nonce on the intent.
         // Take it before rendering: if there is no session yet, it is held for after sign-in
         // rather than dropped, because the call may still be ringing.
@@ -95,11 +97,29 @@ public final class MainActivity extends Activity {
     }
 
     // Refresh push registration, retry any held wake-up nonce, and re-sync settings on resume.
-    @Override protected void onResume(){super.onResume();refreshPushRegistration();if(pendingRingNonce==null)pendingRingNonce=SereinWakeUp.held(this);claimPendingRing();if(account!=null){syncAccountPreferences();if("Settings".equals(activePage))renderMain("Settings");}}
+    @Override protected void onResume(){super.onResume();refreshPushRegistration();if(pendingRingNonce==null)pendingRingNonce=SereinWakeUp.held(this);claimPendingRing();if(account!=null){syncAccountPreferences();if("Settings".equals(activePage))renderMain("Settings");returnToCallConversation();}}
+    private void returnToCallConversation(){
+        if(returnToCallUserId==null||account==null)return;
+        String caller=returnToCallUserId;returnToCallUserId=null;
+        for(int index=0;index<contacts.length();index++){
+            JSONObject contact=contacts.optJSONObject(index);
+            if(contact!=null&&caller.equals(contact.optString("user_id",""))){showChatNotice(contact);return;}
+        }
+        api.contacts((result,error)->{
+            if(error==null&&result instanceof JSONArray)contacts=(JSONArray)result;
+            for(int index=0;index<contacts.length();index++){
+                JSONObject contact=contacts.optJSONObject(index);
+                if(contact!=null&&caller.equals(contact.optString("user_id",""))){showChatNotice(contact);return;}
+            }
+            message("The call's conversation is no longer available in this account.");
+        });
+    }
 
     @Override protected void onNewIntent(Intent intent){
         super.onNewIntent(intent);
         setIntent(intent);
+        String reopen=intent.getStringExtra("return_to_call_user_id");
+        if(reopen!=null){returnToCallUserId=reopen;returnToCallConversation();}
         String nonce=SereinWakeUp.takeNonce(intent);
         if(nonce==null)nonce=SereinWakeUp.held(this);
         if(nonce==null)return;

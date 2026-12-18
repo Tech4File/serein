@@ -97,7 +97,18 @@ public final class SereinConversationActivity extends Activity {
     private static final int REQUEST_CALL_AUDIO_PERMISSION = 8140;
     /** Camera grant for a video call; never requested for an audio call. */
     private static final int REQUEST_CALL_CAMERA_PERMISSION = 8141;
-    private UUID pendingAudioPermissionCallId;
+    private int pendingStartCallMode;
+    private JSONObject pendingAnswerInvite;
+    private boolean pendingAnswerWithVideo;
+    private int activeCallMediaMode = 1;
+    private android.view.TextureView callVideoView;
+    private android.view.Surface callVideoSurface;
+    private Button callCameraButton;
+    private boolean callCameraEnabled;
+    private boolean callRemoteVideoVisible;
+    private FrameLayout callPipContainer;
+    private Button callPipButton;
+    private final java.util.Map<View,Integer> pipChildVisibility = new java.util.IdentityHashMap<>();
     private boolean creatingControlCall;
     private JSONObject pendingIncomingCall;
     /**
@@ -160,6 +171,17 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         } catch (Exception error) { finish(); Toast.makeText(this,"This conversation could not be opened.",Toast.LENGTH_LONG).show(); }
     }
 
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String reopen=intent.getStringExtra("return_to_call_user_id");
+        if(reopen!=null&&contact!=null&&reopen.equals(contact.optString("user_id",""))){
+            if(activeControlCallId!=null){setCallStatus("Returned to the ongoing encrypted call.");return;}
+        }
+        // A notification is only navigation, never authority to answer or revive a call.
+        if(activeControlCallId==null)finish();
+    }
+
     private void startAndroidCallController(){
         if(callController!=null||engine==null||!engine.ready()||contact.optBoolean("deleted")||contact.optBoolean("blocked")||contact.optBoolean("history_only"))return;
         callController=new SereinAndroidCallController(this,api,engine,new SereinAndroidCallController.Listener(){
@@ -172,26 +194,28 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             @Override public void onHubEvent(JSONObject event){if(isFinishing()||event==null)return;if(started)handleAndroidCallEvent(event);else if(deferredCallEvents.size()<16)deferredCallEvents.addLast(event);}
             @Override public void onEndpointKeysConfirmed(UUID callId,int mediaMode){
                 if(isFinishing()||activeControlCallId==null||!activeControlCallId.equals(callId))return;
-                if(mediaMode!=1){
-                    // A video call is negotiated down to audio, but the camera grant is still
-                    // part of a video call's permission contract: ask for exactly what the call
-                    // asked for, once, and state plainly that Android video media is not
-                    // implemented rather than leaving the user with a silent empty stage.
-                    requestCallCameraPermissionIfNeeded();
-                    setCallStatus("Both endpoint key layers are confirmed, but Android video capture/playback is not implemented. Video remains NOT CONNECTED.");
-                    return;
-                }
-                setCallStatus("Both endpoint key layers are confirmed. Android is requesting microphone permission before encrypted Opus audio can start.");
-                pendingAudioPermissionCallId=callId;
-                if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED){startConfirmedAndroidAudio(callId);return;}
-                requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},REQUEST_CALL_AUDIO_PERMISSION);
+                activeCallMediaMode=mediaMode;
+                if(mediaMode==2){attachCallVideoSurface();setCallStatus("Both endpoint key layers are confirmed. Preparing encrypted H.264 video and audio; nothing is Connected until audio is verified both ways.");}
+                startConfirmedAndroidAudio(callId);
+            }
+            @Override public void onRemoteVideo(boolean visible){
+                if(isFinishing())return;
+                callRemoteVideoVisible=visible;
+                if(callVideoView!=null&&activeCallMediaMode==2)callVideoView.setContentDescription(visible?"Decoded remote video":"Waiting for remote video");
+                if(callPipButton!=null)callPipButton.setVisibility(visible?View.VISIBLE:View.GONE);
+                setCallStatus(visible?"Remote video decoded and rendering. Encrypted audio and video are separate paths.":(callMediaConnected?"Video is not currently decoded; encrypted audio continues.":callStatusText));
+            }
+            @Override public void onVideoStatus(String message){
+                if(isFinishing()||message==null||message.isEmpty())return;
+                if(message.startsWith("Camera unavailable")){callCameraEnabled=false;refreshCallActionButtons();}
+                setCallStatus(message);
             }
             @Override public void onMediaStatus(String message){if(!isFinishing()){
                 String text=message==null?"":message;
                 if(text.startsWith("RECONNECTING")){pauseCallDurationTicker();callReconnecting=true;refreshCallActionButtons();}
                 else if(text.startsWith("RECONNECTED ·")){callReconnecting=false;callMediaConnected=true;startCallDurationTicker();refreshCallActionButtons();}
                 else if(text.startsWith("RECONNECT FAILED")||text.startsWith("RECONNECT VERIFIED")&&text.contains("NOT RESTORED")){callReconnecting=false;}
-                else if(text.startsWith("Connected: encrypted ")){callMediaConnected=true;callReconnecting=false;callMuted=false;callSpeakerphoneEnabled=false;refreshCallActionButtons();startCallDurationTicker();}
+                else if(text.startsWith("Connected: encrypted ")){cancelAndroidCallDeadline(activeControlCallId);callMediaConnected=true;callReconnecting=false;callMuted=false;callSpeakerphoneEnabled=false;refreshCallActionButtons();startCallDurationTicker();}
                 setCallStatus(text);}}
             @Override public void onMediaFailure(String message){if(!isFinishing()){callMediaConnected=false;refreshCallActionButtons();setCallStatus(message+" NOT CONNECTED.");}}
             @Override public void onEndpointSetupFailure(String message){if(isFinishing()||activeControlCallId==null)return;finishAndroidCallControl("Authenticated endpoint setup failed: "+message+" No media was started.");}
@@ -203,17 +227,6 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             if(error!=null){setCallStatus("Call invitation transport unavailable: "+safeError(error));refreshCallButtons();}
         }));
     }
-    /**
-     * Ask for the camera only when a video call is being set up, never at app start and never
-     * for an audio call. Android grants it per app, so one prompt covers later video calls; the
-     * result is not required for the audio that this build can actually carry, which is why a
-     * refusal is reported and not fatal.
-     */
-    private void requestCallCameraPermissionIfNeeded(){
-        if(android.os.Build.VERSION.SDK_INT<23)return;
-        if(checkSelfPermission(android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED)return;
-        requestPermissions(new String[]{android.Manifest.permission.CAMERA},REQUEST_CALL_CAMERA_PERMISSION);
-    }
 
     private boolean hasPinnedCallPeer(){
         if(engine==null)return false;
@@ -224,27 +237,42 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         boolean eligible=engine!=null&&engine.ready()&&callController!=null&&callTransportReady&&hasPinnedCallPeer()&&!contact.optBoolean("deleted")&&!contact.optBoolean("blocked")&&!contact.optBoolean("history_only");
         boolean active=activeControlCallId!=null;
         boolean enabled=eligible&&(!creatingControlCall||active);
-        if(audioCallButton!=null){audioCallButton.setEnabled(enabled);audioCallButton.setContentDescription(active?"End the current signed QUIC/MOQT call session":"Start an encrypted audio call invitation; Opus media begins only after endpoint keys and microphone permission");}
-        if(videoCallButton!=null){videoCallButton.setEnabled(false);videoCallButton.setContentDescription("Video calling unavailable · Android camera capture, encoding, and playback are not implemented");}
+        boolean videoAvailable=callController!=null&&callController.nativeVideoAvailable();
+        if(audioCallButton!=null){audioCallButton.setEnabled(enabled);audioCallButton.setContentDescription(active?"End the current signed QUIC/MOQT call session":"Start an encrypted audio call invitation; media begins only after endpoint keys and microphone permission");}
+        if(videoCallButton!=null){videoCallButton.setEnabled(enabled&&videoAvailable);videoCallButton.setContentDescription(videoAvailable?"Start an encrypted H.264 video call invitation":"Video calling is unavailable on this device or build");}
     }
+    /** Explicit start step: permission is requested here, never at app start or from a chat. */
     private void startAndroidCall(int mode){
-        if(mode!=1){setCallStatus("Android video calling is unavailable until camera capture, encoder/decoder, and video playback are implemented.");return;}
+        if((mode!=1&&mode!=2)||(mode==2&&(callController==null||!callController.nativeVideoAvailable()))){setCallStatus("This device or build has no verified native video path, so only audio calls can start.");return;}
         if(activeControlCallId!=null){endAndroidCallControl();return;}
         if(callController==null){toast("Authenticated QUIC/MOQT call transport is not ready.");return;}
         String mediaName=mode==1?"audio":"video";
-        new SereinAlertDialog.Builder(this).setTitle("Send "+mediaName+" invitation?")
-            .setMessage("This sends a signed invitation over the authenticated QUIC/MOQT hub. Audio calls attempt endpoint-authenticated two-layer key setup, then request microphone permission and start encrypted Opus capture/playback; Connected is shown only after real audio flows both ways. Android video capture/playback is not implemented, so video invitations cannot become Connected. Keep this chat in the foreground.")
-            .setNegativeButton("Cancel",null).setPositiveButton("Send invitation",(dialog,which)->{
+        new SereinAlertDialog.Builder(this).setTitle("Start "+mediaName+" call")
+            .setMessage(mode==2 ? "Start call checks microphone and camera access before sending the invitation. Capture waits for authenticated tracks."
+                                : "Start call checks microphone access before sending the invitation. Capture waits for authenticated tracks.")
+            .setNegativeButton("Cancel",null).setPositiveButton("Start call",(dialog,which)->continueAndroidStart(mode)).show();
+    }
+    private void continueAndroidStart(int mode){
+        if(isFinishing()||isDestroyed()||callController==null||activeControlCallId!=null||pendingIncomingCall!=null||creatingControlCall)return;
+        if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+            pendingStartCallMode=mode;requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},REQUEST_CALL_AUDIO_PERMISSION);return;
+        }
+        if(mode==2&&checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+            pendingStartCallMode=mode;requestPermissions(new String[]{android.Manifest.permission.CAMERA},REQUEST_CALL_CAMERA_PERMISSION);return;
+        }
+        placeAndroidCall(mode);
+    }
+    private void placeAndroidCall(int mode){
+        String mediaName=mode==1?"audio":"video";
                 setCallStatus("Creating signed call invitation…");creatingControlCall=true;refreshCallButtons();
                 callController.createOneToOne(mode).whenComplete((callId,error)->runOnUiThread(()->{
                     if(isFinishing())return;
                     creatingControlCall=false;
                     if(error!=null){setCallStatus("Call invitation was not sent: "+safeError(error));refreshCallButtons();drainDeferredCallEvents();return;}
-                    activeControlCallId=callId;activeControlPeerDeviceId=null;activeControlMembershipEpoch=1;activeControlCallIsCaller=true;
+                    activeControlCallId=callId;activeControlPeerDeviceId=null;activeControlMembershipEpoch=1;activeControlCallIsCaller=true;activeCallMediaMode=mode;callCameraEnabled=mode==2;
                     armAndroidCallDeadline(callId,1);
                     setCallStatus("Call request sent; waiting for an invite-delivery event. Endpoint setup and "+mediaName+" media are not ready.");refreshCallButtons();drainDeferredCallEvents();
                 }));
-            }).show();
     }
     private void drainDeferredCallEvents(){while(started&&!creatingControlCall&&!deferredCallEvents.isEmpty())handleAndroidCallEvent(deferredCallEvents.removeFirst());}
     private void armAndroidCallDeadline(UUID callId,int phase){
@@ -296,16 +324,23 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             // not implemented. Refuse honestly and keep Decline (which affects only this
             // invitation, never an established one-to-one call).
             boolean groupInvite=invitedMembers!=null&&invitedMembers.length()>2;
+            boolean videoInvite="video".equals(mode);
+            boolean canAnswerVideo=videoInvite&&!groupInvite&&callController!=null&&callController.nativeVideoAvailable();
             String title=groupInvite
                 ? "Group call from "+contact.optString("display_name","contact")
                 : "Incoming "+mode+" call from "+contact.optString("display_name","contact");
             String message=groupInvite
                 ? "This invitation belongs to a group call with "+(invitedMembers.length()-1)+" other members. Group calls need the group key and epoch-rekey protocol, which this build does not implement, so joining is unavailable. Declining affects only your invitation and never ends an established one-to-one call."
-                : "This is a signed QUIC/MOQT invitation. Accepting claims the first-answer-wins slot and attempts two-layer endpoint key setup. For audio, microphone permission is requested only after keys confirm, and connection waits for encrypted audio both ways. Video media is not implemented.";
+                : canAnswerVideo ? "Choose video or audio only. Permissions are checked before sending your answer."
+                : videoInvite ? "This device can answer with encrypted audio only. No camera access will be requested."
+                : "Microphone access is checked before answering. No capture starts until encrypted audio tracks are authorized.";
             incomingCallDialog=new SereinAlertDialog.Builder(this).setTitle(title)
                 .setMessage(message)
                 .setNegativeButton("Decline",(dialog,which)->declineAndroidInvite())
-                .setPositiveButton(groupInvite?null:"Accept",groupInvite?null:(dialog,which)->acceptAndroidInvite()).create();
+                .setNeutralButton(canAnswerVideo?"Audio only":null,canAnswerVideo?(dialog,which)->acceptAndroidInvite():null)
+                .setPositiveButton(groupInvite?null:canAnswerVideo?"Answer with video":"Answer",groupInvite?null:(dialog,which)->{
+                    if(canAnswerVideo)answerAndroidInviteWithVideo();else acceptAndroidInvite();
+                }).create();
             incomingCallDialog.setOnCancelListener(dialog->declineAndroidInvite());
             SereinUi.showStyledDialog(incomingCallDialog,true);
             startIncomingCallRing();
@@ -353,7 +388,7 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
                 JSONArray participants=event.optJSONArray("participants");
                 for(int i=0;participants!=null&&i<participants.length();i++){JSONObject p=participants.optJSONObject(i);if(p!=null&&peerUser.equals(p.optString("user_id"))&&!p.isNull("device_id"))activeControlPeerDeviceId=p.optString("device_id");}
                 setCallStatus("Recipient accepted · awaiting authenticated endpoint setup. No call is Connected until bidirectional media is verified.");break;
-            case "participant_joined": cancelAndroidCallDeadline(activeControlCallId);setCallStatus("Hub reports endpoint setup completion only; this is not media readiness. NOT CONNECTED.");break;
+            case "participant_joined": setCallStatus("Hub reports endpoint setup completion only; this is not media readiness. NOT CONNECTED.");break;
             case "setup_failed": finishAndroidCallControl("Endpoint setup failed or expired; no media was active.");break;
             case "declined": finishAndroidCallControl("Call invitation declined.");break;
             case "ended": case "expired": case "participant_left": finishAndroidCallControl("Call-control session ended; no media was active.");break;
@@ -369,18 +404,37 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
     }
     private void acceptAndroidInvite(){
         JSONObject invite=pendingIncomingCall;if(invite==null||callController==null)return;
-        try{activeControlCallId=UUID.fromString(invite.getString("call_id"));activeControlPeerDeviceId=invite.getString("caller_device_id");activeControlMembershipEpoch=invite.getLong("membership_epoch");activeControlCallIsCaller=false;}
+        answerAndroidInvite(invite,false);
+    }
+    private void answerAndroidInviteWithVideo(){
+        JSONObject invite=pendingIncomingCall;if(invite==null||callController==null)return;
+        answerAndroidInvite(invite,true);
+    }
+    private void answerAndroidInvite(JSONObject invite,boolean withVideo){
+        if(isFinishing()||isDestroyed()||callController==null||invite!=pendingIncomingCall||activeControlCallId!=null)return;
+        if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+            pendingAnswerInvite=invite;pendingAnswerWithVideo=withVideo;
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},REQUEST_CALL_AUDIO_PERMISSION);return;
+        }
+        if(withVideo&&checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+            pendingAnswerInvite=invite;pendingAnswerWithVideo=true;
+            requestPermissions(new String[]{android.Manifest.permission.CAMERA},REQUEST_CALL_CAMERA_PERMISSION);return;
+        }
+        boolean video=withVideo&&"video".equals(invite.optString("media_mode"))&&callController.nativeVideoAvailable();
+        try{activeControlCallId=UUID.fromString(invite.getString("call_id"));activeControlPeerDeviceId=invite.getString("caller_device_id");activeControlMembershipEpoch=invite.getLong("membership_epoch");activeControlCallIsCaller=false;activeCallMediaMode=video?2:1;callCameraEnabled=video;}
         catch(Exception invalid){pendingIncomingCall=null;setCallStatus("Incoming call context was malformed.");refreshCallButtons();return;}
-        pendingIncomingCall=null;incomingCallDialog=null;stopIncomingCallRing("answered");armAndroidCallDeadline(activeControlCallId,2);setCallStatus("Sending signed answer; waiting for authenticated endpoint setup. No media is active.");refreshCallButtons();
-        callController.answerInvite(invite).whenComplete((ignored,error)->runOnUiThread(()->{if(isFinishing())return;if(error!=null){finishAndroidCallControl("Answer failed: "+safeError(error));}else setCallStatus("Answer accepted by the hub. Connecting\u2026 endpoint setup is running; Connected appears only after encrypted audio is verified in both directions.");}));
+        pendingIncomingCall=null;incomingCallDialog=null;stopIncomingCallRing("answered");armAndroidCallDeadline(activeControlCallId,2);
+        setCallStatus(video?"Sending signed video answer; waiting for authenticated endpoint setup. No media is active.":"Sending signed answer; waiting for authenticated endpoint setup. No media is active.");refreshCallButtons();
+        callController.answerInvite(invite,video).whenComplete((ignored,error)->runOnUiThread(()->{if(isFinishing())return;if(error!=null){finishAndroidCallControl("Answer failed: "+safeError(error));}else setCallStatus("Answer accepted by the hub. Connecting\u2026 endpoint setup is running; Connected appears only after encrypted audio is verified in both directions.");}));
     }
     private void startConfirmedAndroidAudio(UUID callId){
         if(callController==null||activeControlCallId==null||!activeControlCallId.equals(callId))return;
         try{
             callController.startConfirmedAudio();
             // Keep microphone capture alive if the user leaves the app mid-call.
-            SereinCallForegroundService.start(this, contact==null?"":contact.optString("display_name",""));
-            setCallStatus("Authenticated media tracks requested. encrypted capture/playback is starting; NOT CONNECTED until encrypted audio is verified both ways.");
+            SereinCallForegroundService.start(this, contact==null?"":contact.optString("display_name",""), activeCallMediaMode==2, contact==null?null:contact.optString("user_id",null));
+            if(activeCallMediaMode==2){attachCallVideoSurface();ensureCallCameraButton();callController.setCameraEnabled(callCameraEnabled);}
+            setCallStatus("Authenticated media tracks requested. Encrypted capture/playback is starting; NOT CONNECTED until encrypted audio is verified both ways.");
         }catch(RuntimeException failure){
             setCallStatus("Encrypted Android audio could not start: "+safeError(failure)+" NOT CONNECTED.");
             finishAndroidCallControl("Audio media start failed closed; no call is connected.");
@@ -389,23 +443,75 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
 
     @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] grantResults){
         super.onRequestPermissionsResult(requestCode,permissions,grantResults);
+        boolean granted=grantResults.length>0&&grantResults[0]==android.content.pm.PackageManager.PERMISSION_GRANTED;
         if(requestCode==REQUEST_CALL_CAMERA_PERMISSION){
-            // Video media is not implemented in this build, so the answer changes nothing about
-            // the call. It is reported so the user is not left wondering whether the tap worked.
-            boolean granted=grantResults.length>0&&grantResults[0]==android.content.pm.PackageManager.PERMISSION_GRANTED;
-            setCallStatus(granted
-                ?"Camera permission granted. Android video capture/playback is not implemented in this build, so this call stays audio-only."
-                :"Camera permission was denied. Android video capture/playback is not implemented in this build, so this call stays audio-only either way.");
+            if(!granted) callCameraEnabled=false;
+            if(pendingAnswerInvite!=null){
+                JSONObject invite=pendingAnswerInvite;boolean video=pendingAnswerWithVideo;
+                pendingAnswerInvite=null;pendingAnswerWithVideo=false;
+                if(invite!=pendingIncomingCall)return;
+                if(!granted&&video){
+                    new SereinAlertDialog.Builder(this).setTitle("Camera permission denied")
+                        .setMessage("No video answer was sent. You can answer with audio only.")
+                        .setNegativeButton("Decline",(dialog,which)->declineAndroidInvite())
+                        .setPositiveButton("Audio only",(dialog,which)->answerAndroidInvite(invite,false)).show();
+                    return;
+                }
+                if(granted)answerAndroidInvite(invite,video);
+                return;
+            }
+            int mode=pendingStartCallMode;
+            if(!granted&&mode==2){pendingStartCallMode=0;setCallStatus("Camera permission was denied, so no video invitation was sent. Enable it in Settings or choose an audio call.");return;}
+            pendingStartCallMode=0;if(granted&&(mode==1||mode==2))continueAndroidStart(mode);
             return;
         }
         if(requestCode!=REQUEST_CALL_AUDIO_PERMISSION)return;
-        UUID call=pendingAudioPermissionCallId;pendingAudioPermissionCallId=null;
-        if(call==null||activeControlCallId==null||!activeControlCallId.equals(call))return;
-        if(grantResults.length>0&&grantResults[0]==android.content.pm.PackageManager.PERMISSION_GRANTED){startConfirmedAndroidAudio(call);}
-        else {
-            setCallStatus("Microphone permission was denied. Ending the call; no audio was captured.");
-            endAndroidCallControl();
+        if(!granted){
+            pendingAnswerInvite=null;pendingAnswerWithVideo=false;pendingStartCallMode=0;
+            if(activeControlCallId!=null){setCallStatus("Microphone permission was denied. Ending the call; no audio was captured.");endAndroidCallControl();}
+            else setCallStatus("Microphone permission was denied, so no call was sent or answered.");
+            return;
         }
+        if(pendingAnswerInvite!=null){
+            JSONObject invite=pendingAnswerInvite;boolean video=pendingAnswerWithVideo;
+            pendingAnswerInvite=null;pendingAnswerWithVideo=false;
+            if(invite!=pendingIncomingCall)return;
+            if(video&&checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+                pendingAnswerInvite=invite;pendingAnswerWithVideo=true;
+                requestPermissions(new String[]{android.Manifest.permission.CAMERA},REQUEST_CALL_CAMERA_PERMISSION);
+            } else answerAndroidInvite(invite,video);
+            return;
+        }
+        if(pendingStartCallMode!=0){
+            int mode=pendingStartCallMode;pendingStartCallMode=0;
+            if(mode==2&&checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+                pendingStartCallMode=mode;requestPermissions(new String[]{android.Manifest.permission.CAMERA},REQUEST_CALL_CAMERA_PERMISSION);
+            } else continueAndroidStart(mode);
+        }
+    }
+    private void attachCallVideoSurface(){
+        if(callVideoView==null||activeCallMediaMode!=2||activeControlCallId==null)return;
+        callPipContainer.setVisibility(View.VISIBLE);
+        callVideoView.setVisibility(View.VISIBLE);
+        callVideoView.setContentDescription(callRemoteVideoVisible?"Decoded remote video":"Waiting for remote video");
+        android.graphics.SurfaceTexture texture=callVideoView.getSurfaceTexture();
+        if(texture!=null&&(callVideoSurface==null||!callVideoSurface.isValid())){
+            if(callVideoSurface!=null)callVideoSurface.release();
+            callVideoSurface=new android.view.Surface(texture);
+            if(callController!=null)callController.setVideoSurface(callVideoSurface);
+        }
+    }
+    private void ensureCallCameraButton(){
+        if(callCameraButton==null||callActionRow==null)return;
+        callCameraButton.setVisibility(activeCallMediaMode==2?View.VISIBLE:View.GONE);
+    }
+    private void toggleCallCamera(){
+        if(activeCallMediaMode!=2||callController==null)return;
+        callCameraEnabled=!callCameraEnabled;
+        callController.setCameraEnabled(callCameraEnabled);
+        if(callCameraButton!=null)callCameraButton.setText(callCameraEnabled?"Camera off":"Camera on");
+        setCallStatus(callCameraEnabled?"Camera capture enabled. Video is sent only after authenticated track authorization.":"Camera off. Encrypted audio continues.");
+        refreshCallActionButtons();
     }
 
     private void declineAndroidInvite(){
@@ -484,7 +590,16 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         stopCallDurationTicker();
         stopIncomingCallRing("teardown");
         activeControlCallId=null;activeControlPeerDeviceId=null;activeControlMembershipEpoch=1;activeControlCallIsCaller=false;pendingIncomingCall=null;
-        callMediaConnected=false;callMuted=false;callSpeakerphoneEnabled=false;refreshCallActionButtons();
+        pendingStartCallMode=0;pendingAnswerInvite=null;pendingAnswerWithVideo=false;
+        callMediaConnected=false;callMuted=false;callSpeakerphoneEnabled=false;
+        activeCallMediaMode=1;callCameraEnabled=false;callRemoteVideoVisible=false;
+        if(callController!=null)callController.setVideoSurface(null);
+        if(callVideoSurface!=null){callVideoSurface.release();callVideoSurface=null;}
+        if(callVideoView!=null)callVideoView.setVisibility(View.GONE);
+        if(callPipContainer!=null)callPipContainer.setVisibility(View.GONE);
+        if(callPipButton!=null)callPipButton.setVisibility(View.GONE);
+        if(callCameraButton!=null)callCameraButton.setVisibility(View.GONE);
+        refreshCallActionButtons();
         if(incomingCallDialog!=null&&incomingCallDialog.isShowing())incomingCallDialog.dismiss();incomingCallDialog=null;
         setCallStatus(message);refreshCallButtons();
     }
@@ -501,6 +616,11 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
     private void refreshCallActionButtons(){
         boolean visible=callMediaConnected&&activeControlCallId!=null;
         if(callActionRow!=null)callActionRow.setVisibility(visible?View.VISIBLE:View.GONE);
+        if(callCameraButton!=null){
+            callCameraButton.setVisibility(visible&&activeCallMediaMode==2?View.VISIBLE:View.GONE);
+            callCameraButton.setText(callCameraEnabled?"Camera off":"Camera on");
+            callCameraButton.setContentDescription(callCameraEnabled?"Stop sending camera frames":"Start sending camera frames");
+        }
         if(muteCallButton!=null){muteCallButton.setText(callMuted?"Unmute":"Mute");muteCallButton.setContentDescription(callMuted?"Unmute microphone":"Mute microphone");muteCallButton.setEnabled(visible);}
         if(speakerCallButton!=null){speakerCallButton.setText(callSpeakerphoneEnabled?"Earpiece":"Speaker");speakerCallButton.setContentDescription(callSpeakerphoneEnabled?"Route call audio away from speakerphone":"Route call audio to speakerphone");speakerCallButton.setEnabled(visible);}
     }
@@ -513,7 +633,31 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         String displayName=contact.optString("display_name","Conversation");String initial=displayName.isEmpty()?"S":displayName.substring(0,1).toUpperCase(java.util.Locale.getDefault());TextView avatar=SereinUi.avatar(this,initial,42);avatar.setBackground(SereinUi.shape(this,SereinUi.accent(this),21));LinearLayout.LayoutParams avatarParams=SereinUi.margin(this,42,42,1,0,10,0);top.addView(avatar,avatarParams);
         LinearLayout titleBox=SereinUi.column(this);TextView title=SereinUi.text(this,displayName,17,SereinUi.text(this),true);title.setMaxLines(1);titleBox.addView(title);presence=SereinUi.text(this,presenceSummary(contact),10,contact.optBoolean("online")?SereinUi.accent(this):SereinUi.muted(this),contact.optBoolean("online"));presence.setMaxLines(1);presence.setEllipsize(android.text.TextUtils.TruncateAt.END);presence.setVisibility(presence.getText().length()==0?View.GONE:View.VISIBLE);titleBox.addView(presence);status=SereinUi.text(this,"Preparing secure messaging…",10,SereinUi.muted(this),false);status.setMaxLines(1);status.setEllipsize(android.text.TextUtils.TruncateAt.END);titleBox.addView(status);top.addView(titleBox,new LinearLayout.LayoutParams(0,-2,1));
         audioCallButton=SereinUi.composerIconButton(this,R.drawable.ic_action_phone_24,"Start a signed QUIC/MOQT audio-call invitation · encrypted Opus after endpoint key confirmation",false);audioCallButton.setEnabled(false);top.addView(audioCallButton,new LinearLayout.LayoutParams(dp(SereinTokens.ICON_BUTTON_SIZE_DP),dp(SereinTokens.ICON_BUTTON_SIZE_DP)));audioCallButton.setOnClickListener(v->startAndroidCall(1));videoCallButton=SereinUi.composerIconButton(this,R.drawable.ic_media_video_24,"Start a signed QUIC/MOQT video-call invitation · Android video media unavailable",false);videoCallButton.setEnabled(false);top.addView(videoCallButton,new LinearLayout.LayoutParams(dp(SereinTokens.ICON_BUTTON_SIZE_DP),dp(SereinTokens.ICON_BUTTON_SIZE_DP)));videoCallButton.setOnClickListener(v->startAndroidCall(2));Button info=SereinUi.iconButton(this,"ⓘ","Contact profile and shared media");top.addView(info,new LinearLayout.LayoutParams(dp(SereinTokens.ICON_BUTTON_SIZE_DP),dp(SereinTokens.ICON_BUTTON_SIZE_DP)));info.setOnClickListener(v->showContactProfile());Button sync=SereinUi.iconButton(this,"⇄","Main-device history sync and key rotation");top.addView(sync,new LinearLayout.LayoutParams(dp(SereinTokens.ICON_BUTTON_SIZE_DP),dp(SereinTokens.ICON_BUTTON_SIZE_DP)));sync.setOnClickListener(v->showHistorySyncDialog());View keys=SereinUi.lockIconButton(this,"View device-key status");top.addView(keys,new LinearLayout.LayoutParams(dp(SereinTokens.ICON_BUTTON_SIZE_DP),dp(SereinTokens.ICON_BUTTON_SIZE_DP)));keys.setOnClickListener(v->showPeerKeys());root.addView(top);
-        callActionRow=SereinUi.row(this);callActionRow.setGravity(Gravity.CENTER);callActionRow.setPadding(dp(12),dp(4),dp(12),dp(4));callActionRow.setBackgroundColor(SereinUi.surface(this));muteCallButton=SereinUi.button(this,"Mute",false);muteCallButton.setOnClickListener(v->toggleCallMute());callActionRow.addView(muteCallButton,new LinearLayout.LayoutParams(0,dp(42),1));speakerCallButton=SereinUi.button(this,"Speaker",false);speakerCallButton.setOnClickListener(v->toggleCallSpeakerphone());LinearLayout.LayoutParams speakerParams=new LinearLayout.LayoutParams(0,dp(42),1);speakerParams.leftMargin=dp(10);callActionRow.addView(speakerCallButton,speakerParams);callActionRow.setVisibility(View.GONE);root.addView(callActionRow,new LinearLayout.LayoutParams(-1,-2));
+        callActionRow=SereinUi.row(this);callActionRow.setGravity(Gravity.CENTER);callActionRow.setPadding(dp(12),dp(4),dp(12),dp(4));callActionRow.setBackgroundColor(SereinUi.surface(this));
+        muteCallButton=SereinUi.button(this,"Mute",false);muteCallButton.setOnClickListener(v->toggleCallMute());callActionRow.addView(muteCallButton,new LinearLayout.LayoutParams(0,dp(42),1));
+        speakerCallButton=SereinUi.button(this,"Speaker",false);speakerCallButton.setOnClickListener(v->toggleCallSpeakerphone());callActionRow.addView(speakerCallButton,new LinearLayout.LayoutParams(0,dp(42),1));
+        callCameraButton=SereinUi.button(this,"Camera off",false);callCameraButton.setVisibility(View.GONE);callCameraButton.setOnClickListener(v->toggleCallCamera());callActionRow.addView(callCameraButton,new LinearLayout.LayoutParams(0,dp(42),1));
+        callActionRow.setVisibility(View.GONE);root.addView(callActionRow,new LinearLayout.LayoutParams(-1,-2));
+        callVideoView=new android.view.TextureView(this);
+        callVideoView.setVisibility(View.GONE);
+        callVideoView.setSurfaceTextureListener(new android.view.TextureView.SurfaceTextureListener(){
+            @Override public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture texture,int width,int height){attachCallVideoSurface();}
+            @Override public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture texture,int width,int height){}
+            @Override public boolean onSurfaceTextureDestroyed(android.graphics.SurfaceTexture texture){
+                if(callController!=null)callController.setVideoSurface(null);
+                if(callVideoSurface!=null){callVideoSurface.release();callVideoSurface=null;}
+                return true;
+            }
+            @Override public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture texture){}
+        });
+        callPipContainer=new FrameLayout(this);
+        callPipContainer.setVisibility(View.GONE);
+        callPipContainer.addView(callVideoView,new FrameLayout.LayoutParams(-1,-1));
+        callPipButton=SereinUi.button(this,"PiP",false);callPipButton.setVisibility(View.GONE);
+        callPipButton.setContentDescription("Show decoded remote video in picture-in-picture");
+        callPipButton.setOnClickListener(v->enterLiveVideoPip());
+        callPipContainer.addView(callPipButton,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.END));
+        root.addView(callPipContainer,new LinearLayout.LayoutParams(-1,dp(220)));
         selectionBar=SereinUi.row(this);selectionBar.setGravity(Gravity.CENTER_VERTICAL);selectionBar.setPadding(dp(14),dp(5),dp(10),dp(5));selectionBar.setBackgroundColor(SereinUi.surface(this));selectionBar.setVisibility(View.GONE);root.addView(selectionBar,new LinearLayout.LayoutParams(-1,dp(48)));
         FrameLayout chatArea=new FrameLayout(this);messageScroll=new ScrollView(this);messageScroll.setFillViewport(false);messageScroll.setBackground(new SereinChatWallpaper(this));messageScroll.setOnTouchListener((view,event)->{if(event.getAction()==android.view.MotionEvent.ACTION_DOWN&&emojiPanelVisible)toggleEmojiPanel();return false;});messages=new LinearLayout(this);messages.setOrientation(LinearLayout.VERTICAL);messages.setPadding(dp(10),dp(8),dp(10),dp(8));messageScroll.addView(messages);chatArea.addView(messageScroll,new FrameLayout.LayoutParams(-1,-1));Button jumpLatest=SereinUi.button(this,"↓",true);jumpLatest.setTextSize(SereinUi.fontSize(this,22));jumpLatest.setVisibility(View.GONE);jumpLatest.setBackground(SereinUi.shape(this,SereinUi.surface(this),dp(25)));FrameLayout.LayoutParams jumpParams=new FrameLayout.LayoutParams(dp(50),dp(50),Gravity.CENTER);chatArea.addView(jumpLatest,jumpParams);jumpLatest.setOnClickListener(v->messageScroll.post(()->messageScroll.fullScroll(View.FOCUS_DOWN)));messageScroll.setOnScrollChangeListener((View view,int x,int y,int oldX,int oldY)->{int distance=messages.getHeight()-messageScroll.getHeight()-y;jumpLatest.setVisibility(distance>Math.max(dp(150),(int)(messageScroll.getHeight()*.55f))?View.VISIBLE:View.GONE);messageScroll.post(this::loadVisibleInlineGifs);});
         emojiPanel=buildEmojiPanel();emojiPanel.setVisibility(View.GONE);int panelWidth=Math.min(getResources().getDisplayMetrics().widthPixels-dp(24),dp(560));FrameLayout.LayoutParams pickerParams=new FrameLayout.LayoutParams(panelWidth,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);chatArea.addView(emojiPanel,pickerParams);root.addView(chatArea,new LinearLayout.LayoutParams(-1,0,1));
@@ -690,7 +834,34 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
     }
     private String safeError(Throwable error){Throwable value=error;while(value.getCause()!=null&&(value instanceof java.util.concurrent.CompletionException||value instanceof java.util.concurrent.ExecutionException))value=value.getCause();String message=value.getMessage();return message==null?"Encrypted operation failed; no cleartext was sent.":message;}
     private void toast(String value){Toast.makeText(this,value==null?"Operation failed.":value,Toast.LENGTH_LONG).show();}
-    @Override protected void onResume(){super.onResume();started=true;drainDeferredCallEvents();if(engine!=null&&engine.ready())pollTask.run();}
+    private boolean enterLiveVideoPip(){
+        if(!callRemoteVideoVisible||!callMediaConnected||!getPackageManager().hasSystemFeature("android.software.picture_in_picture"))return false;
+        try { return enterPictureInPictureMode(new android.app.PictureInPictureParams.Builder()
+                .setAspectRatio(new android.util.Rational(4,3)).build()); }
+        catch(RuntimeException refused){return false;}
+    }
+    @Override protected void onUserLeaveHint(){super.onUserLeaveHint();enterLiveVideoPip();}
+    @Override public void onPictureInPictureModeChanged(boolean inPip,android.content.res.Configuration configuration){
+        super.onPictureInPictureModeChanged(inPip,configuration);
+        if(root==null||callPipContainer==null)return;
+        if(inPip){
+            pipChildVisibility.clear();
+            for(int i=0;i<root.getChildCount();i++){
+                View child=root.getChildAt(i);
+                if(child!=callPipContainer){pipChildVisibility.put(child,child.getVisibility());child.setVisibility(View.GONE);}
+            }
+            callPipButton.setVisibility(View.GONE);
+            callPipContainer.setLayoutParams(new LinearLayout.LayoutParams(-1,-1));
+        }else{
+            for(java.util.Map.Entry<View,Integer> entry:pipChildVisibility.entrySet())entry.getKey().setVisibility(entry.getValue());
+            pipChildVisibility.clear();
+            callPipContainer.setLayoutParams(new LinearLayout.LayoutParams(-1,dp(220)));
+            callPipButton.setVisibility(callRemoteVideoVisible?View.VISIBLE:View.GONE);
+            refreshCallActionButtons();
+        }
+    }
+    @Override protected void onResume(){super.onResume();started=true;drainDeferredCallEvents();if(engine!=null&&engine.ready())pollTask.run();if(callController!=null&&activeCallMediaMode==2)callController.setCameraEnabled(callCameraEnabled);}
+    @Override protected void onStop(){if(callController!=null&&!isInPictureInPictureMode())callController.setCameraEnabled(false);super.onStop();}
     @Override protected void onDestroy(){started=false;SereinCallForegroundService.stop(this);handler.removeCallbacks(pollTask);cancelAndroidCallDeadline(null);stopCallDurationTicker();stopIncomingCallRing("activity_destroyed");if(incomingCallDialog!=null&&incomingCallDialog.isShowing())incomingCallDialog.dismiss();deferredCallEvents.clear();if(callController!=null){callController.close();callController=null;}callTransportReady=false;if(gifDialog!=null&&gifDialog.isShowing())gifDialog.dismiss();gifExecutor.shutdownNow();for(android.graphics.Bitmap bitmap:gifPreviewCache.values())bitmap.recycle();gifPreviewCache.clear();super.onDestroy();}
     @Override protected void onPause(){started=false;handler.removeCallbacks(pollTask);super.onPause();}
 }

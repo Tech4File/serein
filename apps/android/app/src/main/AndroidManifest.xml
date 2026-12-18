@@ -17,6 +17,7 @@
          requires the microphone-typed foreground service permission pair. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
 
     <application
         android:allowBackup="false"
@@ -53,8 +54,11 @@
         <service
             android:name=".SereinCallForegroundService"
             android:exported="false"
-            android:foregroundServiceType="microphone" />
-        <activity android:name=".SereinConversationActivity" android:exported="false" />
+            android:foregroundServiceType="microphone|camera" />
+        <activity android:name=".SereinConversationActivity" android:exported="false"
+            android:supportsPictureInPicture="true"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
+            android:launchMode="singleTop" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -205,5 +205,37 @@
       return Object.freeze({ serverId: b64url(certificate.slice(5, 21)), generation: new DataView(pin.buffer, pin.byteOffset, pin.byteLength).getBigUint64(21, false).toString(), adopted: true });
     } finally { db.close(); }
   }
-  globalThis.SereinServerIdentity = Object.freeze({ verifyOrigin, createNativeCallIdentityHandoff, adoptVerifiedPin });
+  async function verifyWebTransportEndpoint(origin) {
+    await globalThis.SereinCore.ready;
+    if (!globalThis.SereinCore.webTransportBindingAvailable)
+      throw new Error('The WebTransport identity verifier is missing from this browser build.');
+    if (!globalThis.isSecureContext || globalThis.location.protocol !== 'https:')
+      throw new Error('Browser calling requires an HTTPS page.');
+    const identity = await verifyOriginFresh(origin);
+    const certificate = decodeB64url(identity.certificateB64, 232);
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+    const challengeB64 = b64url(challenge);
+    const binding = await requestJson(new URL('/.well-known/serein/webtransport-binding', origin), 'POST', { challenge: challengeB64 });
+    if (binding.challenge !== challengeB64 || binding.origin !== globalThis.location.origin || binding.protocol !== 'moqt-22'
+      || typeof binding.authority !== 'string' || typeof binding.path !== 'string')
+      throw new Error('The signed call endpoint does not match this page, protocol, or challenge.');
+    const exact = `https://${binding.authority}${binding.path}`;
+    const endpoint = new URL(exact);
+    // Reject normalization that could change :authority or :path on the wire.
+    if (binding.url !== exact || endpoint.href !== exact || endpoint.host !== binding.authority
+      || endpoint.pathname !== binding.path || endpoint.username || endpoint.password || endpoint.search || endpoint.hash)
+      throw new Error('The signed WebTransport URL is not canonical.');
+    const certificateHash = decodeB64url(binding.certificate_sha256, 32);
+    const signature = decodeB64url(binding.signature, 72);
+    const db = await openDb();
+    try {
+      const stored = await readPin(db, await getKey(db), origin);
+      if (!stored) throw new Error('No server identity pin is available for browser calling.');
+      await SereinCore.serverIdentityVerifyWebTransportBinding({ certificate, pin: stored,
+        origin: binding.origin, authority: binding.authority, path: binding.path, certificateHash,
+        notBefore: binding.not_before, notAfter: binding.not_after, challenge, signature });
+    } finally { db.close(); }
+    return Object.freeze({ url: endpoint.href, certificateHash, expiresAt: binding.not_after });
+  }
+  globalThis.SereinServerIdentity = Object.freeze({ verifyOrigin, createNativeCallIdentityHandoff, adoptVerifiedPin, verifyWebTransportEndpoint });
 })();

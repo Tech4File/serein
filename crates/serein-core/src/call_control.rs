@@ -200,6 +200,12 @@ pub enum CallSetupBody {
         layer1: [u8; 32],
         layer2: [u8; 32],
     },
+    /// Phase-one public shares with a nonzero video mask in the signed envelope.
+    VideoPublicShares {
+        layer1: [u8; 32],
+        layer2: [u8; 32],
+        video_capabilities: u8,
+    },
     TranscriptSignature {
         transcript_hash: [u8; 32],
         signature_der: Vec<u8>,
@@ -248,6 +254,18 @@ impl CallSetupBody {
                     CALL_SETUP_PUBLIC_SHARES_PHASE,
                     payload,
                 ))
+            }
+            Self::VideoPublicShares { layer1, layer2, video_capabilities }
+                if *layer1 != [0; 32] && *layer2 != [0; 32] && layer1 != layer2
+                    && *video_capabilities != 0
+                    && *video_capabilities & !(crate::call_profile::CALL_VIDEO_CAP_VP8
+                        | crate::call_profile::CALL_VIDEO_CAP_H264_BASELINE_AVCC) == 0 =>
+            {
+                let mut payload = Vec::with_capacity(65);
+                payload.extend_from_slice(layer1);
+                payload.extend_from_slice(layer2);
+                payload.push(*video_capabilities);
+                Ok((CallControlKind::KeyShare, CALL_SETUP_PUBLIC_SHARES_PHASE, payload))
             }
             Self::TranscriptSignature {
                 transcript_hash,
@@ -339,17 +357,24 @@ impl CallSetupBody {
         payload: &[u8],
     ) -> Result<Self, CallControlError> {
         match (kind, phase) {
-            (CallControlKind::KeyShare, CALL_SETUP_PUBLIC_SHARES_PHASE) if payload.len() == 64 => {
+            (CallControlKind::KeyShare, CALL_SETUP_PUBLIC_SHARES_PHASE) if matches!(payload.len(), 64 | 65) => {
                 let layer1: [u8; 32] = payload[..32]
                     .try_into()
                     .map_err(|_| CallControlError::InvalidInput)?;
-                let layer2: [u8; 32] = payload[32..]
+                let layer2: [u8; 32] = payload[32..64]
                     .try_into()
                     .map_err(|_| CallControlError::InvalidInput)?;
                 if layer1 == [0; 32] || layer2 == [0; 32] || layer1 == layer2 {
                     return Err(CallControlError::InvalidInput);
                 }
-                Ok(Self::PublicShares { layer1, layer2 })
+                match payload.get(64).copied() {
+                    None => Ok(Self::PublicShares { layer1, layer2 }),
+                    Some(video_capabilities) if video_capabilities != 0
+                        && video_capabilities & !(crate::call_profile::CALL_VIDEO_CAP_VP8
+                            | crate::call_profile::CALL_VIDEO_CAP_H264_BASELINE_AVCC) == 0 =>
+                        Ok(Self::VideoPublicShares { layer1, layer2, video_capabilities }),
+                    _ => Err(CallControlError::InvalidInput),
+                }
             }
             (CallControlKind::KeyShare, CALL_SETUP_TRANSCRIPT_SIGNATURE_PHASE)
                 if (32 + MIN_SIGNATURE_BYTES..=32 + MAX_SIGNATURE_BYTES)
@@ -1630,6 +1655,16 @@ fn add_member_body_is_exact_and_rejects_nil_targets() {
             layer1: [1; 32],
             layer2: [2; 32],
         };
+        let video_share = CallSetupBody::VideoPublicShares {
+            layer1: [1; 32], layer2: [2; 32],
+            video_capabilities: crate::call_profile::CALL_VIDEO_CAP_H264_BASELINE_AVCC,
+        };
+        let video_share_body = encode_call_setup_body(&video_share).unwrap();
+        assert_eq!(video_share_body.len(), 67);
+        assert_eq!(decode_call_setup_body(CallControlKind::KeyShare, &video_share_body), Ok((1, video_share)));
+        assert!(CallSetupBody::decode(CallControlKind::KeyShare, 1, &[1; 65]).is_err());
+        let invalid_mask = [1; 64].into_iter().chain([4]).collect::<Vec<_>>();
+        assert!(CallSetupBody::decode(CallControlKind::KeyShare, 1, &invalid_mask).is_err());
         let share_body = encode_call_setup_body(&share).unwrap();
         assert_eq!(&share_body[..2], &[1, CALL_SETUP_PUBLIC_SHARES_PHASE]);
         assert_eq!(
@@ -1748,6 +1783,8 @@ fn add_member_body_is_exact_and_rejects_nil_targets() {
             Ok([1, 2])
         );
         assert_eq!(decode_keyframe_request(&[1, 2]), Ok((1, 2)));
+        assert_eq!(encode_keyframe_request(2, KEYFRAME_REASON_FIRST_FRAME), Ok([2, 1]));
+        assert_eq!(decode_keyframe_request(&[2, 4]), Ok((2, 4)));
         // Every reason the gate can produce is expressible.
         for reason in [
             KEYFRAME_REASON_FIRST_FRAME,
@@ -1766,7 +1803,7 @@ fn add_member_body_is_exact_and_rejects_nil_targets() {
             encode_keyframe_request(1, 0),
             Err(CallControlError::InvalidInput)
         );
-        for body in [&[][..], &[1][..], &[1, 1, 1][..], &[9, 1][..], &[1, 0][..], &[1, 5][..]] {
+        for body in [&[][..], &[1][..], &[1, 1, 1][..], &[3, 1][..], &[9, 1][..], &[1, 0][..], &[1, 5][..]] {
             assert_eq!(
                 decode_keyframe_request(body),
                 Err(CallControlError::InvalidInput),

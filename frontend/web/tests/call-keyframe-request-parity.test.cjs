@@ -64,13 +64,16 @@ test('the web client accepts, validates and honours a keyframe demand', () => {
   assert.match(consumer, /'media_ready', 'keyframe_request'\]/,
     'the consumer whitelist must include the kind or the demand is rejected in transit');
   assert.match(consumer, /setup\.payload\.length !== 2/);
+  assert.match(consumer, /\[1, 2\]\.includes\(setup\.payload\[0\]\)/);
   assert.match(consumer, /Unsupported keyframe demand shape/);
 
   const app = read('frontend/web/app.js');
-  assert.match(app, /message\?\.kind==='keyframe_request'/,
-    'app.js must route the demand instead of falling through to the handshake coordinator');
-  assert.match(app, /callVideoMediaChannel\.receiveControl\(message\)/);
-  assert.match(app, /let callVideoMediaChannel=null;/);
+  const verifiedSetup = app.match(/async function handleVerifiedCallSetupControl\(message\)\s*\{([\s\S]*?)\n  \}/);
+  assert.ok(verifiedSetup, 'the verified control handler exists');
+  assert.match(verifiedSetup[1], /message\?\.kind\s*===\s*'keyframe_request'/,
+    'the verified control handler must route the demand rather than pass it to the handshake');
+  assert.match(verifiedSetup[1], /callVideoMediaChannel\?\.receiveControl\(message\)/);
+  assert.match(app, /let callVideoMediaChannel\s*=\s*null;/);
 
   const session = read('frontend/web/call-video-session.js');
   assert.match(session, /function acceptKeyframeDemand\(reason\)/);
@@ -93,7 +96,8 @@ test('the web bridge and session control both spell kind 12', () => {
   const source = read('frontend/web/call-session-control.js');
   assert.match(source, /keyframe_request: 12/);
   assert.match(source, /async function requestVideoKeyframe\(/);
-  assert.match(source, /\bsend\('keyframe_request', \{ callId, membershipEpoch, recipientDeviceId, body: new Uint8Array\(\[profile, reason\]\) \}\)/);
+  assert.match(source, /core\.encodeCallSetupBody\(\{ kind: 'keyframe_request', phase: 1, payload \}\)/);
+  assert.match(source, /\bsend\('keyframe_request', \{ callId, membershipEpoch, recipientDeviceId, body \}\)/);
   assert.match(source, /^\s+requestVideoKeyframe,$/m, 'the sender must be exported, not merely defined');
   const sandbox = {
     window: { atob: value => Buffer.from(value, 'base64').toString('binary') },
@@ -128,7 +132,7 @@ test('the video channel reports honestly that it is not yet available', () => {
   assert.equal(status.available, false);
   assert.equal(status.reason.includes('no real transport, capture or renderer'), true);
   assert.deepEqual(Object.keys(status.capabilities).sort(),
-    ['video_keyframe_request', 'video_media_transport']);
+    ['video_keyframe_request', 'video_media_transport', 'video_object_attribution', 'video_track_authorization']);
   // And the frame plane exposes the same two strings, so the UI and the channel agree.
   const plane = read('frontend/web/video-plane.js');
   assert.ok(plane.includes(status.capabilities.video_media_transport));

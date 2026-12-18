@@ -60,7 +60,6 @@ function makeCodecs(state) {
       if (state.failEncode) throw new Error('encoder refused the frame');
       const type = options.keyFrame ? 'key' : 'delta';
       state.encoded.push(type);
-      try { frame.close?.(); } catch { /* the fake owns nothing */ }
       Promise.resolve().then(() => {
         const data = Uint8Array.from([type === 'key' ? 1 : 2, 7, 7]);
         this.output({ type, byteLength: data.byteLength, copyTo: target => target.set(data) }, { type });
@@ -322,8 +321,8 @@ test('one camera fans out to every peer and each peer decodes the frame', async 
     assert.equal(stats.peerCount, 2);
     assert.equal(stats.totals.encoded, 2);
     assert.equal(stats.totals.failedPeers, 0);
-    assert.equal(capturedFrames[0].clones, 1, 'exactly one clone: the first peer owns the original');
-    assert.ok(capturedFrames[0].closes >= 1, 'the original frame was released');
+    assert.equal(capturedFrames[0].clones, 0, 'WebCodecs clones internally, so the caller must not clone');
+    assert.equal(capturedFrames[0].closes, 1, 'the caller releases the original frame');
   } finally {
     room.stop();
   }

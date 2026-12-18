@@ -159,7 +159,7 @@ test('a reconnecting call is only resumed after the transport and audio are real
   assert.match(androidWindow, /lifecycle\.resumeConnected\(\);/);
   assert.match(androidWindow, /private void resumeVerified\(\) throws Exception \{\s*listener\.onReconnectVerified\(\);/);
   // The poll loop must not tear the call down while reconnect owns recovery.
-  assert.match(androidController, /if \(reconnectWindow != null\) return;\s*if \(!closed\.get\(\)\) reportFailure\(unwrap\(failure\)\);/);
+  assert.match(androidController, /if \(current != transport \|\| reconnectWindow != null\) return;[\s\S]*?handleCallTransportLoss\(safeMessage\(failure\)\);[\s\S]*?if \(reconnectWindow != null\) return;/);
 
   // iOS ordering mirrors it, and the timer continues instead of restarting.
   assert.match(iosCoordinator, /private func reaestablishSession\(generation callGeneration: Int\) async/);

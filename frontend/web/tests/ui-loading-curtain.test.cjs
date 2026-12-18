@@ -40,8 +40,8 @@ test('curtain visibility, page inertness, cleanup and reduced motion live in the
 });
 
 test('a curtain opens only for a saved session and reveals the resulting page', () => {
-  assert.match(app, /if\(!hasSavedSessionHint\(\)\)\{[\s\S]*?return;/);
-  assert.match(app, /state\.sessionRestoreInProgress=true;sessionCurtain\.show\(\)/);
+  assert.match(app, /if\s*\(!hasSavedSessionHint\(\)\)\s*\{[\s\S]*?return;/);
+  assert.match(app, /state\.sessionRestoreInProgress\s*=\s*true;\s*sessionCurtain\.show\(\)/);
   assert.match(css, /background:\s*transparent/);
   assert.match(css, /\.session-curtain\.is-ready \.curtain-card[\s\S]*opacity:\s*0/);
 });

@@ -70,24 +70,24 @@ test('the stage hands its body to the paged view and keeps one instance alive', 
 
 test('the app feeds real levels into the tracker and lets the viewer page', () => {
   const app = read('frontend/web/app.js');
-  assert.match(app, /onLevel:noteCallAudioLevel/, 'both audio session factories report levels');
-  assert.equal((app.match(/onLevel:noteCallAudioLevel/g) || []).length, 2,
+  assert.match(app, /onLevel:\s*noteCallAudioLevel/, 'both audio session factories report levels');
+  assert.equal((app.match(/onLevel:\s*noteCallAudioLevel/g) || []).length, 2,
     'the first connection and the reconnect path both report levels');
   assert.match(app, /SereinSpeakerTracker\.createTracker\(\)/);
   assert.match(app, /function noteCallAudioLevel\(sample\)/);
-  assert.match(app, /tracker\.record\(id,Number\(sample\.rms\)\|\|0/);
+  assert.match(app, /tracker\.record\(id,\s*Number\(sample\.rms\)\s*\|\|\s*0/);
   assert.match(app, /tracker\.tick\(callStageNow\(\)\)/);
   // Page controls exist and take the viewer's intent away from the follower.
-  assert.match(app, /control==='page-next'\|\|control==='page-prev'/);
-  assert.match(app, /callStageFollowSpeaker=false;/);
-  assert.match(app, /control==='follow'/);
+  assert.match(app, /control\s*===\s*'page-next'\s*\|\|\s*control\s*===\s*'page-prev'/);
+  assert.match(app, /callStageFollowSpeaker\s*=\s*false;/);
+  assert.match(app, /control\s*===\s*'follow'/);
   // The stage plan carries what the layout needs, including the previous plan for animations.
-  for (const key of ['dominantId:speaking.dominantId', 'speakingId:speaking.speakingId', 'pinnedIds:callStagePinnedIds',
-    'pageIndex:callStagePageIndex', 'followSpeaker:callStageFollowSpeaker', 'previousGridPlan:callStageGridPlan']) {
+  for (const key of ['dominantId: speaking.dominantId', 'speakingId: speaking.speakingId', 'pinnedIds: callStagePinnedIds',
+    'pageIndex: callStagePageIndex', 'followSpeaker: callStageFollowSpeaker', 'previousGridPlan: callStageGridPlan']) {
     assert.ok(app.includes(key), 'the stage state includes ' + key);
   }
   // Ending a call clears the paging state instead of leaving it for the next call.
-  assert.match(app, /callStageGridPlan=null;callStagePageIndex=0;callStageFollowSpeaker=true;callStagePinnedIds=\[\];/);
+  assert.match(app, /callStageGridPlan\s*=\s*null;\s*callStagePageIndex\s*=\s*0;\s*callStageFollowSpeaker\s*=\s*true;\s*callStagePinnedIds\s*=\s*\[\];/);
 });
 
 test('the hub roster, not the 1:1 preview, decides who is on the stage', () => {
@@ -96,15 +96,15 @@ test('the hub roster, not the 1:1 preview, decides who is on the stage', () => {
   assert.ok(index.indexOf('call-roster.js') < index.indexOf('app.js?v='), 'it loads before the app');
   const app = read('frontend/web/app.js');
   // Every hub event folds into the roster first, and only events for this call are accepted.
-  assert.match(app, /callRosterState=window\.SereinCallRoster\.apply\(callRosterState/);
-  assert.match(app, /selfUserId:callSelfUserId\(\)/);
+  assert.match(app, /callRosterState\s*=\s*window\.SereinCallRoster\.apply\(callRosterState/);
+  assert.match(app, /selfUserId:\s*callSelfUserId\(\)/);
   assert.match(app, /function callRosterParticipants\(\)/);
-  assert.match(app, /const fromRoster=callRosterParticipants\(\);\s*\n\s*if\(fromRoster\)return fromRoster;/);
+  assert.match(app, /const fromRoster\s*=\s*callRosterParticipants\(\);\s*if\s*\(fromRoster\)\s*return fromRoster;/);
   // The add-person picker is fed from the hub roster, so nobody already in the room is re-invited.
   assert.match(app, /function callRosterInCallIds\(\)/);
-  assert.match(app, /inCallIds:callRosterInCallIds\(\)/);
+  assert.match(app, /inCallIds:\s*callRosterInCallIds\(\)/);
   // Ending a call throws the roster away rather than leaving it for the next call.
-  assert.match(app, /callStageTracker=null;callRosterState=null;/);
+  assert.match(app, /callStageTracker\s*=\s*null;\s*callRosterState\s*=\s*null;/);
   // The roster is ids-and-state only: no names, no media, no storage.
   const roster = read('frontend/web/call-roster.js');
   assert.match(roster, /MAX_MEMBERS = 16/);
@@ -133,6 +133,6 @@ test('the speaker hint can never become a capability claim', () => {
   const app = read('frontend/web/app.js');
   // Video availability is derived from decoded peer frames, never from a literal and never
   // from a speaker ring: `call-media-evidence.test.cjs` pins the counters behind it.
-  assert.match(app, /videoAvailable:callStageVideoEvidence\(\)\.videoAvailable/);
+  assert.match(app, /videoAvailable:\s*callStageVideoEvidence\(\)\.videoAvailable/);
   assert.ok(!/videoAvailable\s*:\s*(?:true|false)\b/.test(app));
 });

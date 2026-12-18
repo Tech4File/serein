@@ -13,10 +13,10 @@ test('web, Android, and iOS reject inconsistent backend readiness and HTTP statu
   const ios = read('apps/ios/SereinChat/SereinAPI.swift');
   const backend = read('backend/src/main.rs');
 
-  assert.match(web, /validStates=\{api:\['ready'\],database:\['ready','unavailable'\],frontend:\['available','unavailable'\],email_delivery:\['configured','disabled'\]\}/);
-  assert.match(web, /const shouldBeReady=components\.api==='ready'&&components\.database==='ready'/);
-  assert.doesNotMatch(web, /const shouldBeReady=components\.api==='ready'&&components\.database==='ready'&&components\.frontend==='available'/);
-  assert.match(web, /response\.status===\(shouldBeReady\?200:503\)/);
+  assert.match(web, /validStates\s*=\s*\{\s*api:\s*\['ready'\],\s*database:\s*\['ready',\s*'unavailable'\],\s*frontend:\s*\['available',\s*'unavailable'\],\s*email_delivery:\s*\['configured',\s*'disabled'\]\s*\}/);
+  assert.match(web, /const shouldBeReady\s*=\s*components\.api\s*===\s*'ready'\s*&&\s*components\.database\s*===\s*'ready'/);
+  assert.doesNotMatch(web, /const shouldBeReady\s*=\s*components\.api\s*===\s*'ready'\s*&&\s*components\.database\s*===\s*'ready'\s*&&\s*components\.frontend\s*===\s*'available'/);
+  assert.match(web, /response\.status\s*===\s*\(shouldBeReady\s*\?\s*200\s*:\s*503\)/);
   assert.match(web, /Server ready · sign-in not tested/);
   assert.match(androidApi, /put\("_http_status",code\)/);
   assert.match(androidUi, /health\.optInt\("_http_status"\)==200/);

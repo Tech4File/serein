@@ -181,15 +181,19 @@ intptr_t serein_core_media_readiness_nonce(const SereinMediaReadiness *handle, u
 #define SEREIN_VIDEO_FRAME_VERSION 1
 #define SEREIN_VIDEO_FRAME_HEADER_BYTES 3
 #define SEREIN_VIDEO_PROFILE_VP8_640X480_15 1
+#define SEREIN_VIDEO_PROFILE_H264_BASELINE_AVCC_640X480_15 2
 #define SEREIN_VIDEO_FLAG_KEYFRAME 1
 #define SEREIN_VIDEO_STATUS_SYNCHRONIZED 1
 #define SEREIN_VIDEO_STATUS_WANTS_KEYFRAME 2
 #define SEREIN_VIDEO_MAX_FRAME_BYTES (96u * 1024u)
+#define SEREIN_VIDEO_MAX_H264_ACCESS_UNIT_BYTES (64u * 1024u)
 typedef struct SereinVideoReceive SereinVideoReceive;
 SereinVideoReceive *serein_core_video_receive_new(uint8_t profile);
 void serein_core_video_receive_free(SereinVideoReceive *handle);
 intptr_t serein_core_video_frame_encode(uint8_t profile, uint8_t keyframe,
     const uint8_t *payload, size_t payload_len, uint8_t *output, size_t capacity);
+/* 1 accepted and copied, 0 waiting for a keyframe, -7 output too small
+ * (required length returned; receiver state unchanged), other negative on error. */
 int32_t serein_core_video_receive_accept(SereinVideoReceive *handle, const uint8_t *frame,
     size_t frame_len, size_t *payload_len_out, uint8_t *keyframe_out, uint8_t *output,
     size_t capacity);
@@ -212,9 +216,11 @@ int32_t serein_core_video_receive_counters(const SereinVideoReceive *handle, uin
 #define SEREIN_CALL_CONTROL_END_CALL 8
 #define SEREIN_CALL_CONTROL_REJOIN_PROOF 9
 #define SEREIN_CALL_CONTROL_ADD_MEMBER 10
+#define SEREIN_CALL_CONTROL_KEYFRAME_REQUEST 12
 #define SEREIN_CALL_CONTROL_MAX_BODY_BYTES (64u * 1024u)
-/* Versioned call-setup bodies: kind 1 phase 1=two public shares, kind 1 phase
- * 2=transcript hash + DER signature, kind 2 phase 1=two-layer confirmation. */
+/* Versioned call-setup bodies: kind 1 phase 1=two public shares plus an optional
+ * nonzero video-capability byte (audio-only legacy bodies remain exactly 64 bytes),
+ * kind 1 phase 2=transcript hash + DER signature, kind 2 phase 1=confirmation. */
 intptr_t serein_core_call_setup_body_encode(uint8_t kind, uint8_t phase, const uint8_t *payload,
     size_t payload_len, uint8_t *output, size_t capacity);
 intptr_t serein_core_call_setup_body_decode(uint8_t kind, const uint8_t *body, size_t body_len,
@@ -239,12 +245,14 @@ int32_t serein_core_call_control_replay_guard_verify(CallControlReplayGuard *gua
     const SignedCallControl *envelope, const uint8_t sender_public_sec1[65], const uint8_t pinned_fingerprint[32]);
 void serein_core_call_control_replay_guard_free(CallControlReplayGuard *guard);
 
-/* Experimental two-party signed call setup primitive. This is not a network
- * protocol or a usable calling feature. Endpoint code supplies fresh CSPRNG
+/* Two-party signed call setup primitive. Audio-only v1 canonical bytes remain
+ * compatible; a selected video profile uses the separate v2 signing domain.
+ * This is not a network protocol or a usable calling feature. Endpoint code
+ * supplies fresh CSPRNG
  * X25519 private inputs and externally signs the exact canonical transcript
  * with its pinned P-256 device-signing key. It verifies both signatures,
  * derives two independent endpoint-only secrets, and requires two-layer key
- * confirmation before media-key export. The caller remains responsible for
+ * confirmation before media-session creation. The caller remains responsible for
  * authenticated directory/pin policy, one-time call/nonce freshness, and
  * transporting setup messages. Not group calling or post-quantum security.
  */
@@ -342,6 +350,15 @@ int32_t serein_core_call_audio_profile(uint8_t local_platform, uint8_t peer_plat
 /* PCM16 frame size in bytes for the profile, or 0 when the profile is Opus. */
 uint32_t serein_core_call_audio_frame_bytes(uint16_t profile);
 
+#define SEREIN_CALL_VIDEO_CAP_VP8 1
+#define SEREIN_CALL_VIDEO_CAP_H264_BASELINE_AVCC 2
+/* Inputs must describe the exact endpoint pair. Pass zero video masks for an
+ * audio-only call. Result: low byte audio, high byte video (zero if absent). */
+uint16_t serein_core_call_media_profiles(uint8_t local_platform, uint8_t peer_platform,
+    uint8_t local_video_capabilities, uint8_t peer_video_capabilities);
+uint16_t serein_core_call_media_audio_profile(uint16_t packed);
+uint16_t serein_core_call_media_video_profile(uint16_t packed);
+
 /* Ciphertext-only packetization for relay objects capped at 900 bytes. The
  * packetizer writes repeated u64_be object_id + u16_be packet_length + packet
  * records. A reassembler is
@@ -378,6 +395,22 @@ uint8_t serein_server_identity_update(const uint8_t *certificate, size_t certifi
     uint8_t *pin_in_out, size_t pin_len);
 uint8_t serein_server_identity_verify_proof(const uint8_t *certificate, size_t certificate_len,
     const uint8_t *challenge, size_t challenge_len, const uint8_t *signature, size_t signature_len);
+/* Verify the pinned identity's signature over one exact browser WebTransport endpoint
+ * (origin, authority, path, moqt-22, TLS leaf SHA-256, validity window, fresh challenge). */
+uint8_t serein_server_identity_verify_webtransport_binding(
+    const uint8_t *certificate, size_t certificate_len, const uint8_t *pin, size_t pin_len,
+    const uint8_t *origin, size_t origin_len, const uint8_t *authority, size_t authority_len,
+    const uint8_t *path, size_t path_len, const uint8_t *certificate_sha256,
+    uint64_t not_before, uint64_t not_after, uint64_t now,
+    const uint8_t *challenge, size_t challenge_len, const uint8_t *signature, size_t signature_len);
+
+/* Browser-owned WebTransport MoQT adapter. A negative step result is terminal.
+ * Device input is 16 bytes; step borrows non-overlapping input/output buffers. */
+typedef struct WebCall WebCall;
+WebCall *serein_web_call_new(const uint8_t *device);
+int32_t serein_web_call_step(WebCall *handle, uint32_t op, uint64_t a, uint64_t b, uint64_t c,
+    const uint8_t *input, size_t len, uint8_t *output, size_t capacity);
+void serein_web_call_free(WebCall *handle);
 
 /* Native QUIC/MOQT call-session client. These functions open only a hub session;
  * endpoint call authentication, control state, media E2EE and readiness remain

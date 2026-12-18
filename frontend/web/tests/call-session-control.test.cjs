@@ -111,18 +111,18 @@ test('Web QUIC call setup authenticates pinned peers and runs both endpoint key-
   assert.match(app, /SereinCallHandshakeCoordinator\.create\(/);
   assert.match(app, /callControlConsumer\.consume\(event\)/);
   assert.match(app, /peer\.signingTrusted/);
-  assert.match(app, /signingPublicSec1,signingFingerprint/);
+  assert.match(app, /signingPublicSec1,\s*signingFingerprint/);
   assert.match(app, /sendSignedControlWire\(wire\)/);
-  assert.match(app, /ENDPOINT KEYS VERIFIED · AUDIO NOT STARTED/);
+  assert.match(app, /ENDPOINT KEYS VERIFIED · WAITING FOR HUB/);
   assert.match(app, /participant_joined/);
   assert.doesNotMatch(app, /mediaReady\(\).*Connected/);
 });
 
 test('losing invite devices stop ringing when the hub reports the winning answer device', () => {
   const app = fs.readFileSync(path.resolve(__dirname, '../app.js'), 'utf8');
-  assert.match(app, /incomingCallState&&event\.call_id===incomingCallState\.call_id/);
-  assert.match(app, /event\.kind==='participant_connecting'/);
-  assert.match(app, /claimed\?\.device_id&&claimed\.device_id!==state\.device\?\.id/);
+  assert.match(app, /incomingCallState\s*&&\s*event\.call_id\s*===\s*incomingCallState\.call_id/);
+  assert.match(app, /event\.kind\s*===\s*'participant_connecting'/);
+  assert.match(app, /claimed\?\.device_id\s*&&\s*claimed\.device_id\s*!==\s*state\.device\?\.id/);
   assert.match(app, /This invitation was answered on another device\. Ringing stopped here\./);
 });
 
@@ -141,14 +141,14 @@ test('Android call actions send signed invitation and answer controls without cl
   const control = fs.readFileSync(path.join(root, 'apps/android/app/src/main/java/io/serein/chat/SereinCallSessionControl.java'), 'utf8');
   const controller = fs.readFileSync(path.join(root, 'apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallController.java'), 'utf8');
   assert.match(activity, /callController\.createOneToOne\(mode\)/);
-  assert.match(activity, /callController\.answerInvite\(invite\)/);
+  assert.match(activity, /callController\.answerInvite\(invite,video\)/);
   assert.match(activity, /callController\.declineInvite\(invite\)/);
-  assert.match(activity, /Audio calls attempt endpoint-authenticated two-layer key setup/);
+  assert.match(activity, /Endpoint-authenticated two-layer key setup|Endpoint setup and .*media are not ready/);
   assert.match(control, /SereinCoreNative\.callControlSigningBytes/);
   assert.match(control, /SereinCoreNative\.encodeSignedCallControl/);
   assert.match(control, /transport\.sendCallControl\(wire\)/);
   assert.match(controller, /SereinCallNativeTransport\.connect/);
-  assert.match(controller, /current\.poll\(mediaController == null \? 250 : 10\)/);
+  assert.match(controller, /current\.poll\(10\)/);
   assert.match(controller, /new SereinCallControlConsumer\(localDevice, engine\.callIdentityResolver\(\)\)/);
   assert.match(controller, /new SereinCallHandshakeCoordinator\(/);
   assert.match(controller, /currentConsumer\.consume\(event\)/);
@@ -164,9 +164,9 @@ test('iOS call actions are wired to the real QUIC/MOQT coordinator or explicitly
   const root = path.resolve(__dirname, '../../..');
   const product = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinProductView.swift'), 'utf8');
   assert.doesNotMatch(product, /CALL PREVIEW|SereinCallReadinessView|SereinCallMode|minimizedCallPreview|Audio preview|Video preview/);
-  assert.match(product, /calls\.startCall\(mediaMode: 1\)/);
+  assert.match(product, /calls\.openOutgoingPreview\(mediaMode: 1\)/);
   assert.match(product, /SereinCallOverlay\(calls: calls\)/);
-  assert.match(product, /Video calling unavailable[^\n]+\.disabled\(true\)/);
+  assert.match(product, /calls\.openOutgoingPreview\(mediaMode: 2\)/);
 });
 
 test('an invite is answered with the intent this build can actually carry', async () => {

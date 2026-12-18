@@ -42,7 +42,7 @@ test('all platforms use the same v3 backup-key salt, payload HKDF info, AAD doma
   assert.match(migration, /at_rest_version = 2 AND key_material IS NOT NULL/);
   const envExample = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   assert.doesNotMatch(envExample, /SEREIN_BACKUP_KEY_ENCRYPTION_KEY/);
-  assert.match(webApp, /envelope_version:2/);
+  assert.match(webApp, /envelope_version:\s*2/);
   assert.match(androidApi, /put\("envelope_version",2\)/);
   assert.match(iosApi, /"envelope_version": 2/);
   assert.match(webApp, /updateBackupProgress\('Creating account backup key'/);

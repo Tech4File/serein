@@ -7,10 +7,10 @@
   const PCM16_SAMPLE_RATE = 16_000;
   const PCM16_FRAME_BYTES = 640;
   const BASE64URL = /^[A-Za-z0-9_-]+$/;
-  /// A peer's track may still be being authorized when this side subscribes; the retry budget
-  /// is short enough that a real refusal is reported, not hidden.
-  const SUBSCRIBE_RETRY_WINDOW_MS = 6000;
-  const SUBSCRIBE_RETRY_INTERVAL_MS = 150;
+  /// Either endpoint's roster admission can race track setup. Refusals are
+  /// retried briefly, without ever bypassing the hub authorization gate.
+  const TRACK_RETRY_WINDOW_MS = 6000;
+  const TRACK_RETRY_INTERVAL_MS = 150;
   /// Scheduling lead for the first frame of a burst, in seconds of AudioContext time.
   const PLAYOUT_LEAD_SECONDS = 0.025;
   /// How far ahead of the audio clock playout may be scheduled.
@@ -25,6 +25,8 @@
   /// normal jitter; a run means the receiver is persistently behind and the user should know that
   /// the audio is degraded rather than silently late.
   const PLAYOUT_DROP_NOTICE_RUN = 25;
+  // Network stalls must not retain unbounded captured plaintext or build seconds of latency.
+  const MAX_PENDING_SEND_FRAMES = 8;
 
   /**
    * Where one frame should be scheduled, given the audio clock and the playout cursor.
@@ -130,12 +132,19 @@
     let pcmPlayed = 0;
     let muted = false;
     let readyAnnounced = false;
+    let sentStatusAnnounced = false;
+    let readyStatusAnnounced = false;
     // Mutual media readiness evidence: a live encoder+decoder pair and frames that
     // really decoded from the peer. `announceActive` alone is only one direction.
     let localMediaReadyAnnounced = false;
     let decodedInboundFrames = 0;
     let connectedAt = null;
     let sendChain = Promise.resolve();
+    let pendingSendFrames = 0;
+    let captureGeneration = 0;
+    let invalidatedBeforeTimestamp = 0;
+    const pendingPlaintext = new Set();
+    const scheduledPlayback = new Set();
     const responses = new Map();
     /// A track answer that arrived before its request RPC returned, keyed by request stream.
     const earlyTrackEvents = new Map();
@@ -199,6 +208,9 @@
       if (operation === 'publish') publishStreamId = result.request_stream_id;
       else subscribeStreamId = result.request_stream_id;
       responses.set(result.request_stream_id, waiter);
+      waiter.promise.catch(() => {}).finally(() => {
+        if (responses.get(result.request_stream_id) === waiter) responses.delete(result.request_stream_id);
+      });
       if (early) settle();
       return { streamId: result.request_stream_id, response: waiter.promise };
     }
@@ -253,10 +265,15 @@
           connectedAt = Date.now();
           onReady();
         }
-        onStatus('ENCRYPTED AUDIO FLOW DETECTED · PEER PROOF PENDING', 'Audio is encrypted and published, and inbound frames authenticate and decode. This side is ready; the call is shown as Connected only after the peer\'s signed proof that it decoded our audio also arrives.');
+        if (!readyStatusAnnounced) {
+          readyStatusAnnounced = true;
+          onStatus('ENCRYPTED AUDIO FLOW DETECTED · PEER PROOF PENDING', 'Audio is encrypted and published, and inbound frames authenticate and decode. This side is ready; the call is shown as Connected only after the peer\'s signed proof that it decoded our audio also arrives.');
+        }
       }
-      else if (firstFrameSent)
+      else if (firstFrameSent && !sentStatusAnnounced) {
+        sentStatusAnnounced = true;
         onStatus('ENCRYPTED AUDIO SENDING · NOT CONNECTED', 'Microphone audio is encoded and encrypted before QUIC/MOQT publication. Remote media has not yet been confirmed.');
+      }
     }
     /** 48 kHz float capture -> 16 kHz little-endian PCM16 -> 640-byte frames. */
     function queuePcmCapture(input) {
@@ -309,27 +326,36 @@
       return objects;
     }
     function sendPcmFrame(frame) {
-      if (closed || !outbound) { frame.fill(0); return; }
+      if (closed || !outbound || pendingSendFrames >= MAX_PENDING_SEND_FRAMES) { frame.fill(0); return; }
+      pendingSendFrames += 1;
+      pendingPlaintext.add(frame);
+      const generation = captureGeneration;
       const duration = Math.round(PCM16_FRAME_BYTES / 2 * 1_000_000 / PCM16_SAMPLE_RATE);
       txTimestamp += duration;
       sendChain = sendChain.then(async () => {
-        if (closed) return;
-        let clear, encrypted;
+        let clear, encrypted, packets;
         try {
+          if (closed || generation !== captureGeneration) return;
           // The shared cross-client audio payload is raw PCM16, not a Web-only header.
-          clear = frame.slice();
+          clear = frame.slice(); pendingPlaintext.add(clear);
           encrypted = outbound.encryptEncodedFrame(clear);
-          const packets = await frameObjects(encrypted);
+          packets = await frameObjects(encrypted);
           if (!packets.length || packets.length > 4) throw new Error('Encrypted PCM frame packet count is invalid.');
           for (const packet of packets) {
+            if (closed || generation !== captureGeneration) return;
             if (packet.objectId > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('MOQT audio object sequence exceeded the safe local counter.');
-            await transport.sendMediaPacket({ trackAlias: TRACK_ALIAS, groupId: membershipEpoch,
+            const sent = await transport.sendMediaPacket({ trackAlias: TRACK_ALIAS, groupId: membershipEpoch,
               objectId: Number(packet.objectId), payload: packet.payload });
+            if (sent === false) return; // The browser dropped this frame under backpressure.
             packet.payload.fill(0);
           }
           firstFrameSent = true;
           announceActive();
-        } finally { frame.fill(0); clear?.fill(0); encrypted?.fill(0); }
+        } finally {
+          frame.fill(0); pendingPlaintext.delete(frame); clear?.fill(0); if (clear) pendingPlaintext.delete(clear); encrypted?.fill(0);
+          for (const packet of packets || []) packet.payload.fill(0);
+          pendingSendFrames -= 1;
+        }
       }).catch(error => { if (!closed) onStatus('AUDIO TRANSPORT FAILED · NOT CONNECTED', error.message || 'Encrypted MOQT audio publication failed.'); });
     }
     // A skipped run is reported once, as a status line, not as an error: the call keeps working
@@ -364,8 +390,18 @@
       const plan = planPlayout(context.currentTime, playAt, buffer.duration);
       playAt = plan.nextCursor;
       notePlayoutDrop(plan.droppedSeconds);
-      node.start(plan.startAt);
-      node.onended = () => { try { node.disconnect(); } catch {} };
+      if (plan.droppedSeconds > 0) {
+        // Re-anchoring without cancelling already-scheduled sources would play
+        // old and new frames simultaneously rather than shedding the backlog.
+        for (const previous of scheduledPlayback) {
+          try { previous.stop(); } catch {}
+          try { previous.disconnect(); } catch {}
+        }
+        scheduledPlayback.clear();
+      }
+      scheduledPlayback.add(node);
+      node.onended = () => { scheduledPlayback.delete(node); try { node.disconnect(); } catch {} };
+      try { node.start(plan.startAt); } catch (error) { scheduledPlayback.delete(node); throw error; }
       pcmPlayed += 1;
       noteInboundDecoded();
       firstFrameReceived = true;
@@ -388,40 +424,68 @@
       const plan = planPlayout(context.currentTime, playAt, buffer.duration);
       playAt = plan.nextCursor;
       notePlayoutDrop(plan.droppedSeconds);
-      node.start(plan.startAt);
-      node.onended = () => { try { node.disconnect(); } catch {} };
+      if (plan.droppedSeconds > 0) {
+        // Re-anchoring without cancelling already-scheduled sources would play
+        // old and new frames simultaneously rather than shedding the backlog.
+        for (const previous of scheduledPlayback) {
+          try { previous.stop(); } catch {}
+          try { previous.disconnect(); } catch {}
+        }
+        scheduledPlayback.clear();
+      }
+      scheduledPlayback.add(node);
+      node.onended = () => { scheduledPlayback.delete(node); try { node.disconnect(); } catch {} };
+      try { node.start(plan.startAt); } catch (error) { scheduledPlayback.delete(node); throw error; }
       noteInboundDecoded();
       firstFrameReceived = true;
       announceActive();
     }
     function queueEncryptedFrame(frame) {
       if (!frame) return;
-      if (closed || !outbound) { frame.close(); return; }
+      if (closed || !outbound || pendingSendFrames >= MAX_PENDING_SEND_FRAMES) { frame.close(); return; }
+      pendingSendFrames += 1;
       const encoded = new Uint8Array(frame.byteLength);
-      frame.copyTo(encoded);
-      const timestamp = frame.timestamp;
-      const duration = frame.duration || 20000;
-      frame.close();
+      const generation = captureGeneration;
+      pendingPlaintext.add(encoded);
+      let timestamp, duration;
+      try {
+        frame.copyTo(encoded);
+        timestamp = frame.timestamp;
+        duration = frame.duration || 20000;
+      } catch (error) {
+        encoded.fill(0); pendingPlaintext.delete(encoded); pendingSendFrames -= 1; throw error;
+      } finally { frame.close(); }
+      // An encoder may emit pre-mute input after the mute toggle. Its timestamp
+      // identifies that older capture even though output arrives later.
+      if (timestamp < invalidatedBeforeTimestamp) {
+        encoded.fill(0); pendingPlaintext.delete(encoded); pendingSendFrames -= 1; return;
+      }
       sendChain = sendChain.then(async () => {
-        if (closed) return;
         let clear, encrypted, packets;
         try {
+          if (closed || generation !== captureGeneration) return;
           if (!Number.isSafeInteger(timestamp) || timestamp < 0 || !Number.isSafeInteger(duration) || duration < 1 || duration > 120000)
             throw new Error('Opus encoder returned invalid frame timing.');
           // Native decoders consume the raw Opus packet; timing is local metadata.
-          clear = encoded.slice();
+          clear = encoded.slice(); pendingPlaintext.add(clear);
           encrypted = outbound.encryptEncodedFrame(clear);
           packets = await frameObjects(encrypted);
           if (!packets.length || packets.length > 300) throw new Error('Encrypted audio frame packet count is invalid.');
           for (const packet of packets) {
+            if (closed || generation !== captureGeneration) return;
             if (packet.objectId > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('MOQT audio object sequence exceeded the safe local counter.');
-            await transport.sendMediaPacket({ trackAlias: TRACK_ALIAS, groupId: membershipEpoch,
+            const sent = await transport.sendMediaPacket({ trackAlias: TRACK_ALIAS, groupId: membershipEpoch,
               objectId: Number(packet.objectId), payload: packet.payload });
+            if (sent === false) return;
             packet.payload.fill(0);
           }
           firstFrameSent = true;
           announceActive();
-        } finally { encoded.fill(0); clear?.fill(0); encrypted?.fill(0); }
+        } finally {
+          encoded.fill(0); pendingPlaintext.delete(encoded); clear?.fill(0); if (clear) pendingPlaintext.delete(clear); encrypted?.fill(0);
+          for (const packet of packets || []) packet.payload.fill(0);
+          pendingSendFrames -= 1;
+        }
       }).catch(error => { if (!closed) onStatus('AUDIO TRANSPORT FAILED · NOT CONNECTED', error.message || 'Encrypted MOQT audio publication failed.'); });
     }
     /**
@@ -468,34 +532,25 @@
       return true;
     }
 
-    /**
-     * Subscribe to the peer's audio track, retrying the bounded window in which it has not
-     * published yet.
-     *
-     * The relay answers a subscribe with "not authorized" both when the caller is not a member
-     * of the call and when the named publisher simply has no live track yet. Neither is a
-     * permanent state during setup, so the refusal is retried inside a short, fixed budget; if
-     * it is still refused the error is surfaced rather than papered over.
-     */
-    async function subscribeWithRetry() {
-      const deadline = Date.now() + SUBSCRIBE_RETRY_WINDOW_MS;
+    /** Retry only the hub's generic authorization refusal while admission races.
+     *  The hub performs the full identity/roster/epoch checks on every attempt. */
+    async function authorizeTrackWithRetry(operation, deviceId, alias) {
+      const deadline = Date.now() + TRACK_RETRY_WINDOW_MS;
       let last = null;
       for (;;) {
         try {
-          const request = await requestTrack('subscribe', peerDeviceId, null);
+          const request = await requestTrack(operation, deviceId, alias);
           await request.response;
           return request;
         } catch (error) {
           last = error;
-          // Only error 1 is the relay's deliberately indistinguishable
-          // not-authorized / peer-not-published response; all others fail now.
-          if (closed || error.code !== 1 || Date.now() + SUBSCRIBE_RETRY_INTERVAL_MS > deadline) break;
-          onStatus('WAITING FOR PEER AUDIO TRACK · NOT CONNECTED',
-            'The relay has not authorized the peer\'s audio track yet; the subscription is being retried inside its setup window.');
-          await new Promise(resolve => global.setTimeout(resolve, SUBSCRIBE_RETRY_INTERVAL_MS));
+          if (closed || error.code !== 1 || Date.now() + TRACK_RETRY_INTERVAL_MS > deadline) break;
+          onStatus('WAITING FOR AUDIO TRACK AUTHORIZATION · NOT CONNECTED',
+            'The hub has not authorized the track yet; setup will retry briefly without sending audio.');
+          await new Promise(resolve => global.setTimeout(resolve, TRACK_RETRY_INTERVAL_MS));
         }
       }
-      throw last || new Error('MOQT audio subscription could not be authorized.');
+      throw last || new Error('MOQT audio track could not be authorized.');
     }
 
     async function start() {
@@ -519,15 +574,13 @@
         const nextReassembler = await core.createCallPacketReassembler();
         if (closed) { nextReassembler.close(); throw new Error('Call audio session is closed.'); }
         reassembler = nextReassembler;
-        // Publish first and wait for the relay to authorize it, then subscribe: a subscription
-        // for a track the peer has not published yet is refused, so the two ends must not race
-        // each other into that window.
-        const publish = await requestTrack('publish', localDeviceId, TRACK_ALIAS);
+        // Both operations wait for explicit authorization; no capture before both.
+        const publish = await authorizeTrackWithRetry('publish', localDeviceId, TRACK_ALIAS);
         requireOpen();
         publishStreamId = publish.streamId;
         await publish.response;
         requireOpen();
-        const subscribe = await subscribeWithRetry();
+        const subscribe = await authorizeTrackWithRetry('subscribe', peerDeviceId, null);
         requireOpen();
         subscribeStreamId = subscribe.streamId;
         await subscribe.response;
@@ -590,13 +643,22 @@
     /** Mute sends silence frames: peer readiness stays valid and no audio leaks. */
     function setMuted(value) {
       if (closed) throw new Error('Call audio session is closed.');
-      muted = !!value;
+      const next = !!value;
+      if (muted !== next) {
+        captureGeneration += 1;
+        invalidatedBeforeTimestamp = txTimestamp;
+        for (const bytes of pendingPlaintext) bytes.fill(0);
+        if (pcmOut) { pcmOut.fill(0); pcmOut = new Uint8Array(0); pcmDownsampleOffset = 0; }
+      }
+      muted = next;
       return muted;
     }
 
     async function stop() {
       if (closed) return;
-      closed = true; started = false;
+      closed = true; started = false; captureGeneration += 1;
+      for (const bytes of pendingPlaintext) bytes.fill(0);
+      pendingPlaintext.clear();
       for (const waiter of responses.values()) waiter.reject(new Error('Call audio session closed.'));
       responses.clear();
       try { tap?.port.close(); tap?.disconnect(); } catch {}
@@ -606,7 +668,13 @@
       try { encoder?.close(); } catch {}
       try { decoder?.close(); } catch {}
       try { reassembler?.close(); } catch {}
-      try { await sendChain.catch(() => {}); } catch {}
+      for (const node of scheduledPlayback) { try { node.stop(); } catch {} try { node.disconnect(); } catch {} }
+      scheduledPlayback.clear();
+      // A wedged transport write must not trap the user on hang-up forever.
+      await new Promise(resolve => {
+        const timer = global.setTimeout(resolve, 1000);
+        sendChain.catch(() => {}).finally(() => { global.clearTimeout(timer); resolve(); });
+      });
       try { await context?.close(); } catch {}
       stream = null; context = null; source = null; tap = null; mutedGain = null;
       encoder = null; decoder = null; reassembler = null; outbound = null; inbound = null;

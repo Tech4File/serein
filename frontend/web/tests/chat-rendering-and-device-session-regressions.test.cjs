@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { appFunction, assertOrdered } = require('./helpers/formatted-source.cjs');
 
 const root = path.resolve(__dirname, '../../..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
@@ -14,22 +15,21 @@ const iosApi = read('apps/ios/SereinChat/SereinAPI.swift');
 const experienceCss = read('frontend/web/experience.css');
 
 test('web inserts a bubble and metadata for every ordinary timeline row before attaching the row', () => {
-  const render = web.slice(web.indexOf('function renderSelectedConversation('), web.indexOf('function rememberMessage('));
-  const paint = web.slice(web.indexOf('function paintMessage('), web.indexOf('function rememberMessage('));
-  assert.match(render, /if\(item\.system\)paintSystemEvent\(item\.text,item\.createdAt\);else paintMessage\(item/);
+  const render = appFunction(web, 'renderSelectedConversation');
+  const paint = appFunction(web, 'paintMessage');
+  assert.match(render, /if\s*\(item\.system\)\s*paintSystemEvent\(item\.text,\s*item\.createdAt\);\s*else paintMessage\(item/);
   const remember = web.slice(web.indexOf('function rememberMessage('), web.indexOf('function safeAttachmentName('));
   const send = web.slice(web.indexOf('async function sendMessage('), web.indexOf('async function encryptAndUploadAttachment('));
-  const receive = web.slice(web.indexOf('async function processPacket('), web.indexOf('async function handlePacket('));
+  const receive = appFunction(web, 'processPacket');
   assert.match(remember, /paintMessage\(item\)/);
-  assert.match(send, /rememberMessage\(contact,text,true/);
-  assert.match(receive, /rememberMessage\(contact,content\.text,false/);
-  assert.match(paint, /bubble\.className='bubble'/);
-  assert.match(paint, /const meta=document\.createElement\('small'\);meta\.className='bubble-meta'/);
+  assert.match(send, /rememberMessage\(contact,\s*text,\s*true/);
+  assert.match(receive, /rememberMessage\(contact,\s*content\.text,\s*false/);
+  assert.match(paint, /bubble\.className\s*=\s*'bubble'/);
+  assert.match(paint, /const meta\s*=\s*document\.createElement\('small'\);\s*meta\.className\s*=\s*'bubble-meta'/);
   assert.match(paint, /bubble\.append\(meta\)/);
   assert.match(paint, /row\.append\(bubble\)/);
-  assert.ok(paint.indexOf('bubble.append(meta)') < paint.indexOf('row.append(bubble)'), 'message content and metadata must be attached to the row');
-  assert.ok(paint.indexOf('row.append(bubble)') < paint.indexOf('el.messageList.append(row)'), 'the complete bubble row must be attached before it is published');
-  assert.match(paint, /if\(!item\.mine\)row\.append\(avatar\(item\.sender,'sm','message-avatar'\)\)/);
+  assertOrdered(paint, 'bubble.append(meta)', 'row.append(bubble)', 'el.messageList.append(row)');
+  assert.match(paint, /if\s*\(!item\.mine\)\s*row\.append\(avatar\(item\.sender,\s*'sm',\s*'message-avatar'\)\)/);
 });
 
 test('Android and iOS render message body, bubble surface, and timestamp/delivery state independently of Web', () => {
@@ -47,13 +47,13 @@ test('Android and iOS render message body, bubble surface, and timestamp/deliver
 });
 
 test('web refreshes keys and composer readiness when the selected contact gains or loses devices', () => {
-  assert.match(web, /function sameContactDeviceSet\(left,right\)/);
-  assert.match(web, /deviceSetChanged=!!next&&!sameContactDeviceSet\(old,next\)/);
-  assert.match(web, /if\(deviceSetChanged&&!next\.deleted&&!next\.historyOnly\)refreshSelectedPeerKeys\(next\)/);
+  assert.match(web, /function sameContactDeviceSet\(left,\s*right\)/);
+  assert.match(web, /deviceSetChanged\s*=\s*!!next\s*&&\s*!sameContactDeviceSet\(old,\s*next\)/);
+  assert.match(web, /if\s*\(deviceSetChanged\s*&&\s*!next\.deleted\s*&&\s*!next\.historyOnly\)\s*refreshSelectedPeerKeys\(next\)/);
   const refresh = web.slice(web.indexOf('async function refreshSelectedPeerKeys('), web.indexOf('async function refreshContacts('));
-  assert.match(refresh, /for\(const key of state\.conversationKeys\.keys\(\)\)if\(key\.startsWith\(`\$\{contact\.id\}:`\)\)state\.conversationKeys\.delete\(key\)/);
+  assert.match(refresh, /for\s*\(const key of state\.conversationKeys\.keys\(\)\)\s*if\s*\(key\.startsWith\(`\$\{contact\.id\}:`\)\)\s*state\.conversationKeys\.delete\(key\)/);
   assert.match(refresh, /deriveCandidateConversationKeys\(contact\)/);
-  assert.match(refresh, /renderPeerKeyControls\(contact,result\.devices,result\.missingDevices\)/);
+  assert.match(refresh, /renderPeerKeyControls\(contact,\s*result\.devices,\s*result\.missingDevices\)/);
   assert.match(refresh, /setConnected\(\)/);
 });
 
@@ -105,8 +105,8 @@ test('device-session SQL safely maps a missing designated main and logs useful S
 });
 
 test('Web and Android keep device-list errors in the device-management UI without unhandled rejection', () => {
-  assert.match(web, /if\(section==='devices'\)refreshDevices\(\)\.catch\(\(\)=>\{\}\)/);
-  assert.match(web, /catch\(error\)\{if\(list\)list\.textContent=error\.message;throw error;\}/);
+  assert.match(web, /if\s*\(section\s*===\s*'devices'\)\s*refreshDevices\(\)\.catch\(\(\)\s*=>\s*\{\s*\}\)/);
+  assert.match(web, /catch\s*\(error\)\s*\{\s*if\s*\(list\)\s*list\.textContent\s*=\s*error\.message;\s*throw error;\s*\}/);
   const deviceLoader = androidMain.slice(androidMain.indexOf('private void loadSignedInDevices('), androidMain.indexOf('private void showDeleteAccountDialog('));
   assert.match(deviceLoader, /Signed-in device sessions are unavailable:/);
   assert.match(deviceLoader, /Presence and messaging status are separate/);

@@ -64,8 +64,8 @@ final class SereinCallSessionControl implements AutoCloseable {
         } finally { Arrays.fill(user, (byte) 0); Arrays.fill(body, (byte) 0); }
     }
 
-    synchronized void answerInvite(JSONObject event) throws Exception { sendInviteAction(5, event); }
-    synchronized void declineInvite(JSONObject event) throws Exception { sendInviteAction(6, event); }
+    synchronized void answerInvite(JSONObject event, boolean video) throws Exception { sendInviteAction(5, event, video); }
+    synchronized void declineInvite(JSONObject event) throws Exception { sendInviteAction(6, event, false); }
     synchronized void endCall(UUID callId, long epoch, String remoteDeviceId) throws Exception {
         send(8, callId, epoch, remoteDeviceId, new byte[] { 1 });
     }
@@ -86,25 +86,30 @@ final class SereinCallSessionControl implements AutoCloseable {
         send(9, callId, epoch, remoteDeviceId, body);
     }
 
+    synchronized void sendVideoKeyframeRequest(UUID callId, long epoch, UUID remoteDeviceId, int reason) throws Exception {
+        byte[] body = SereinCoreNative.encodeCallSetupBody(12, 1, new byte[] {
+                (byte) SereinCoreNative.VIDEO_PROFILE_H264_AVCC, (byte) reason });
+        try { send(12, callId, epoch, remoteDeviceId.toString(), body); }
+        finally { Arrays.fill(body, (byte) 0); }
+    }
+
     synchronized void sendMediaReadiness(UUID callId, long epoch, String remoteDeviceId, byte[] body) throws Exception {
         if (body == null || body.length < 3 || body.length > 202 || body[0] != 1 || (body[1] != 1 && body[1] != 2))
             throw new IllegalArgumentException("Invalid shared-core media readiness body.");
         send(11, callId, epoch, remoteDeviceId, body);
     }
 
-    /** Accept intent 2 tells the hub this device carries no video. */
     private static final int ACCEPT_AS_REQUESTED = 1;
     private static final int ACCEPT_AUDIO_ONLY = 2;
 
-    private void sendInviteAction(int kind, JSONObject event) throws Exception {
+    private void sendInviteAction(int kind, JSONObject event, boolean video) throws Exception {
         requireOpen();
         if (event == null || !"invite".equals(event.optString("kind")) || !UUID_RE.matches(event.optString("caller_device_id")))
             throw new IllegalArgumentException("Incoming invite route is invalid.");
         UUID callId = UUID.fromString(event.getString("call_id"));
         long epoch = event.getLong("membership_epoch");
-        // Android has no video media path in this build, so a video request is answered
-        // explicitly as audio-only instead of accepting a "video" call it cannot carry.
-        int intent = "video".equals(event.optString("media_mode")) ? ACCEPT_AUDIO_ONLY : ACCEPT_AS_REQUESTED;
+        int intent = kind == 5 && !video && "video".equals(event.optString("media_mode"))
+                ? ACCEPT_AUDIO_ONLY : ACCEPT_AS_REQUESTED;
         send(kind, callId, epoch, event.getString("caller_device_id"), new byte[] { (byte) intent });
     }
 

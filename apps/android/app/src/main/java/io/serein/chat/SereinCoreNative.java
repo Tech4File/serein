@@ -62,8 +62,8 @@ final class SereinCoreNative {
     }
 
     /** Setup kinds this build may encode/decode: 1 key_share, 2 key_confirmation, 9 rejoin_proof,
-     *  11 mutual media readiness. The shared core still validates every body canonically. */
-    private static boolean isSetupKind(int kind) { return kind == 1 || kind == 2 || kind == 9 || kind == 11; }
+     *  11 mutual audio readiness, 12 video keyframe. The shared core validates their bodies. */
+    private static boolean isSetupKind(int kind) { return kind == 1 || kind == 2 || kind == 9 || kind == 11 || kind == 12; }
 
     static byte[] encodeCallSetupBody(int kind, int phase, byte[] payload) {
         requireLoaded();
@@ -166,7 +166,7 @@ final class SereinCoreNative {
             java.nio.ByteBuffer b=java.nio.ByteBuffer.wrap(packed).order(java.nio.ByteOrder.BIG_ENDIAN);
             int kind=b.get()&255; long epoch=b.getLong(); byte[] call=new byte[16],sender=new byte[16],recipient=new byte[16],nonce=new byte[32];
             b.get(call);b.get(sender);b.get(recipient);b.get(nonce);long length=b.getInt()&0xffffffffL;
-            if(kind<1||kind>11||epoch<=0||length<1||length>65536||length!=b.remaining()) throw new IllegalStateException("Shared core returned malformed call-control metadata.");
+            if(kind<1||kind>12||epoch<=0||length<1||length>65536||length!=b.remaining()) throw new IllegalStateException("Shared core returned malformed call-control metadata.");
             byte[] body=new byte[(int)length];b.get(body);return new CallControlEnvelope(kind,epoch,call,sender,recipient,nonce,body);
         }
         @Override public synchronized void close(){if(handle!=0){nativeFreeCallControlGuard(handle);handle=0;}}
@@ -380,6 +380,69 @@ final class SereinCoreNative {
         return bytes;
     }
 
+    static final int VIDEO_PROFILE_VP8 = 1;
+    static final int VIDEO_PROFILE_H264_AVCC = 2;
+    static final int VIDEO_CAP_VP8 = 1;
+    static final int VIDEO_CAP_H264_AVCC = 2;
+
+    static int callMediaProfiles(int localPlatform, int peerPlatform, int localVideoCapabilities, int peerVideoCapabilities) {
+        requireLoaded();
+        int packed = nativeCallMediaProfiles(localPlatform, peerPlatform, localVideoCapabilities, peerVideoCapabilities);
+        if (packed == 0) throw new IllegalArgumentException("Invalid call media capabilities.");
+        return packed;
+    }
+
+    static int callMediaAudioProfile(int packed) { requireLoaded(); return nativeCallMediaAudioProfile(packed); }
+    static int callMediaVideoProfile(int packed) { requireLoaded(); return nativeCallMediaVideoProfile(packed); }
+
+    /** Frames an encoded payload; H.264 AVCC validation is performed in Rust. */
+    static byte[] encodeVideoFrame(int profile, boolean keyframe, byte[] payload) {
+        requireLoaded();
+        if (payload == null) throw new IllegalArgumentException("A video payload is required.");
+        byte[] frame = nativeEncodeVideoFrame(profile, keyframe, payload);
+        if (frame == null) throw new IllegalArgumentException("Shared core rejected the video payload.");
+        return frame;
+    }
+
+    static VideoReceiver createVideoReceiver(int profile) {
+        requireLoaded();
+        long handle = nativeNewVideoReceiver(profile);
+        if (handle == 0) throw new IllegalArgumentException("Unsupported video profile.");
+        return new VideoReceiver(handle);
+    }
+
+    static final class VideoFrame {
+        final boolean keyframe;
+        final byte[] payload;
+        private VideoFrame(boolean keyframe, byte[] payload) { this.keyframe = keyframe; this.payload = payload; }
+    }
+
+    static final class VideoReceiver implements AutoCloseable {
+        private long handle;
+        private VideoReceiver(long value) { handle = value; }
+        private void requireOpen() {
+            if (handle == 0) throw new IllegalStateException("Video receiver is closed.");
+        }
+        /** Gate an authenticated, decrypted video frame. Null means waiting for a keyframe. */
+        synchronized VideoFrame accept(byte[] frame) {
+            requireOpen();
+            if (frame == null) throw new IllegalArgumentException("A video frame is required.");
+            byte[] result = nativeAcceptVideoFrame(handle, frame);
+            if (result == null) throw new IllegalArgumentException("Shared core rejected the video frame.");
+            if (result.length == 0) return null;
+            try { return new VideoFrame(result[0] == 1, java.util.Arrays.copyOfRange(result, 1, result.length)); }
+            finally { java.util.Arrays.fill(result, (byte) 0); }
+        }
+        synchronized int demand() { requireOpen(); return nativeVideoDemand(handle); }
+        synchronized void noteDecodeFailure() {
+            requireOpen();
+            if (nativeVideoNoteDecodeFailure(handle) != 1) throw new IllegalStateException("Video failure report rejected.");
+        }
+        @Override public synchronized void close() {
+            if (handle != 0) { nativeFreeVideoReceiver(handle); handle = 0; }
+        }
+    }
+
     static final class CallLifecycle implements AutoCloseable {
         private long handle;
         private CallLifecycle(long value) { handle = value; }
@@ -427,6 +490,15 @@ final class SereinCoreNative {
     private static native int nativeCallMediaVerifyRejoin(long handle, byte[] nonce, byte[] peerTag);
     private static native int nativeCallAudioProfile(int localPlatform, int peerPlatform);
     private static native int nativeCallAudioFrameBytes(int profile);
+    private static native int nativeCallMediaProfiles(int localPlatform, int peerPlatform, int localVideoCapabilities, int peerVideoCapabilities);
+    private static native int nativeCallMediaAudioProfile(int packed);
+    private static native int nativeCallMediaVideoProfile(int packed);
+    private static native byte[] nativeEncodeVideoFrame(int profile, boolean keyframe, byte[] payload);
+    private static native long nativeNewVideoReceiver(int profile);
+    private static native byte[] nativeAcceptVideoFrame(long handle, byte[] frame);
+    private static native int nativeVideoDemand(long handle);
+    private static native int nativeVideoNoteDecodeFailure(long handle);
+    private static native void nativeFreeVideoReceiver(long handle);
     private static native int nativeCallLifecycleMutualMediaReady(long handle);
     private static native int nativeCallLifecyclePhase(long handle);
     private static native int nativeCallLifecycleDevice(long handle, int operation, byte[] deviceId);
@@ -546,14 +618,17 @@ final class SereinCoreNative {
         return packets.toArray(new CallMediaObject[0]);
     }
 
-    private static native byte[] nativeFrameMediaObjects(byte[] frame, long firstId, byte[] call, long epoch, byte[] sender);
-    private static native byte[] nativeExtractMediaObject(byte[] object, byte[] call, long epoch, byte[] sender);
+    private static native byte[] nativeFrameMediaObjects(byte[] frame, long firstId, int mediaKind, byte[] call, long epoch, byte[] sender);
+    private static native byte[] nativeExtractMediaObject(byte[] object, int mediaKind, byte[] call, long epoch, byte[] sender);
     private static byte[] callUuidBytes(java.util.UUID value) {
         return java.nio.ByteBuffer.allocate(16).putLong(value.getMostSignificantBits()).putLong(value.getLeastSignificantBits()).array();
     }
     static CallMediaObject[] frameCallMediaObjects(byte[] frame, long firstId, java.util.UUID call, long epoch, java.util.UUID sender) {
+        return frameCallMediaObjects(frame, firstId, 1, call, epoch, sender);
+    }
+    static CallMediaObject[] frameCallMediaObjects(byte[] frame, long firstId, int mediaKind, java.util.UUID call, long epoch, java.util.UUID sender) {
         requireLoaded();
-        byte[] records = nativeFrameMediaObjects(frame, firstId, callUuidBytes(call), epoch, callUuidBytes(sender));
+        byte[] records = nativeFrameMediaObjects(frame, firstId, mediaKind, callUuidBytes(call), epoch, callUuidBytes(sender));
         if (records == null) throw new IllegalArgumentException("Shared-core media object framing failed.");
         java.util.ArrayList<CallMediaObject> result = new java.util.ArrayList<>();
         try {
@@ -568,8 +643,11 @@ final class SereinCoreNative {
         } finally { java.util.Arrays.fill(records, (byte) 0); }
     }
     static byte[] extractCallMediaObject(byte[] object, java.util.UUID call, long epoch, java.util.UUID sender) {
+        return extractCallMediaObject(object, 1, call, epoch, sender);
+    }
+    static byte[] extractCallMediaObject(byte[] object, int mediaKind, java.util.UUID call, long epoch, java.util.UUID sender) {
         requireLoaded();
-        byte[] fragment = nativeExtractMediaObject(object, callUuidBytes(call), epoch, callUuidBytes(sender));
+        byte[] fragment = nativeExtractMediaObject(object, mediaKind, callUuidBytes(call), epoch, callUuidBytes(sender));
         if (fragment == null) throw new SecurityException("Media object did not match the subscribed call track.");
         return fragment;
     }

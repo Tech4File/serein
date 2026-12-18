@@ -34,8 +34,8 @@ test('loading curtain is a polished full-screen reveal component using the share
 test('first-visit auth is separate and inertness is scoped to the temporary full-screen curtain', () => {
   assert.match(html, /id="sessionCurtain" class="session-curtain hidden"[^>]*hidden inert/);
   assert.match(html, /<\/div>\s*<div id="login"/);
-  assert.match(app, /if\(!hasSavedSessionHint\(\)\)\{[\s\S]*?return;/);
-  assert.match(app, /state\.sessionRestoreInProgress=true;sessionCurtain\.show\(\)/);
+  assert.match(app, /if\s*\(!hasSavedSessionHint\(\)\)\s*\{[\s\S]*?return;/);
+  assert.match(app, /state\.sessionRestoreInProgress\s*=\s*true;\s*sessionCurtain\.show\(\)/);
   assert.match(curtainCss, /\.session-curtain\[hidden\][\s\S]*display:\s*none\s*!important/);
   assert.match(curtainJs, /element\.inert = true/);
   assert.match(curtainJs, /restoreUnderlyingPage/);
@@ -54,7 +54,7 @@ test('contact-profile header aligns navigation and title, with modern SVG action
   assert.match(html, /id="profileClose"[^>]*aria-label="Close contact profile"[\s\S]*?<svg/);
   assert.match(html, /id="profileAudio" class="profile-action"[^>]*aria-label="Audio call"[\s\S]*?<svg/);
   assert.match(html, /id="profileVideo" class="profile-action"[^>]*aria-label="Video call"[\s\S]*?<svg/);
-  assert.match(html, /id="callReadinessDialog"[\s\S]*?CALL NOT STARTED[\s\S]*?Browser audio is opt-in and gated by the shared call lifecycle[\s\S]*?QUIC\/MOQT/);
+  assert.match(html, /id="callReadinessDialog"[\s\S]*?CALL NOT STARTED[\s\S]*?Calls use authenticated WebTransport over QUIC\/MOQT/);
   // The surface is a call stage (avatar, name, timer, docked controls) in both themes,
   // not the old preview card.
   assert.match(html, /id="callPreviewTime"[\s\S]*?class="call-stage-avatar"[\s\S]*?id="callPreviewContact"/);
@@ -83,9 +83,9 @@ test('contact profile is a responsive pane/page and media filters preserve the r
   assert.match(html, /id="mediaLibraryView"[\s\S]*data-library-filter="image"[\s\S]*data-library-filter="video"/);
   assert.doesNotMatch(html, /id="mediaLibraryDialog"/);
   assert.match(app, /function openMediaLibrary\(\)[\s\S]*?panel\.classList\.add\('media-library-open'\)/);
-  assert.match(app, /function closeMediaLibrary\(\{restoreFocus=true\}={}\)/);
+  assert.match(app, /function closeMediaLibrary\(\{\s*restoreFocus\s*=\s*true\s*\}\s*=\s*\{\}\)/);
   assert.match(app, /profileHeaderTitle/);
-  assert.match(app, /loadProfileThumbnail\(item,image\)/);
+  assert.match(app, /loadProfileThumbnail\(item,\s*image\)/);
 });
 
 test('app automatically pins first-seen dual-key bundles while keeping restore and destructive actions explicit', () => {
@@ -93,12 +93,12 @@ test('app automatically pins first-seen dual-key bundles while keeping restore a
   assert.match(css, /\.confirm-dialog\.is-danger/);
   assert.match(app, /const askConfirmation = confirmationDialog\.ask/);
   assert.match(confirmDialog, /function ask\(/);
-  assert.match(app, /source:'app-first-use'/);
-  assert.match(app, /fingerprintDeviceKeyBundle\(entry\.public_key,entry\.layer2_public_key\)/);
+  assert.match(app, /source:\s*'app-first-use'/);
+  assert.match(app, /fingerprintDeviceKeyBundle\(entry\.public_key,\s*entry\.layer2_public_key\)/);
   assert.match(html, /first-use pinning is automatic/i);
   assert.doesNotMatch(app, /I compared this fingerprint|Trust this key/);
-  assert.match(app, /title:'Merge backup messages\?'/);
-  assert.match(app, /danger:true/);
+  assert.match(app, /title:\s*'Merge backup messages\?'/);
+  assert.match(app, /danger:\s*true/);
   assert.doesNotMatch(app, /\bconfirm\(/);
 });
 
@@ -135,7 +135,7 @@ test('native profile and media surfaces use shared chips, full-screen presentati
   assert.match(iosProduct, /profileAction\("Video call unavailable", systemImage: "video\.fill", enabled: false\)/);
   assert.doesNotMatch(iosProduct, /SereinCallReadinessView|CALL PREVIEW|minimizedCallPreview/);
   assert.match(iosProduct, /Audio call unavailable|Start an audio call over the authenticated QUIC\/MOQT session/);
-  assert.match(iosProduct, /Video calling unavailable/);
+  assert.match(iosProduct, /calls\.openOutgoingPreview\(mediaMode: 2\)/);
   assert.match(iosDesign, /struct SereinChip: View/);
   assert.match(iosProduct, /\.fullScreenCover\(isPresented: \$showProfile\)/);
   assert.match(iosProduct, /\.sereinModal\(isPresented: \$showBlockConfirmation, title: "Block @\\\(contact\.username\)/);

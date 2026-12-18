@@ -19,6 +19,9 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -43,6 +46,9 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
     private static final int INCOMING_OBJECT_CAPACITY = 32;
     private static final int MAX_MEDIA_OBJECT_BYTES = 946;
     private static final long MAX_MOQT_VARINT = (1L << 62) - 1;
+    private static final long TRACK_SETUP_TIMEOUT_MS = 8_000;
+    private static final long TRACK_RETRY_INTERVAL_MS = 200;
+    private static final int MAX_INCOMING_PER_CAPTURE = 4;
 
     private final SereinCallNativeTransport transport;
     private final SereinCoreNative.CallMediaHandle outbound;
@@ -61,6 +67,14 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean readyReported = new AtomicBoolean();
+    private final AtomicBoolean publishRetryScheduled = new AtomicBoolean();
+    private final AtomicBoolean subscribeRetryScheduled = new AtomicBoolean();
+    private final ScheduledExecutorService trackScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "serein-call-track-setup");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private volatile long trackDeadline;
     private volatile boolean outboundMediaObserved;
     private volatile boolean inboundPlaybackObserved;
     private volatile boolean publishAccepted;
@@ -114,7 +128,12 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
             throw new SecurityException("Microphone permission must be granted by the user before starting a call.");
         if (started.get()) return;
         started.set(true);
+        trackDeadline = SystemClock.elapsedRealtime() + TRACK_SETUP_TIMEOUT_MS;
         try {
+            trackScheduler.schedule(() -> {
+                if (!closed.get() && started.get() && (!publishAccepted || !subscriptionAccepted))
+                    fail("The hub did not authorize both audio tracks before the setup deadline. Try the call again.");
+            }, TRACK_SETUP_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             transport.requestTrack(1, callId, membershipEpoch, localDeviceId, peerDeviceId, 1, PUBLISH_ALIAS);
             transport.requestTrack(2, callId, membershipEpoch, peerDeviceId, localDeviceId, 1, 0);
             listener.onStatus("Requesting authenticated " + profileLabel() + " media tracks; audio is not connected yet.");
@@ -126,16 +145,24 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
 
     /** Returns true only for a response consumed by this single active call. */
     boolean handleTrackEvent(JSONObject event) {
-        if (closed.get() || !started.get() || event == null) return false;
+        if (closed.get() || !started.get() || event == null || event.optInt("media_kind", 0) != 1
+                || event.optLong("membership_epoch", -1) != membershipEpoch) return false;
         String kind = event.optString("kind", "");
         if ("request_error".equals(kind)) {
             int operation = event.optInt("operation", 0);
             if (operation != 1 && operation != 2) return false;
-            fail("The hub rejected the authenticated " + profileLabel() + " track request.");
+            // Membership/epoch authorization may race the peer's join event.
+            // Retry only the hub's generic authorization refusal, for a bounded
+            // window; it never permits media without the normal server checks.
+            if (event.optLong("error_code", -1) == 1
+                    && SystemClock.elapsedRealtime() + TRACK_RETRY_INTERVAL_MS < trackDeadline) {
+                scheduleTrackRetry(operation);
+                listener.onStatus("Waiting for authenticated " + profileLabel() + " track authorization; not connected.");
+            } else {
+                fail("The hub rejected the authenticated " + profileLabel() + " track request. Try the call again.");
+            }
             return true;
         }
-        long epoch = event.optLong("membership_epoch", -1);
-        if (epoch != membershipEpoch) return false;
         if ("publish_ok".equals(kind)) {
             if (event.optLong("track_alias", 0) != PUBLISH_ALIAS || publishAccepted) return false;
             publishAccepted = true;
@@ -149,10 +176,38 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
         return true;
     }
 
+    private void scheduleTrackRetry(int operation) {
+        AtomicBoolean scheduled = operation == 1 ? publishRetryScheduled : subscribeRetryScheduled;
+        if (!scheduled.compareAndSet(false, true)) return;
+        try {
+            trackScheduler.schedule(() -> {
+                scheduled.set(false);
+                retryTrack(operation);
+            }, TRACK_RETRY_INTERVAL_MS, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            scheduled.set(false);
+            if (!closed.get()) fail("The audio track retry could not be scheduled.");
+        }
+    }
+
+    private void retryTrack(int operation) {
+        if (closed.get() || !started.get() || SystemClock.elapsedRealtime() >= trackDeadline
+                || (operation == 1 && publishAccepted) || (operation == 2 && subscriptionAccepted)) return;
+        try {
+            if (operation == 1)
+                transport.requestTrack(1, callId, membershipEpoch, localDeviceId, peerDeviceId, 1, PUBLISH_ALIAS);
+            else
+                transport.requestTrack(2, callId, membershipEpoch, peerDeviceId, localDeviceId, 1, 0);
+        } catch (RuntimeException failure) {
+            if (!closed.get()) fail("The authenticated audio track could not be retried: " + message(failure));
+        }
+    }
+
     /** Validate epoch and alias before bounded queueing; media may be shed, controls may not. */
     boolean receiveObject(JSONObject event) {
         if (closed.get() || !started.get() || event == null || !subscriptionAccepted) return false;
-        if (event.optLong("group_id", -1) != membershipEpoch) return false;
+        if (event.optInt("media_kind", 0) != 1 || event.optLong("track_alias", 0) != remoteTrackAlias
+                || event.optLong("group_id", -1) != membershipEpoch) return false;
         long objectId = event.optLong("object_id", -1);
         if (objectId < 0 || objectId > MAX_MOQT_VARINT) return false;
         String encoded = event.optString("payload_b64", "");
@@ -410,7 +465,9 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
     private void processIncoming(MediaCodec decoder, SereinCoreNative.CallPacketReassembler reassembler,
             MediaCodec.BufferInfo info, AudioTrack speaker) throws Exception {
         SereinCoreNative.CallMediaObject packet;
-        while (!closed.get() && (packet = incoming.poll()) != null) {
+        int processed = 0;
+        // An incoming burst must not indefinitely starve microphone capture.
+        while (!closed.get() && processed++ < MAX_INCOMING_PER_CAPTURE && (packet = incoming.poll()) != null) {
             try {
                 byte[] complete = reassembler.push(packet);
                 if (complete == null) continue;
@@ -421,7 +478,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
                         if (opus.length < 2 || opus.length % 2 != 0
                                 || opus.length > SereinCallAudioProfile.PCM16_FRAME_BYTES * 4)
                             throw new IllegalStateException("Authenticated audio frame is not a bounded PCM16 frame.");
-                        int played = speaker.write(opus, 0, opus.length, AudioTrack.WRITE_BLOCKING);
+                        int played = speaker.write(opus, 0, opus.length, AudioTrack.WRITE_NON_BLOCKING);
                         if (played < 0) throw new IllegalStateException("Android speaker playback failed.");
                         if (played > 0) { inboundPlaybackObserved = true; maybeReportReady(); }
                         continue;
@@ -475,7 +532,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
                     output.position(info.offset); output.limit(info.offset + info.size);
                     byte[] pcm = new byte[info.size]; output.get(pcm);
                     try {
-                        int played = speaker.write(pcm, 0, pcm.length, AudioTrack.WRITE_BLOCKING);
+                        int played = speaker.write(pcm, 0, pcm.length, AudioTrack.WRITE_NON_BLOCKING);
                         if (played < 0) throw new IllegalStateException("Android speaker playback failed.");
                         if (played > 0) {
                             inboundPlaybackObserved = true;
@@ -545,6 +602,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
 
     private void fail(String reason) {
         if (!closed.compareAndSet(false, true)) return;
+        trackScheduler.shutdownNow();
         Thread current = mediaThread;
         if (current != null && current != Thread.currentThread()) current.interrupt();
         AudioRecord input = recorder;
@@ -568,6 +626,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
 
     @Override public void close() {
         if (!closed.compareAndSet(false, true)) return;
+        trackScheduler.shutdownNow();
         AudioRecord input = recorder;
         if (input != null) {
             try { if (input.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) input.stop(); } catch (RuntimeException ignored) {}

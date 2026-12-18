@@ -10,7 +10,7 @@ const css = read('frontend/web/experience.css');
 const backend = read('backend/src/main.rs');
 
 test('image and GIF bubbles use intrinsic preview width and cap only media messages', () => {
-  assert.match(app, /if\(mediaPreview\)\{bubble\.classList\.add\('bubble-media'\);bubble\.append\(mediaPreview\);\}/);
+  assert.match(app, /if\s*\(mediaPreview\)\s*\{\s*bubble\.classList\.add\('bubble-media'\);\s*bubble\.append\(mediaPreview\);\s*\}/);
   const mediaRules = css.slice(css.indexOf('/* Final media/picker sizing:'));
   assert.match(mediaRules, /\.message-row > \.bubble\.bubble-media \{ width: fit-content; max-width: min\(76%, 390px\); \}/);
   assert.match(mediaRules, /\.chat-media-preview \{ width: fit-content; max-width: min\(100%, 360px\)/);
@@ -27,12 +27,12 @@ test('Emoji and GIF picker has one vertical results scroller and horizontally sc
 });
 
 test('visible-chat receipt polling is five seconds and coalesces overlapping requests per conversation', () => {
-  assert.match(app, /receiptRefreshes:new Set\(\)/);
-  const refresh = app.slice(app.indexOf('async function refreshOutgoingReceipts('), app.indexOf('function ', app.indexOf('async function refreshOutgoingReceipts(') + 20));
+  assert.match(app, /receiptRefreshes:\s*new Set\(\)/);
+  const refresh = app.slice(app.indexOf('async function refreshOutgoingReceipts('), app.indexOf('async function processPacket('));
   assert.match(refresh, /state\.receiptRefreshes\.has\(contactId\)/);
   assert.match(refresh, /state\.receiptRefreshes\.add\(contactId\)/);
   assert.match(refresh, /finally\s*\{\s*state\.receiptRefreshes\.delete\(contactId\);\s*\}/);
-  assert.match(app, /refreshOutgoingReceipts\(state\.selected\.id\)\.catch\(\(\)=>\{\}\);\},5000\)/);
+  assert.match(app, /refreshOutgoingReceipts\(state\.selected\.id\)\.catch\(\(\)\s*=>\s*\{\s*\}\);\s*\},\s*5000\)/);
 });
 
 test('HTTP request tracing omits bodies while unrelated SQL diagnostics retain useful error detail', () => {

@@ -70,7 +70,7 @@
    */
   async function createReceiver({ core, profile = PROFILE.id } = {}) {
     const shared = requireCore(core);
-    if (profile !== PROFILE.id) throw new RangeError('Only the VP8 640x480@15 video profile is defined.');
+    if (![PROFILE.id, 2].includes(profile)) throw new RangeError('Unsupported video profile.');
     return shared.createVideoReceiver({ profile });
   }
 

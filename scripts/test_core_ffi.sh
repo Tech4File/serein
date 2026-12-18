@@ -132,6 +132,43 @@ int main(int argc, char **argv) {
     if (serein_core_call_audio_profile(200, SEREIN_CALL_PLATFORM_WEB) != SEREIN_CALL_AUDIO_PROFILE_OPUS) return 59;
     if (serein_core_call_audio_frame_bytes(SEREIN_CALL_AUDIO_PROFILE_PCM16) != SEREIN_CALL_PCM16_FRAME_BYTES) return 60;
     if (serein_core_call_audio_frame_bytes(SEREIN_CALL_AUDIO_PROFILE_OPUS) != 0) return 61;
+    if (serein_core_call_media_profiles(SEREIN_CALL_PLATFORM_WEB, SEREIN_CALL_PLATFORM_WEB, 3, 3) != 0x0101) return 65;
+    if (serein_core_call_media_profiles(SEREIN_CALL_PLATFORM_IOS, SEREIN_CALL_PLATFORM_ANDROID, 2, 2) != 0x0202) return 65;
+    if (serein_core_call_media_audio_profile(0x0202) != 2 || serein_core_call_media_video_profile(0x0202) != 2) return 65;
+    if (serein_core_call_media_audio_profile(0x0301) != 0 || serein_core_call_media_video_profile(1) != 0) return 65;
+
+    /* The canonical H.264 gate accepts only SPS/PPS/IDR before P slices. These
+       structural fixtures are not a substitute for native codec conformance. */
+    {
+        const uint8_t sps[] = {0x67, 66, 0xc0, 30, 0xda, 0x02, 0x80, 0xf4, 0x40};
+        const uint8_t pps[] = {0x68, 0xce};
+        const uint8_t idr[] = {0x65, 0x88};
+        const uint8_t delta[] = {0x41, 0x9a};
+        uint8_t au[64], framed[67], opened[64];
+        size_t au_len = 0, opened_len = 0;
+        uint8_t is_key = 0;
+#define APPEND_AVCC_NAL(nal) do { \
+        size_t n = sizeof(nal); \
+        au[au_len++] = 0; au[au_len++] = 0; au[au_len++] = 0; au[au_len++] = (uint8_t)n; \
+        memcpy(au + au_len, nal, n); au_len += n; \
+    } while (0)
+        APPEND_AVCC_NAL(sps); APPEND_AVCC_NAL(pps); APPEND_AVCC_NAL(idr);
+        if (serein_core_video_frame_encode(SEREIN_VIDEO_PROFILE_H264_BASELINE_AVCC_640X480_15,
+            1, au, au_len, framed, sizeof(framed)) != (intptr_t)(au_len + 3)) return 65;
+        SereinVideoReceive *receiver = serein_core_video_receive_new(SEREIN_VIDEO_PROFILE_H264_BASELINE_AVCC_640X480_15);
+        if (!receiver || serein_core_video_receive_demand(receiver) != 1) return 65;
+        if (serein_core_video_receive_accept(receiver, framed, au_len + 3,
+            &opened_len, &is_key, opened, sizeof(opened)) != 1 || !is_key) return 65;
+        au_len = 0; APPEND_AVCC_NAL(delta);
+        if (serein_core_video_frame_encode(2, 0, au, au_len, framed, sizeof(framed)) != (intptr_t)(au_len + 3)) return 65;
+        if (serein_core_video_receive_accept(receiver, framed, au_len + 3,
+            &opened_len, &is_key, opened, sizeof(opened)) != 1 || is_key) return 65;
+        if (serein_core_video_receive_note_failure(receiver) != 1 ||
+            serein_core_video_receive_accept(receiver, framed, au_len + 3,
+            &opened_len, &is_key, opened, sizeof(opened)) != 0) return 65;
+        serein_core_video_receive_free(receiver);
+#undef APPEND_AVCC_NAL
+    }
 
     /* Reconnect proof verification: the symbol must resolve and link from the
        static library the Android/iOS clients consume, and it must fail closed

@@ -79,6 +79,12 @@
         'serein_core_call_media_rejoin_tag',
         'serein_core_call_media_verify_rejoin',
         'serein_core_call_audio_profile', 'serein_core_call_audio_frame_bytes',
+        'serein_core_call_media_profiles', 'serein_core_call_media_audio_profile',
+        'serein_core_call_media_video_profile', 'serein_core_video_frame_encode',
+        'serein_core_video_receive_new', 'serein_core_video_receive_free',
+        'serein_core_video_receive_accept', 'serein_core_video_receive_note_failure',
+        'serein_core_video_receive_status', 'serein_core_video_receive_demand',
+        'serein_core_video_receive_counters',
         'serein_core_call_packetize', 'serein_core_call_media_objects_encode',
         'serein_core_call_lifecycle_end', 'serein_core_call_lifecycle_connected_elapsed_ms',
         'serein_server_identity_bootstrap', 'serein_server_identity_update', 'serein_server_identity_verify_proof',
@@ -720,6 +726,84 @@
         return true;
       } finally { values.forEach((value, i) => { wipe(pointers[i], value.length); release(pointers[i], value.length); }); }
     },
+    get webCallAvailable() {
+      return ['serein_web_call_new', 'serein_web_call_step', 'serein_web_call_free']
+        .every(name => typeof exports?.[name] === 'function') && this.webTransportBindingAvailable;
+    },
+    /** One browser MoQT session in shared Rust. JS only moves bytes between it and WebTransport. */
+    async createWebCallSession(deviceIdBytes) {
+      await ready;
+      if (!this.webCallAvailable) throw new Error('This browser build does not contain the shared WebTransport call session.');
+      const device = bytes(deviceIdBytes, 'local device ID', 16);
+      const devicePtr = alloc(16);
+      let handle = 0;
+      try { write(devicePtr, device); handle = exports.serein_web_call_new(devicePtr) >>> 0; }
+      finally { release(devicePtr, 16); }
+      if (!handle) throw new Error('The shared WebTransport call session could not be created.');
+      const CAPACITY = 112 * 1024;
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      function close() { if (handle) { exports.serein_web_call_free(handle); handle = 0; } }
+      function step(op, input, a = 0n, b = 0n, c = 0n) {
+        if (!handle) throw new Error('The WebTransport call session is closed.');
+        const value = bytes(input, 'WebTransport call input');
+        if (!value.length || value.length > 45 * 1024) throw new RangeError('WebTransport call input is outside its bound.');
+        let inPtr = 0, outPtr = 0;
+        try {
+          inPtr = alloc(value.length);
+          outPtr = alloc(CAPACITY);
+          write(inPtr, value);
+          const written = exports.serein_web_call_step(handle, op, BigInt(a), BigInt(b), BigInt(c), inPtr, value.length, outPtr, CAPACITY);
+          // -2 is a lossy media object the shared core refused; every other refusal is terminal.
+          if (written === -2) return null;
+          if (written < 0) { close(); throw new Error('The shared call session rejected WebTransport input.'); }
+          return copy(outPtr, written);
+        } finally { wipe(inPtr, value.length); wipe(outPtr, CAPACITY); release(inPtr, value.length); release(outPtr, CAPACITY); }
+      }
+      const json = (op, input, a, b, c) => {
+        const out = step(op, input, a, b, c);
+        if (!out) return null;
+        try { return JSON.parse(decoder.decode(out)); } finally { out.fill(0); }
+      };
+      return Object.freeze({
+        setup: ticketBytes => step(1, ticketBytes),
+        receiveControl: chunk => json(2, chunk),
+        control: wire => step(3, wire),
+        request: params => json(4, encoder.encode(JSON.stringify(params))),
+        response: (streamId, wire) => json(5, wire, BigInt(streamId)),
+        object: ({ trackAlias, groupId, objectId, payload }) => step(6, payload, BigInt(trackAlias), BigInt(groupId), BigInt(objectId)),
+        receiveObject: wire => json(7, wire),
+        clear: callIdBytes => { step(8, bytes(callIdBytes, 'call ID', 16)); },
+        close,
+      });
+    },
+    get webTransportBindingAvailable() {
+      return typeof exports?.serein_server_identity_verify_webtransport_binding === 'function';
+    },
+    async serverIdentityVerifyWebTransportBinding({ certificate, pin, origin, authority, path, certificateHash, notBefore, notAfter, challenge, signature }) {
+      await ready;
+      if (!this.webTransportBindingAvailable) throw new Error('Shared WebTransport binding verifier is unavailable.');
+      if (![notBefore, notAfter].every(n => Number.isSafeInteger(n) && n > 0) ||
+          typeof origin !== 'string' || origin.length > 2048 ||
+          typeof authority !== 'string' || authority.length > 260 ||
+          typeof path !== 'string' || path.length > 256)
+        throw new Error('Invalid signed WebTransport endpoint fields.');
+      const input = [bytes(certificate, 'server identity certificate'), bytes(pin, 'server identity pin', 94),
+        encoder.encode(origin), encoder.encode(authority), encoder.encode(path), bytes(certificateHash, 'TLS leaf digest', 32),
+        bytes(challenge, 'WebTransport binding challenge', 32), bytes(signature, 'binding signature')];
+      if (input[0].length < 160 || input[0].length > 232 || input[7].length < 8 || input[7].length > 72)
+        throw new Error('Invalid WebTransport binding proof size.');
+      const ptr = [];
+      try {
+        for (const value of input) { const p = alloc(value.length); ptr.push(p); write(p, value); }
+        const now = BigInt(Math.floor(Date.now() / 1000));
+        if (exports.serein_server_identity_verify_webtransport_binding(
+          ptr[0], input[0].length, ptr[1], 94, ptr[2], input[2].length, ptr[3], input[3].length,
+          ptr[4], input[4].length, ptr[5], BigInt(notBefore), BigInt(notAfter), now,
+          ptr[6], 32, ptr[7], input[7].length) !== 1)
+          throw new Error('WebTransport endpoint failed pinned identity, signature, or validity checks.');
+        return true;
+      } finally { ptr.forEach((p, i) => { wipe(p, input[i].length); release(p, input[i].length); }); }
+    },
     registrationPasswordRequirements(value) {
       if (!exports) return null;
       const input = encoder.encode(String(value || ''));
@@ -783,11 +867,15 @@
         return wrapHandshakeTranscript(handle);
       } finally { values.forEach((value, index) => { wipe(pointers[index], value.length); release(pointers[index], value.length); }); }
     },
-    async encodeCallPublicShares(ephemeralKeys) {
+    async encodeCallPublicShares(ephemeralKeys, videoCapabilities = 0) {
+      await ready; requireWasmRatchet();
       if (!ephemeralKeys || !ephemeralKeys.publicKeys) throw new TypeError('Live shared-core call ephemeral keys are required.');
+      if (!Number.isInteger(videoCapabilities) || videoCapabilities < 0 || videoCapabilities > 3)
+        throw new RangeError('Video capability mask is invalid.');
       const layer1 = bytes(ephemeralKeys.publicKeys.layer1, 'Layer 1 public share', 32);
       const layer2 = bytes(ephemeralKeys.publicKeys.layer2, 'Layer 2 public share', 32);
-      const payload = new Uint8Array(64); payload.set(layer1); payload.set(layer2, 32);
+      const payload = new Uint8Array(videoCapabilities ? 65 : 64); payload.set(layer1); payload.set(layer2, 32);
+      if (videoCapabilities) payload[64] = videoCapabilities;
       try { return await window.SereinCore.encodeCallSetupBody({ kind: 'key_share', phase: 1, payload }); }
       finally { payload.fill(0); }
     },
@@ -825,9 +913,13 @@
     async encodeCallSetupBody({ kind, phase, payload: payloadValue }) {
       await ready; requireWasmRatchet();
       const kindValue = ({ key_share: 1, key_confirmation: 2, rejoin_proof: 9, media_ready: 11, keyframe_request: 12 })[kind] || kind;
-      if (![1, 2, 9, 11].includes(kindValue) || !Number.isInteger(phase) || phase < 1 || phase > 255) throw new RangeError('Call setup kind or phase is invalid.');
+      if (![1, 2, 9, 11, 12].includes(kindValue) || !Number.isInteger(phase) || phase < 1 || phase > 255) throw new RangeError('Call setup kind or phase is invalid.');
       const payload = bytes(payloadValue, 'call setup phase payload');
       if (!payload.length || payload.length > 104) throw new RangeError('Call setup phase payload exceeds protocol bounds.');
+      if (kindValue === 1 && phase === 1
+        && (![64, 65].includes(payload.length)
+          || payload.length === 65 && (!payload[64] || (payload[64] & ~3))))
+        throw new RangeError('Public-share body must contain two shares and a nonzero, known capability byte.');
       if (kindValue === 9 && (phase !== 1 || payload.length !== 65 || payload[0] !== 0x52))
         throw new RangeError('Rejoin proof body must be phase 1 with a 0x52-tagged 65-byte payload.');
       const inputPtr = alloc(payload.length), outputPtr = alloc(payload.length + 2);
@@ -841,7 +933,7 @@
     async decodeCallSetupBody({ kind, body: bodyValue }) {
       await ready; requireWasmRatchet();
       const kindValue = ({ key_share: 1, key_confirmation: 2, rejoin_proof: 9, media_ready: 11, keyframe_request: 12 })[kind] || kind;
-      if (![1, 2, 9, 11].includes(kindValue)) throw new RangeError('Call setup kind is invalid.');
+      if (![1, 2, 9, 11, 12].includes(kindValue)) throw new RangeError('Call setup kind is invalid.');
       const body = bytes(bodyValue, 'versioned call setup body');
       if (body.length < 3 || body.length > 110) throw new RangeError('Call setup body size is invalid.');
       const bodyPtr = alloc(body.length), phasePtr = alloc(1), payloadPtr = alloc(104);
@@ -857,6 +949,17 @@
       await ready;
       const clamp = value => (Number.isInteger(value) && value >= 0 && value <= 3 ? value : 0);
       return exports.serein_core_call_audio_profile(clamp(localPlatform), clamp(peerPlatform));
+    },
+    /** Select profiles for the exact authenticated device pair. Zero masks disable video. */
+    async callMediaProfiles({ localPlatform = 0, peerPlatform = 0,
+      localVideoCapabilities = 0, peerVideoCapabilities = 0 } = {}) {
+      await ready; requireWasmRatchet();
+      const inputs = [localPlatform, peerPlatform, localVideoCapabilities, peerVideoCapabilities];
+      if (!inputs.every(value => Number.isInteger(value) && value >= 0 && value <= 255))
+        throw new RangeError('Call platform and capability values must be bytes.');
+      const packed = exports.serein_core_call_media_profiles(...inputs);
+      const audio = exports.serein_core_call_media_audio_profile(packed);
+      return Object.freeze({ packed, audio, video: exports.serein_core_call_media_video_profile(packed) });
     },
     /** PCM16 frame size for the profile (0 for Opus). */
     async callAudioFrameBytes(profile) {
@@ -982,7 +1085,7 @@
      */
     async createVideoReceiver({ profile = 1 } = {}) {
       await ready; requireWasmRatchet();
-      if (!Number.isInteger(profile) || profile !== 1) throw new RangeError('This build carries only the VP8 640x480@15 video profile.');
+      if (![1, 2].includes(profile)) throw new RangeError('Unsupported video profile.');
       let handle = exports.serein_core_video_receive_new(profile) >>> 0;
       if (!handle) throw new Error('Shared video plane rejected its profile.');
       let open = true;
@@ -1065,7 +1168,7 @@
     frameVideoPayload(payloadValue, { keyframe = false, profile = 1 } = {}) {
       if (!readyResolved) throw new Error('The shared core is still loading; frame video payloads after ready.');
       requireWasmRatchet();
-      if (!Number.isInteger(profile) || profile !== 1) throw new RangeError('This build carries only the VP8 640x480@15 video profile.');
+      if (![1, 2].includes(profile)) throw new RangeError('Unsupported video profile.');
       const payload = bytes(payloadValue, 'video payload');
       if (!payload.length) throw new RangeError('A video frame needs a payload.');
       if (payload.length + 3 > 96 * 1024 + 3) throw new RangeError('Video frame is out of bounds.');
@@ -1111,7 +1214,7 @@
       recipientDeviceId: recipientValue, nonce: nonceValue, body: bodyValue, signatureDer: signatureValue }) {
       await ready; requireWasmRatchet();
       const kindValue = ({ key_share: 1, key_confirmation: 2, rekey_share: 3, create_call: 4, accept_call: 5, decline_call: 6, leave_call: 7, end_call: 8, rejoin_proof: 9, add_member: 10, media_ready: 11, keyframe_request: 12 })[kind] || kind;
-      if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].includes(kindValue) || !Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1) throw new RangeError('Call-control type or membership epoch is invalid.');
+      if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].includes(kindValue) || !Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1) throw new RangeError('Call-control type or membership epoch is invalid.');
       const callId = bytes(callValue, 'call ID', 16), sender = bytes(senderValue, 'sender device ID', 16);
       const recipient = bytes(recipientValue, 'recipient device ID', 16), nonce = bytes(nonceValue, 'control nonce', 32);
       const body = bytes(bodyValue, 'call-control body'), signature = bytes(signatureValue, 'P-256 DER signature');

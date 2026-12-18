@@ -1,17 +1,17 @@
 {
-  "build_id": "07705ab6382e",
-  "built_at": "2026-12-10T15:38:56Z",
-  "entry_count": 455,
+  "build_id": "1d05e6067a49",
+  "built_at": "2026-12-15T07:24:32Z",
+  "entry_count": 475,
   "excluded": [
     "/home/user/agent (memory, reports)",
     "secrets, local DB/data, build outputs, caches, nested ZIPs"
   ],
   "generated_by": "scripts/create_source_archive.py",
   "git_head": "b895c31722814c5a0d6506811e6769305e5e3787",
-  "newest_source_mtime": "2026-12-10T15:37:42Z",
+  "newest_source_mtime": "2026-12-15T07:22:08Z",
   "note": "Timestamps are the real file modification times; verify with --verify or print this line with --stamp.",
   "project": "serein",
-  "source_sha256": "08b54da4cf1bb6656fb7bd9f59f2b33bbcd1f4ae03a855e8c7feab26fec098c7",
-  "total_bytes": 7239628,
-  "version": "0.6.22-dev"
+  "source_sha256": "11e08c1a235ed6a17e4b02feba56066560937300b5caf189103fa93021fc21bb",
+  "total_bytes": 7502042,
+  "version": "0.6.35-dev"
 }

@@ -76,7 +76,7 @@ test('Android foreground call UI enforces the same ring/setup windows and tears 
   assert.match(android, /handler\.postDelayed\(callDeadlineRunnable,phase==1\?120_000L:60_000L\)/);
   assert.match(android, /armAndroidCallDeadline\(UUID\.fromString\(event\.getString\("call_id"\)\),1\)/);
   assert.match(android, /armAndroidCallDeadline\(activeControlCallId,2\)/);
-  assert.match(android, /cancelAndroidCallDeadline\(activeControlCallId\)/);
+  assert.match(android, /Connected: encrypted [\s\S]{0,100}cancelAndroidCallDeadline\(activeControlCallId\)/);
   assert.match(android, /callController\.declineInvite\(expiredInvite\)/);
   assert.match(android, /activeControlCallIsCaller\)callController\.endCall\(callId,activeControlMembershipEpoch,activeControlPeerDeviceId\)/);
   assert.match(android, /else callController\.leaveCall\(callId,activeControlMembershipEpoch,activeControlPeerDeviceId\)/);
@@ -87,7 +87,7 @@ test('Android foreground call UI enforces the same ring/setup windows and tears 
   assert.match(android, /onBackPressed\(\)\{[\s\S]{0,200}leaveConversationSafely\(\);\}/);
   assert.equal(android.match(/public void onBackPressed/g).length, 1);
   assert.match(android, /callController\.stopActiveCallLocally\(\)/);
-  assert.match(android, /videoCallButton\.setEnabled\(false\)/);
+  assert.match(android, /videoCallButton\.setEnabled\(enabled\s*&&\s*videoAvailable\)/);
   assert.doesNotMatch(android, /videoCallButton\.setEnabled\(enabled\)/);
   assert.doesNotMatch(android, /CALL CONNECTED[^\n]*deadline/i);
 });
@@ -106,9 +106,9 @@ test('custom Android Rust QUIC/MOQT build covers the declared API floor and four
 
 test('Web call UI arms and clears local deadlines without treating expiry as Connected', () => {
   assert.match(html, /call-deadlines\.js/);
-  assert.match(app, /callDeadlines\?\.arm\(event\.call_id,'ringing'\)/);
-  assert.match(app, /callDeadlines\?\.arm\(event\.call_id,'setup'\)/);
-  assert.match(app, /callDeadlines\?\.arm\(invite\.call_id,'setup'\)/);
+  assert.match(app, /callDeadlines\?\.arm\(event\.call_id,\s*'ringing'\)/);
+  assert.match(app, /callDeadlines\?\.arm\(event\.call_id,\s*'setup'\)/);
+  assert.match(app, /callDeadlines\?\.arm\(invite\.call_id,\s*'setup'\)/);
   assert.match(app, /callDeadlines\?\.cancel\(event\.call_id\)/);
   assert.match(app, /Authenticated endpoint setup did not complete within 60 seconds/);
   assert.match(app, /120-second ring deadline/);

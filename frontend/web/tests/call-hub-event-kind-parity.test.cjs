@@ -58,7 +58,7 @@ test('every hub event kind is accepted by the web, iOS and Android bridges', () 
 test('every hub event kind has an explicit handler on every client', () => {
   // Web: each kind is either handled in app.js or reachable through the control
   // path (control bodies are consumed by the control consumer, not by the app).
-  const webHandled = [...webApp.matchAll(/event\.kind==='([a-z_]+)'/g)].map(match => match[1]);
+  const webHandled = [...webApp.matchAll(/event\.kind\s*===\s*'([a-z_]+)'/g)].map(match => match[1]);
   const webSwitch = [...webApp.matchAll(/case '([a-z_]+)':/g)].map(match => match[1]);
   for (const kind of kinds) {
     if (kind === 'control') continue;
@@ -78,8 +78,8 @@ test('every hub event kind has an explicit handler on every client', () => {
 });
 
 test('a security teardown and a lost seat are acted on, not merely listed', () => {
-  assert.match(webApp, /event\.kind==='security_ended'[\s\S]{0,900}finishActiveCall\('CALL ENDED FOR SECURITY'/);
-  assert.match(webApp, /event\.kind==='seat_taken'[\s\S]{0,900}stopIncomingRingtone\('answered_elsewhere'\)/);
+  assert.match(webApp, /event\.kind\s*===\s*'security_ended'[\s\S]{0,900}finishActiveCall\('CALL ENDED FOR SECURITY'/);
+  assert.match(webApp, /event\.kind\s*===\s*'seat_taken'[\s\S]{0,900}stopIncomingRingtone\('answered_elsewhere'\)/);
   assert.match(androidActivity, /"security_ended"\.equals\(kind\)/);
   assert.match(androidActivity, /"seat_taken"\.equals\(kind\)/);
   assert.match(androidController, /"security_ended"\.equals\(kind\)[\s\S]{0,300}failEndpointSetup/);
@@ -108,15 +108,15 @@ test('video is negotiated explicitly and never silently downgraded', () => {
   assert.match(read('backend', 'src', 'main.rs'), /media_negotiation::parse_accept_intent/);
   // Every client states its real capability when answering.
   assert.match(webBridge, /event\.media_mode === 'video' && !video \? 2 : 1/);
-  assert.match(androidBridge, /"video"\.equals\(event\.optString\("media_mode"\)\) \? ACCEPT_AUDIO_ONLY : ACCEPT_AS_REQUESTED/);
-  assert.match(iosBridge, /event\.mediaMode == "video" \? 2 : 1/);
+  assert.match(androidBridge, /kind == 5 && !video && "video"\.equals\(event\.optString\("media_mode"\)\)\s*\? ACCEPT_AUDIO_ONLY : ACCEPT_AS_REQUESTED/);
+  assert.match(iosBridge, /event\.mediaMode == "video" && !acceptVideo \? 2 : 1/);
 });
 
 test('account exclusivity events are acted on by every client', () => {
   // One active call per account: a refusal or a withdrawal must clear the UI state
   // that claimed a call was being set up, on every platform.
-  assert.match(webApp, /event\.kind==='call_refused'[\s\S]{0,900}finishActiveCall\('CALL NOT PLACED'/);
-  assert.match(webApp, /event\.kind==='invite_withdrawn'[\s\S]{0,900}stopIncomingRingtone\('invite_withdrawn'\)/);
+  assert.match(webApp, /event\.kind\s*===\s*'call_refused'[\s\S]{0,900}finishActiveCall\('CALL NOT PLACED'/);
+  assert.match(webApp, /event\.kind\s*===\s*'invite_withdrawn'[\s\S]{0,900}stopIncomingRingtone\('invite_withdrawn'\)/);
   assert.match(iosCoordinator, /case "call_refused":[\s\S]{0,400}finishUnexpected/);
   assert.match(iosCoordinator, /case "invite_withdrawn":[\s\S]{0,400}finishUnexpected/);
   assert.match(androidActivity, /"invite_withdrawn"\.equals\(kind\)/);

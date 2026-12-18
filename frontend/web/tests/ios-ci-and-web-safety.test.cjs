@@ -24,9 +24,9 @@ test('browser DOM references resolve and local preferences fail gracefully when 
   const ids = new Set([...html.matchAll(/\bid=["']([^"']+)/g)].map((match) => match[1]));
   const references = new Set([...app.matchAll(/\$\(['"]([^'"]+)['"]\)/g)].map((match) => match[1]));
   for (const id of references) assert.ok(ids.has(id), `Missing #${id} referenced from app.js`);
-  assert.match(app, /function loadTheme\(\)\{let saved='system';try\{saved=localStorage\.getItem/);
-  assert.match(app, /function saveContacts\(\)[\s\S]*?try\{localStorage\.setItem/);
-  assert.match(app, /try\{localStorage\.setItem\('serein\.stable-device-id\.v1',account\.device\.id\);\}catch\{\}/);
+  assert.match(app, /function loadTheme\(\)\s*\{\s*let saved\s*=\s*'system';\s*try\s*\{\s*saved\s*=\s*localStorage\.getItem/);
+  assert.match(app, /function saveContacts\(\)[\s\S]*?try\s*\{\s*localStorage\.setItem/);
+  assert.match(app, /try\s*\{\s*localStorage\.setItem\('serein\.stable-device-id\.v1',\s*account\.device\.id\);\s*\}\s*catch\s*\{\s*\}/);
 });
 
 test('source archive excludes common credential paths and tests do not widen archive contents', () => {

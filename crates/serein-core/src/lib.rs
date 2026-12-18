@@ -14,6 +14,9 @@ pub mod call_lifecycle;
 pub mod call_media;
 pub mod call_packet;
 pub mod call_profile;
+pub mod call_room_candidate;
+pub mod call_room_keys;
+pub mod call_room_media;
 pub mod call_track;
 pub mod double_ratchet;
 pub mod media_negotiation;
@@ -29,6 +32,7 @@ pub use serein_quic_core as quic;
 pub mod ratchet;
 pub mod server_identity;
 pub mod video_plane;
+pub mod web_call;
 
 use std::{slice, str};
 

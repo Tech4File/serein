@@ -22,34 +22,44 @@ test('an ended call always leaves a truthful terminal screen with a retry path',
 
   // Every ending path routes through it.
   assert.match(app, /function showCallTerminal\(/);
-  assert.match(app, /showCallTerminal\(\{title:'CALL ENDED'/);
-  assert.match(app, /showCallTerminal\(\{title:label,reason:detail,canRetry:true,\.\.\.terminal\}\)/);
-  assert.match(app, /showCallTerminal\(\{title:'CALL SETUP FAILED',reason:description,canRetry:true,brief:true/);
-  assert.match(app, /title:'RECONNECT FAILED · CALL ENDED'/);
-  // A failed outbound attempt shows the reason briefly, then returns safely.
-  assert.match(app, /if\(brief\)setTimeout\(\(\)=>\{[\s\S]{0,160}\},1800\);/);
-  // "Call again" re-opens the same contact and places a new signed request.
-  assert.match(app, /async function retryEndedCall\(\)/);
-  assert.match(app, /openCallReadiness\(terminal\.mediaKind\|\|1\);/);
-  assert.match(app, /await startCallControl\(\);/);
-  assert.match(app, /if\(activeCallState\)\{\s*showCallTerminal\(\{title:'CALL ALREADY ACTIVE'/);
+  assert.match(app, /showCallTerminal\(\{\s*title:\s*'CALL ENDED'/);
+  assert.match(app, /showCallTerminal\(\{\s*title:\s*label,\s*reason:\s*detail,\s*canRetry:\s*true,\s*\.\.\.terminal\s*\}\)/);
+  assert.match(app, /showCallTerminal\(\{\s*title:\s*'CALL SETUP FAILED',\s*reason:\s*description,\s*canRetry:\s*true,\s*brief:\s*true/);
+  assert.match(app, /title:\s*'RECONNECT FAILED · CALL ENDED'/);
+  // A brief failure display still checks that the terminal is visible before closing it.
+  assert.match(app, /if\s*\(brief\)\s*setTimeout\(\(\)\s*=>\s*\{\s*if\s*\(callTerminalState\s*&&\s*\$\('callTerminal'\)\s*&&\s*!\$\('callTerminal'\)\.hidden\)\s*\{\s*callTerminalState\s*=\s*null;\s*clearCallPreview\(\);\s*\}\s*\},\s*1800\);/);
+  // "Call again" reopens the same contact. A new signed request needs another explicit Start.
+  const retry = app.match(/async function retryEndedCall\(\)\s*\{([\s\S]*?)\n  \}/);
+  assert.ok(retry, 'the retry handler exists');
+  assert.match(retry[1], /await openContact\(contact\)/);
+  assert.match(retry[1], /openCallReadiness\(terminal\.mediaKind\s*\|\|\s*1\);/);
+  assert.doesNotMatch(retry[1], /\bstartCallControl\(/);
+  assert.match(retry[1], /if\s*\(activeCallState\)\s*\{\s*showCallTerminal\(\{\s*title:\s*'CALL ALREADY ACTIVE'/);
 });
 
 test('the terminal screen hides the live controls instead of leaving dead buttons', () => {
-  assert.match(app, /for\(const id of \['callPreviewAudio','callPreviewVideo','callStartControl','callAudioStart','callPreviewEnd','callPreviewMute','callPreviewMessage','callPreviewMessageDock','callPreviewSpeaker','callPreviewCamera','callPreviewMoreDock','callPreviewMore','callPreviewMinimize','callControlStatus'\]\)\{/);
+  const terminal = app.match(/function showCallTerminal\([^\n]*\)\s*\{([\s\S]*?)\n  \}/);
+  assert.ok(terminal, 'the terminal renderer exists');
+  const hidden = terminal[1].match(/for\s*\(const id of \[([^\]]+)\]\)\s*\{\s*const el\s*=\s*\$\(id\);\s*if\s*\(el\)\s*\{\s*el\.hidden\s*=\s*true;/);
+  assert.ok(hidden, 'the renderer hides the call controls');
+  for (const id of ['callPreviewAudio', 'callPreviewVideo', 'callStartControl', 'callAudioStart', 'callPreviewEnd', 'callPreviewMute', 'callPreviewMessage', 'callPreviewMessageDock', 'callPreviewSpeaker', 'callPreviewCamera', 'callPreviewMoreDock', 'callPreviewMore', 'callPreviewMinimize', 'callControlStatus']) {
+    assert.ok(hidden[1].includes(`'${id}'`), `${id} is hidden`);
+  }
   assert.match(app, /function hideCallTerminal\(\)/);
   assert.match(app, /hideCallTerminal\(\);\s*clearCallPreview\(\);/);
   // Opening the call surface clears any leftover terminal state.
-  assert.match(app, /function openCallReadiness\(mediaKind\)\{\s*hideCallTerminal\(\);/);
+  assert.match(app, /function openCallReadiness\(mediaKind\)\s*\{\s*hideCallTerminal\(\);/);
 });
 
-test('Web video does not start a call until video media is implemented', () => {
-  assert.match(html, /id="callPreviewVideo"[^>]*disabled[^>]*title="Video media is not implemented in this build/);
-  assert.match(html, /id="callAnswerIncomingVideo"[^>]*disabled[^>]*title="Video media is not implemented in this build\."/);
-  assert.match(app, /\$\('callPreviewVideo'\)\.disabled=true;/);
-  assert.match(app, /Video calling is not available yet\. No call was started and camera access was not requested/);
-  const start = app.split('async function startCallControl(){')[1].split('async function ', 1)[0];
-  assert.ok(start.indexOf('if(callReadinessMode===2)') < start.indexOf('requestCapture(callReadinessMode)'));
+test('Web video starts only after capability and endpoint checks, and audio never opens a camera', () => {
+  assert.match(html, /Web-to-native H\.264 is not available/);
+  assert.match(app, /probeWebCallVideo\(\)/);
+  assert.match(app, /requestCapture\(1\)/);
+  const start = app.match(/async function startCallControl\(\)\s*\{([\s\S]*?)\n  \}/);
+  assert.ok(start, 'the outgoing request handler exists');
+  const probe = start[1].indexOf('probeWebCallVideo()');
+  const capture = start[1].indexOf('requestCapture(1)');
+  assert.ok(probe >= 0 && capture > probe, 'probe video support before requesting microphone access');
   // Audio media never opens a camera.
   assert.doesNotMatch(read('frontend/web/call-audio-session.js'), /getUserMedia\(\{[^}]*video: true/);
   assert.match(read('frontend/web/call-audio-session.js'), /video: false/);
@@ -57,9 +67,9 @@ test('Web video does not start a call until video media is implemented', () => {
 
 test('the incoming call dialog identifies the caller and states what answering means', () => {
   assert.match(html, /id="incomingCallInitials"/);
-  assert.match(app, /\$\('incomingCallInitials'\)\.textContent=incomingName\.trim\(\)\.split/);
-  assert.match(app, /'Video call request · this build answers with audio only and never opens the camera'/);
+  assert.match(app, /\$\('incomingCallInitials'\)\.textContent\s*=\s*incomingName\.trim\(\)\.split/);
+  assert.match(app, /'Video call request · answering starts the camera only if this browser can carry video/);
   // Answering is still the explicit audio path; declining stays available.
-  assert.match(app, /\$\('callAnswerIncoming'\)\.addEventListener\('click',answerIncomingCall\);/);
-  assert.match(app, /\$\('callDeclineIncoming'\)\.addEventListener\('click',declineIncomingCall\);/);
+  assert.match(app, /\$\('callAnswerIncoming'\)\.addEventListener\('click',\s*answerIncomingCall\);/);
+  assert.match(app, /\$\('callDeclineIncoming'\)\.addEventListener\('click',\s*declineIncomingCall\);/);
 });

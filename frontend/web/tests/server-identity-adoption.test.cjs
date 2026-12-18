@@ -241,7 +241,7 @@ test('the single-owner wiring is in place in the shipped sources, and nothing re
   // One pin store, one evaluator.
   assert.equal((identity.match(/await pinsForServer\(db, key,/g) || []).length, 1, 'only trustedPin may evaluate stored pins');
   assert.equal((identity.match(/function pinsForServer\(/g) || []).length, 1, 'exactly one pin evaluator exists');
-  assert.match(identity, /globalThis\.SereinServerIdentity = Object\.freeze\(\{ verifyOrigin, createNativeCallIdentityHandoff, adoptVerifiedPin \}\)/);
+  assert.match(identity, /globalThis\.SereinServerIdentity = Object\.freeze\(\{ verifyOrigin, createNativeCallIdentityHandoff, adoptVerifiedPin, verifyWebTransportEndpoint \}\)/);
   // The page must not trust the companion's pin without re-deriving it through the core.
   assert.match(transport, /identityProvider\?\.adoptVerifiedPin !== 'function'/);
   assert.match(transport, /\^\[A-Za-z0-9_-\]\{126\}\$/);
@@ -249,7 +249,7 @@ test('the single-owner wiring is in place in the shipped sources, and nothing re
   // A rejected adoption closes the native session; a half-trusted socket is never kept.
   assert.match(transport, /a rejected pin must never leave a live socket|await this\.close\(\)\.catch\(\(\) => \{\}\);/);
   // The live call path goes through that adapter with the identity service attached.
-  assert.match(app, /connectFromWebSession\(\{serverOrigin,deviceId:state\.device\.id,apiRequest:api,identityProvider:window\.SereinServerIdentity\}\)/);
+  assert.match(app, /connectFromWebSession\(\{\s*serverOrigin,\s*deviceId:\s*state\.device\.id,\s*apiRequest:\s*api,\s*identityProvider:\s*window\.SereinServerIdentity\s*\}\)/);
   // The bridge may not silently strip the field the page needs to verify.
   assert.doesNotMatch(content, /result\s*[:=]\s*\{\s*(quic_moq_session_ready|media_ready|connected_call)/,
     'the content script must forward the companion result verbatim, pin included');

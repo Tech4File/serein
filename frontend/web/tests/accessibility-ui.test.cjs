@@ -19,7 +19,7 @@ test('large text presets use shared scales and lift tiny-text floors', () => {
 test('font-size preference persists locally before login and is reused on security page', () => {
   const app = read('app.js');
   const security = read('security.js');
-  assert.match(app, /const FONT_SCALE_KEY='serein\.font-scale\.v1'/);
+  assert.match(app, /const FONT_SCALE_KEY\s*=\s*'serein\.font-scale\.v1'/);
   assert.match(app, /function loadFontScale\(\)/);
   assert.match(app, /localStorage\.getItem\(FONT_SCALE_KEY\)/);
   assert.match(app, /applyFontScale\(state\.settings\.font_scale\)/);
@@ -32,8 +32,8 @@ test('font-size preference persists locally before login and is reused on securi
 test('native dialog backdrop clicks dismiss but respect backup-operation lock', () => {
   const app = read('app.js');
   assert.match(app, /function enableBackdropDismissal\(\)/);
-  assert.match(app, /event\.target!==dialog/);
-  assert.match(app, /dialog\.id==='backupDialog'&&\$\('backupDialogSubmit'\)\.disabled/);
+  assert.match(app, /event\.target\s*!==\s*dialog/);
+  assert.match(app, /dialog\.id\s*===\s*'backupDialog'\s*&&\s*\$\('backupDialogSubmit'\)\.disabled/);
   assert.match(app, /dialog\.close\(\)/);
 });
 

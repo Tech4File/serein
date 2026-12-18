@@ -1,3 +1,5 @@
+> **Current calling status:** The Web client uses browser-native WebTransport over HTTP/3; the companion workflow described below is historical and is not required. A forwarded Codespaces HTTPS URL exposes TCP, not direct UDP/QUIC. Use a reachable QUIC relay to validate live calling separately from the source gates. The relay forwards encrypted media; it does not hold endpoint media keys. Web-to-native H.264 and group media are not enabled.
+
 # GitHub Codespaces development setup
 
 GitHub Codespaces replaces Replit as Serein's preferred shared development/QA workspace. This setup provides a separate static Web development server, the Rust backend/API, and an isolated PostgreSQL development database. The Web, Android, and iOS clients are independent and each selects its own backend server origin; no client requires another frontend to be running. The backend API can also run by itself without frontend processes or static Web assets. The user handles GitHub pushes and Codespace creation. This setup does not deploy production. The checked-in GitHub Actions workflows are maintained against current source paths, but no hosted Actions run is claimed.
@@ -45,7 +47,9 @@ From the repository root after post-create setup:
 ./scripts/codespaces-check.sh
 ```
 
-It runs, in order: locked Rust workspace tests; a fresh release WebAssembly build; the complete Node Web suite; Python tooling tests (including Codespaces static server/origin and README status-policy tests); version synchronization/check; shell syntax, Node server syntax and `git diff --check HEAD`; and a locked release API build. The generated `frontend/web/serein_core.wasm` is intentionally ignored by Git and rebuilt from source.
+It runs, in order: locked Rust workspace tests; a fresh release WebAssembly build; the complete Node Web suite; Python tooling tests (including Codespaces static server/origin and README status-policy tests); version synchronization/check; shell syntax, Node server syntax and `git diff --check HEAD`; and a locked release API build. The generated `frontend/web/serein_core.wasm` is intentionally ignored by Git and rebuilt from source. A stale local bundle missing the call-media exports must be rebuilt, not accepted by relaxing the checks.
+
+These gates are not a device test. Validate CallKit start/answer, PushKit wake-up and audio activation on iOS, and permission denial, foreground-service timing and picture-in-picture on Android. On all clients, Connected must follow signed mutual audio readiness; a negotiated video profile must not count as decoded video.
 
 For focused development:
 
@@ -126,27 +130,11 @@ Codespaces forwards **TCP** ports. Port 9443 is forwarded and labelled, which is
 and tooling need, but a forwarded TCP port is not an inbound UDP endpoint. QUIC needs UDP, so
 without help the relay is reachable from inside the container only.
 
-That is a solvable problem, not a limitation of the app, and it is solved by pointing the client
-at a public UDP endpoint:
-
-```bash
-bash scripts/udp-tunnel.sh --check     # which tunnel mechanisms this machine has
-bash scripts/udp-tunnel.sh --provider playit
-export SEREIN_QUIC_PUBLIC_ENDPOINT=<what the tunnel printed>   # e.g. quiet-lake.playit.gg:41234
-./start.sh
-```
-
-From then on every call ticket names that endpoint, and the companion dials it — while still
-verifying the certificate against the **HTTPS origin's** hostname and the identity pin that
-origin served. The tunnel can move the transport; it cannot move trust.
-
-Three rules that keep this honest:
-
-1. The browser is never asked to reach the relay directly. It cannot; it has no transport.
-2. No WebSocket, HTTP or TCP media fallback is added to make a forwarded port appear to work.
-   The transport rule is QUIC/MOQT only, and a TCP path would break the security model too.
-3. A relay certificate must cover the origin hostname. `scripts/dev_quic_tls.py --san <origin>`
-   adds it; a mismatch shows up as a refused handshake and nothing else.
+A separately reachable UDP endpoint may address network reachability, but it cannot implement
+WebTransport or establish browser identity trust by itself. The following native-QUIC tunnel
+notes are historical, not current Web setup instructions. Do not install a browser extension
+or companion for Web calling. Browser WebTransport support and certificate/origin binding must
+be implemented and verified first; see `docs/WEB_CALL_TRANSPORT_PLAN.md`.
 
 #### Provider comparison
 

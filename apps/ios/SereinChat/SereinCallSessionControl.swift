@@ -70,10 +70,8 @@ final class SereinCallSessionControl {
         try send(kind: 4, callID: callID, epoch: 1, recipient: target, body: body)
     }
 
-    /// iOS has no video media path in this build, so a video request is answered with
-    /// intent 2 (audio only) and the hub turns the call into an audio call.
-    func answerInvite(_ event: SereinCallHubEvent) throws {
-        try sendInviteAction(kind: 5, event: event, acceptIntent: event.mediaMode == "video" ? 2 : 1)
+    func answerInvite(_ event: SereinCallHubEvent, acceptVideo: Bool = false) throws {
+        try sendInviteAction(kind: 5, event: event, acceptIntent: event.mediaMode == "video" && !acceptVideo ? 2 : 1)
     }
     func declineInvite(_ event: SereinCallHubEvent) throws { try sendInviteAction(kind: 6, event: event) }
     func leaveCall(callID: UUID, membershipEpoch: UInt64, peerDeviceID: UUID) throws {
@@ -94,6 +92,11 @@ final class SereinCallSessionControl {
         }
         try send(kind: SereinCallRejoinDriver.controlKindRejoinProof,
                  callID: callID, epoch: membershipEpoch, recipient: peerDeviceID, body: body)
+    }
+
+    func sendVideoKeyframeRequest(callID: UUID, membershipEpoch: UInt64, peerDeviceID: UUID, reason: UInt8) throws {
+        let body = try SereinCoreBridge.encodeCallSetupBody(kind: 12, phase: 1, payload: Data([2, reason]))
+        try send(kind: 12, callID: callID, epoch: membershipEpoch, recipient: peerDeviceID, body: body)
     }
 
     func sendMediaReadiness(callID: UUID, membershipEpoch: UInt64, peerDeviceID: UUID, body: Data) throws {

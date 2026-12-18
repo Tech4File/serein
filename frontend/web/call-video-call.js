@@ -62,6 +62,8 @@
     initiator,
     callId,
     localDeviceId,
+    peerDeviceId,
+    profile = 1,
     sendControl,
     mount = null,
     canvas = null,
@@ -72,6 +74,9 @@
     rendererFactory = null,
     onStatus = () => {},
     onFrame = null,
+    onLocalFrame = null,
+    onSentFrame = () => {},
+    onDecodedFrame = () => {},
     now,
   } = {}) {
     if (!core || typeof core.frameVideoPayload !== 'function')
@@ -121,9 +126,11 @@
 
     const link = await createPeerLink({
       core, handshake, transport, reassembler, membershipEpoch, callId, localDeviceId,
-      initiator, sendControl,
+      peerDeviceId, profile, initiator, sendControl, onSentFrame,
       VideoEncoderCtor, VideoDecoderCtor, EncodedVideoChunkCtor, onStatus, now,
       onFrame: frame => {
+        // Evidence is counted for every frame that really decoded, before either sink.
+        try { onDecodedFrame(); } catch { /* a counter must not stop media */ }
         // A decoded frame goes to the renderer, or to the caller if it asked for frames.
         if (typeof onFrame === 'function') {
           try {
@@ -138,7 +145,11 @@
       },
     });
 
-    const capture = await Capture.createVideoCapture({
+    let capture;
+    let starting;
+    let cameraEnabled = true;
+    try {
+      capture = await Capture.createVideoCapture({
       onStatus,
       maxInFlight: MAX_IN_FLIGHT_ENCODES,
       now,
@@ -146,31 +157,55 @@
         // The encoder owns a queue; if it is behind, drop the newest frame rather than grow
         // memory. This is the same decision the capture path makes, at the layer that can
         // actually see it.
-        if (closed || link.queueSize() >= MAX_IN_FLIGHT_ENCODES) {
+        if (closed || !cameraEnabled || link.queueSize() >= MAX_IN_FLIGHT_ENCODES) {
           stats.droppedForEncoder += 1;
           done();
           try { frame.close(); } catch { /* already closed */ }
           return;
         }
         try {
+          if (typeof onLocalFrame === 'function') {
+            try { onLocalFrame(frame); } catch { /* preview must not stop media */ }
+          }
           link.encode(frame);
           stats.encoded += 1;
         } catch (error) {
           droppedForError += 1;
           onStatus('VIDEO ENCODE FAILED · VIDEO OFF', error?.message || 'Encoding failed.');
         } finally {
-          // WebCodecs takes ownership of the frame on `encode()`; closing it here would be a
-          // use-after-free, so only a failed submit is closed.
+          // VideoEncoder.encode clones the frame; release our original on both
+          // success and failure, after the synchronous preview and submission.
+          try { frame.close?.(); } catch { /* already closed */ }
           done();
         }
       },
-      onEnded: () => onStatus('CAMERA ENDED · VIDEO OFF', 'The camera track ended; the call is not carrying video.'),
-    });
+      onEnded: () => {
+        cameraEnabled = false;
+        onStatus('CAMERA ENDED · VIDEO OFF', 'The local camera track ended; receiving video can continue.');
+      },
+      });
+    } catch (error) {
+      link.close();
+      renderer.close();
+      throw error;
+    }
 
     async function start() {
       if (closed) throw new Error('The video call is closed.');
-      await capture.start();
-      onStatus(null, 'VIDEO STARTED · UNVERIFIED');
+      if (!starting) starting = (async () => {
+        await link.prepare();
+        if (closed) throw new Error('The video call is closed.');
+        await capture.start();
+        if (closed) throw new Error('The video call is closed.');
+        return true;
+      })();
+      return starting;
+    }
+
+    function setCameraEnabled(enabled) {
+      if (closed || !capture.setEnabled?.(enabled)) return false;
+      cameraEnabled = !!enabled;
+      link.setSending(cameraEnabled);
       return true;
     }
 
@@ -184,6 +219,10 @@
     function receiveControl(control) {
       if (closed) return false;
       return link.receiveControl(control);
+    }
+
+    function handleTrackEvent(event) {
+      return !closed && link.handleTrackEvent(event);
     }
 
     function snapshot() {
@@ -208,7 +247,9 @@
       try { renderer.close(); } catch { /* already closed */ }
     }
 
-    return Object.freeze({ start, receiveObject, receiveControl, stats: snapshot, stop });
+    return Object.freeze({ start, receiveObject, receiveControl, stats: snapshot, stop,
+      handleTrackEvent, setCameraEnabled,
+      get cameraEnabled() { return cameraEnabled && !closed; } });
   }
 
   /**
@@ -225,8 +266,11 @@
     membershipEpoch,
     callId,
     localDeviceId,
+    peerDeviceId,
+    profile = 1,
     initiator,
     sendControl,
+    onSentFrame = () => {},
     VideoEncoderCtor,
     VideoDecoderCtor,
     EncodedVideoChunkCtor,
@@ -238,6 +282,7 @@
     const Channel = global.SereinVideoMediaChannel;
     if (!Session || !Channel) throw new TypeError('The video session and media channel must be loaded.');
 
+    if (![1, 2].includes(profile)) throw new RangeError('The negotiated video profile is invalid.');
     const trackRole = initiator ? 0 : 1;
     // These throw until the handshake is media-ready, and only a video-mode call creates the
     // kind-2 sessions at all — which is exactly the gate we want here.
@@ -246,9 +291,11 @@
 
     let closed = false;
     let session = null;
+    let sending = true;
 
     const channel = await Channel.createVideoMediaChannel({
       core,
+      profile,
       session: {
         // Late-bound: the channel is built before the session, and must reach it through this
         // shim so the session can never be replaced underneath a live channel.
@@ -263,15 +310,24 @@
       membershipEpoch,
       callId,
       localDeviceId,
+      peerDeviceId,
       sendControl,
       onFrame: frame => onFrame(frame),
       onStatus,
       now,
     });
 
-    session = await Session.createVideoSession({
+    try {
+      session = await Session.createVideoSession({
       core,
-      sendFrame: framed => channel.publish(framed),
+      sendFrame: framed => {
+        if (!sending || closed) return;
+        void channel.publish(framed).then(sent => {
+          if (closed || !sending) return;
+          if (sent) onSentFrame();
+          else session.acceptKeyframeDemand('after_failure');
+        }).catch(() => {});
+      },
       onFrame: frame => onFrame(frame),
       // A decode failure inside the session asks the peer for a keyframe over kind 12.
       onKeyframeRequest: reason => channel.requestKeyframe(reason),
@@ -279,10 +335,21 @@
       VideoDecoderCtor,
       EncodedVideoChunkCtor,
       now,
-    });
+      });
+    } catch (error) {
+      channel.close();
+      throw error;
+    }
 
     return Object.freeze({
       trackRole,
+      prepare: channel.prepare,
+      handleTrackEvent: channel.handleTrackEvent,
+      setSending(enabled) {
+        sending = enabled;
+        channel.setSending(enabled);
+        if (enabled) session.acceptKeyframeDemand('manual');
+      },
       encode: frame => session.encodeFrame(frame),
       queueSize: () => session.stats().encodeQueueSize,
       receiveObject: event => (closed ? false : channel.receiveObject(event)),
@@ -379,7 +446,9 @@
         // Each peer link publishes under its own sender identity when the room supplies one;
         // otherwise every link would claim to be the same device on the wire.
         ...(peer.localDeviceId ? { localDeviceId: peer.localDeviceId } : {}),
-        initiator: peer.initiator !== false, sendControl,
+        profile: peer.profile ?? 1,
+        initiator: peer.initiator !== false,
+        sendControl: ({ profile = 1, reason }) => sendControl(id, { profile, reason }),
         VideoEncoderCtor, VideoDecoderCtor, EncodedVideoChunkCtor, onStatus, now,
         onFrame: frame => {
           if (typeof peer.onFrame === 'function') {
@@ -405,44 +474,28 @@
       });
     }
 
-    /** Hand one captured frame to every healthy peer, cloning it so each encoder owns its own. */
+    /** WebCodecs clones each submitted frame internally; retain our source until
+     * every peer has been offered it, then release it exactly once. */
     function fanOut(frame, done) {
-      let first = true;
-      for (const entry of entries) {
-        if (closed || entry.failed) continue;
-        if (entry.link.queueSize() >= MAX_IN_FLIGHT_ENCODES) {
-          entry.droppedForEncoder += 1;
-          continue;
-        }
-        let target = frame;
-        let owned = false;
-        if (!first) {
-          if (typeof frame.clone !== 'function') {
-            // Without clone() there is exactly one owner; anything else would be a
-            // use-after-free dressed up as fan-out.
-            entry.failed = true;
-            entry.lastError = 'frame could not be cloned for this peer';
+      try {
+        for (const entry of entries) {
+          if (closed || entry.failed) continue;
+          if (entry.link.queueSize() >= MAX_IN_FLIGHT_ENCODES) {
+            entry.droppedForEncoder += 1;
             continue;
           }
-          target = frame.clone();
-          owned = true;
+          try {
+            entry.link.encode(frame);
+            entry.encoded += 1;
+          } catch (error) {
+            entry.failed = true;
+            entry.lastError = error?.message || 'encode failed';
+          }
         }
-        try {
-          entry.link.encode(target);
-          entry.encoded += 1;
-          // Only a successful submit transfers ownership to WebCodecs. Marking this before
-          // the call would leak the original frame whenever the first encoder threw.
-          first = false;
-        } catch (error) {
-          entry.failed = true;
-          entry.lastError = error?.message || 'encode failed';
-          if (owned) { try { target.close?.(); } catch { /* already closed */ } }
-        }
+      } finally {
+        try { frame.close?.(); } catch { /* already closed */ }
+        done();
       }
-      // Nobody took the original frame: close it here — including the case where the only
-      // candidate encoder threw, which used to leak the frame.
-      if (first && typeof frame.close === 'function') { try { frame.close(); } catch { /* already closed */ } }
-      done();
     }
 
     const capture = await Capture.createVideoCapture({
@@ -455,6 +508,8 @@
 
     async function start() {
       if (closed) throw new Error('The video room is closed.');
+      await Promise.all(entries.map(entry => entry.link.prepare()));
+      if (closed) throw new Error('The video room was closed during track authorization.');
       await capture.start();
       onStatus(null, 'VIDEO STARTED · UNVERIFIED');
       return true;

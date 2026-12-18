@@ -14,9 +14,12 @@ final class SereinCallHandshakeCoordinator {
     private let localDeviceID: UUID
     private let peerDeviceID: UUID
     private let membershipEpoch: UInt64
-    private let mediaMode: UInt8
-    private let mediaProfile: UInt16
+    private(set) var videoProfile: UInt16
+    private var mediaProfile: UInt16
     private let initiator: Bool
+    private let localPlatform: UInt8
+    private let peerPlatform: UInt8
+    private let localVideoCapabilities: UInt8
     private let relayNonce: Data
     private let localSigningKey: P256.Signing.PrivateKey
     private let localSigningPublic: Data
@@ -39,14 +42,23 @@ final class SereinCallHandshakeCoordinator {
 
     init(callID: UUID, localDeviceID: UUID, peerDeviceID: UUID, membershipEpoch: UInt64,
          mediaMode: UInt8, mediaProfile: UInt16 = 2, initiator: Bool, relayNonce: Data,
-         localSigningKey: P256.Signing.PrivateKey, pinnedPeerSigningSEC1: Data) throws {
+         localSigningKey: P256.Signing.PrivateKey, pinnedPeerSigningSEC1: Data,
+         localPlatform: UInt8 = 0, peerPlatform: UInt8 = 0, localVideoCapabilities: UInt8 = 0) throws {
         guard localDeviceID != peerDeviceID, membershipEpoch > 0, (mediaMode == 1 || mediaMode == 2),
+              localPlatform <= 3, peerPlatform <= 3, localVideoCapabilities <= 3, mediaMode == 2 || localVideoCapabilities == 0,
               mediaProfile > 0, relayNonce.count == 32, relayNonce.contains(where: { $0 != 0 }), pinnedPeerSigningSEC1.count == 65 else {
             throw RatchetError.invalidInput
         }
         self.callID = callID; self.localDeviceID = localDeviceID; self.peerDeviceID = peerDeviceID
-        self.membershipEpoch = membershipEpoch; self.mediaMode = mediaMode; self.mediaProfile = mediaProfile
+        let video = SereinCoreBridge.callMediaVideoProfile(mediaProfile)
+        guard SereinCoreBridge.callMediaAudioProfile(mediaProfile) != 0, mediaMode == 2 || video == 0 else {
+            throw RatchetError.invalidInput
+        }
+        self.membershipEpoch = membershipEpoch; self.videoProfile = video; self.mediaProfile = mediaProfile
         self.initiator = initiator
+        self.localPlatform = localPlatform
+        self.peerPlatform = peerPlatform
+        self.localVideoCapabilities = localVideoCapabilities
         self.relayNonce = relayNonce; self.localSigningKey = localSigningKey
         self.localSigningPublic = SereinDeviceCrypto.signingPublicSEC1(localSigningKey)
         self.peerSigningPublic = pinnedPeerSigningSEC1
@@ -60,6 +72,7 @@ final class SereinCallHandshakeCoordinator {
         let created = try SereinCoreBridge.CallEphemeralKeys.create()
         ephemeral = created; localLayer1 = created.layer1Public; localLayer2 = created.layer2Public
         var shares = created.layer1Public + created.layer2Public
+        if localVideoCapabilities != 0 { shares.append(localVideoCapabilities) }
         defer { shares.resetBytes(in: 0..<shares.count) }
         let body = try SereinCoreBridge.encodeCallSetupBody(kind: 1, phase: 1, payload: shares)
         return try signControl(kind: 1, body: body)
@@ -74,8 +87,15 @@ final class SereinCallHandshakeCoordinator {
             throw RatchetError.operationFailed
         }
         if control.kind == 1 && control.phase == 1 {
-            guard peerLayer1 == nil, control.payload.count == 64 else { throw RatchetError.operationFailed }
+            guard peerLayer1 == nil, control.payload.count == 64 || control.payload.count == 65 else { throw RatchetError.operationFailed }
             peerLayer1 = control.payload.subdata(in: 0..<32); peerLayer2 = control.payload.subdata(in: 32..<64)
+            let peerCapabilities = control.payload.count == 65 ? control.payload[64] : 0
+            let negotiated = SereinCoreBridge.callMediaProfiles(localPlatform: localPlatform, peerPlatform: peerPlatform,
+                localVideoCapabilities: localVideoCapabilities, peerVideoCapabilities: peerCapabilities)
+            // A video offer has no video session when the signed masks have no
+            // intersection. Audio-only keeps its legacy profile value.
+            mediaProfile = negotiated
+            videoProfile = SereinCoreBridge.callMediaVideoProfile(negotiated)
             try ensureTranscript()
             var outbound: Data?
             if !signatureSent {
@@ -164,7 +184,7 @@ final class SereinCallHandshakeCoordinator {
     }
 
     private func createMediaSessions(_ handshake: SereinCoreBridge.EstablishedCallHandshake) throws {
-        let kinds: [UInt8] = mediaMode == 1 ? [1] : [1, 2]
+        let kinds: [UInt8] = videoProfile == 0 ? [1] : [1, 2]
         let initiatorID = Self.uuidBytes(initiator ? localDeviceID : peerDeviceID)
         let responderID = Self.uuidBytes(initiator ? peerDeviceID : localDeviceID)
         do {

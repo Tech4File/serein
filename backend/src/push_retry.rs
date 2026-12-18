@@ -44,9 +44,7 @@ pub const RING_FRESHNESS_SECS: u64 = 60;
 /// One pending or finished retry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingRing {
-    /// The call this ring belongs to. Carried in memory only: it never enters the payload, so a
-    /// provider still sees 18 opaque bytes, and the database row written when the retry lands is
-    /// the only place the two are associated.
+    /// The call this ring belongs to, held only in this bounded in-memory queue.
     pub call_id: Uuid,
     pub device_id: Uuid,
     pub platform: PushPlatform,
@@ -198,6 +196,11 @@ impl RetryQueue {
     /// Returns `true` when the entry left the queue. A failure that is still retryable stays,
     /// with its next attempt pushed back; a success or a terminal failure leaves.
     pub fn finish(&mut self, entry: &PendingRing, outcome: Result<(), PushDeliveryError>, now: u64) -> bool {
+        // Delivery can finish after another invitation supersedes this device's
+        // queue slot. Never remove or reschedule the replacement.
+        if self.pending.get(&entry.device_id) != Some(entry) {
+            return false;
+        }
         match outcome {
             Ok(()) => {
                 self.pending.remove(&entry.device_id);

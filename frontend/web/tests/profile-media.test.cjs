@@ -11,8 +11,8 @@ const android = fs.readFileSync(path.join(root, 'apps/android/app/src/main/java/
 const ios = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinProductView.swift'), 'utf8');
 
 test('contact profiles show ten newest media previews and append an equal-size View all tile', () => {
-  assert.match(web, /function renderProfileMedia\(\)[\s\S]*?all\.slice\(0,10\)/);
-  assert.match(web, /profileAttachments\(contactId=state\.selected\?\.id\)[\s\S]*sort\(\(a,b\)=>b\.createdAt\.localeCompare\(a\.createdAt\)/);
+  assert.match(web, /function renderProfileMedia\(\)[\s\S]*?all\.slice\(0,\s*10\)/);
+  assert.match(web, /profileAttachments\(contactId\s*=\s*state\.selected\?\.id\)[\s\S]*sort\(\(a,\s*b\)\s*=>\s*b\.createdAt\.localeCompare\(a\.createdAt\)/);
   assert.match(web, /profileMediaGrid/);
   assert.match(web, /profile-view-all-tile/);
   assert.match(html, /class="profile-media-strip"[^>]*aria-label="Latest shared files"/);
@@ -28,7 +28,7 @@ test('contact profiles show ten newest media previews and append an equal-size V
 
 test('View all navigates within the current profile surface instead of opening a second modal', () => {
   assert.match(web, /function openMediaLibrary\(\)[\s\S]*?panel\.classList\.add\('media-library-open'\)/);
-  assert.match(web, /function closeMediaLibrary\(\{restoreFocus=true\}={}\)[\s\S]*?panel\.classList\.remove\('media-library-open'\)/);
+  assert.match(web, /function closeMediaLibrary\(\{\s*restoreFocus\s*=\s*true\s*\}\s*=\s*\{\}\)[\s\S]*?panel\.classList\.remove\('media-library-open'\)/);
   assert.match(web, /#mediaLibraryView/);
   assert.doesNotMatch(html, /<dialog id="mediaLibraryDialog"/);
   assert.match(android, /private void showMediaLibrary\(Dialog profile,View profilePage,boolean\[\] libraryOpen,View\[\] libraryPage\)/);

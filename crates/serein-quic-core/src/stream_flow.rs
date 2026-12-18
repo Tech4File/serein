@@ -55,6 +55,8 @@ pub enum StreamFlowError {
     PeerParameterRegressed,
     /// The per-stream table is full; the connection is closed, not grown.
     TooManyStreams { limit: usize },
+    /// A FIN conflicts with the final size already established.
+    FinalSize { stream_id: u64 },
     /// An offset + length that cannot be represented.
     OffsetOverflow { stream_id: u64 },
 }
@@ -89,6 +91,7 @@ impl core::fmt::Display for StreamFlowError {
             Self::TooManyStreams { limit } => {
                 write!(f, "per-stream state limit of {limit} reached")
             }
+            Self::FinalSize { stream_id } => write!(f, "stream {stream_id} has inconsistent final size"),
             Self::OffsetOverflow { stream_id } => {
                 write!(f, "stream {stream_id} offset/length overflowed")
             }
@@ -110,6 +113,9 @@ struct StreamState {
     peer_granted: u64,
     /// Both sides finished with the stream.
     closed: bool,
+    final_size: Option<u64>,
+    send_final_size: Option<u64>,
+    received_reset: bool,
 }
 
 /// Per-stream flow-control accounting for both directions of one connection.
@@ -200,6 +206,11 @@ impl StreamFlowControl {
         self.streams.get(&stream_id).map(|state| state.received_end)
     }
 
+    /// Highest offset sent on a tracked stream.
+    pub fn stream_sent_end(&self, stream_id: u64) -> Option<u64> {
+        self.streams.get(&stream_id).map(|state| state.sent_end)
+    }
+
     /// Streams currently carrying state.
     pub fn tracked_streams(&self) -> usize {
         self.streams.len()
@@ -246,10 +257,13 @@ impl StreamFlowControl {
             .checked_add(length)
             .ok_or(StreamFlowError::OffsetOverflow { stream_id })?;
         if !self.streams.contains_key(&stream_id) {
-            if self.opened_by_peer >= self.local_max_streams {
+            // A higher stream ID implicitly opens every lower-numbered stream;
+            // counting only entries seen on the wire permits bypassing MAX_STREAMS.
+            let ordinal = stream_id / 4 + 1;
+            if ordinal > self.local_max_streams {
                 return Err(StreamFlowError::StreamsExhausted {
                     limit: self.local_max_streams,
-                    opened: self.opened_by_peer.saturating_add(1),
+                    opened: ordinal,
                 });
             }
             if self.streams.len() >= MAX_TRACKED_STREAMS {
@@ -266,6 +280,9 @@ impl StreamFlowControl {
                     sent_end: 0,
                     peer_granted: self.peer_window,
                     closed: false,
+                    final_size: None,
+                    send_final_size: None,
+                    received_reset: false,
                 },
             );
         }
@@ -282,6 +299,11 @@ impl StreamFlowControl {
                 needed: end,
             });
         }
+        if state.final_size.is_some_and(|size| end > size || (fin && end != size))
+            || (fin && end < state.received_end) {
+            return Err(StreamFlowError::FinalSize { stream_id });
+        }
+        if fin { state.final_size = Some(end); }
         state.received_end = state.received_end.max(end);
         // §4.1: extend the window once half of it is used, so the peer is never
         // starved and never told to wait.
@@ -294,9 +316,21 @@ impl StreamFlowControl {
             // A finished stream frees one slot for the peer (§4.1 MAX_STREAMS).
             self.local_max_streams = self.local_max_streams.saturating_add(1);
             self.pending_max_streams = Some(self.local_max_streams);
-            self.streams.remove(&stream_id);
+            // Retain bounded tombstone: reordered/retransmitted data must not
+            // reopen a finished stream or spend connection credit twice.
         }
         Ok(())
+    }
+
+    /// Validate and account a peer reset; callers should suppress later STREAM delivery.
+    pub fn on_reset(&mut self, stream_id: u64, final_size: u64) -> Result<(), StreamFlowError> {
+        self.on_received(stream_id, final_size, 0, true)?;
+        if let Some(state) = self.streams.get_mut(&stream_id) { state.received_reset = true; }
+        Ok(())
+    }
+
+    pub fn was_reset(&self, stream_id: u64) -> bool {
+        self.streams.get(&stream_id).is_some_and(|state| state.received_reset)
     }
 
     /// Charge outbound STREAM payload against the peer's per-stream window. The
@@ -319,11 +353,12 @@ impl StreamFlowControl {
         };
         let new_stream = !self.streams.contains_key(&stream_id);
         if new_stream {
-            if self.peer_max_streams_known && self.opened_by_us >= self.peer_max_streams {
+            let ordinal = stream_id / 4 + 1;
+            if self.peer_max_streams_known && ordinal > self.peer_max_streams {
                 self.pending_streams_blocked = true;
                 return Err(StreamFlowError::StreamsExhausted {
                     limit: self.peer_max_streams,
-                    opened: self.opened_by_us.saturating_add(1),
+                    opened: ordinal,
                 });
             }
             if self.streams.len() >= MAX_TRACKED_STREAMS {
@@ -340,6 +375,9 @@ impl StreamFlowControl {
                     sent_end: 0,
                     peer_granted: known_window,
                     closed: false,
+                    final_size: None,
+                    send_final_size: None,
+                    received_reset: false,
                 },
             );
         }
@@ -357,56 +395,60 @@ impl StreamFlowControl {
                 needed: end,
             });
         }
+        if state.send_final_size.is_some_and(|size| end > size) {
+            return Err(StreamFlowError::FinalSize { stream_id });
+        }
         state.sent_end = state.sent_end.max(end);
         Ok(())
     }
 
-    /// Apply a `MAX_STREAM_DATA` frame. The limit may only grow (§4.1).
+    /// Account a STREAM FIN and lock its final size for later retransmissions.
+    pub fn try_send_fin(&mut self, stream_id: u64, offset: u64, length: u64) -> Result<(), StreamFlowError> {
+        let final_size = offset.checked_add(length).ok_or(StreamFlowError::OffsetOverflow { stream_id })?;
+        if let Some(state) = self.streams.get(&stream_id) {
+            if final_size < state.sent_end || state.send_final_size.is_some_and(|size| size != final_size) {
+                return Err(StreamFlowError::FinalSize { stream_id });
+            }
+        }
+        self.try_send(stream_id, offset, length)?;
+        let state = self.streams.get_mut(&stream_id).ok_or(StreamFlowError::TooManyStreams { limit: MAX_TRACKED_STREAMS })?;
+        state.send_final_size = Some(final_size);
+        Ok(())
+    }
+
+    /// Account a locally sent RESET_STREAM, including unsent final-size bytes.
+    pub fn try_reset(&mut self, stream_id: u64, final_size: u64) -> Result<(), StreamFlowError> {
+        if let Some(state) = self.streams.get(&stream_id) {
+            if final_size < state.sent_end || state.send_final_size.is_some_and(|size| size != final_size) {
+                return Err(StreamFlowError::FinalSize { stream_id });
+            }
+        }
+        self.try_send(stream_id, final_size, 0)?;
+        let state = self.streams.get_mut(&stream_id).ok_or(StreamFlowError::TooManyStreams { limit: MAX_TRACKED_STREAMS })?;
+        state.send_final_size = Some(final_size);
+        Ok(())
+    }
+
+    /// Apply a `MAX_STREAM_DATA` frame. Older smaller advertisements are ignored (§4.1).
     pub fn on_max_stream_data(
         &mut self,
         stream_id: u64,
         maximum: u64,
     ) -> Result<(), StreamFlowError> {
         if let Some(state) = self.streams.get_mut(&stream_id) {
-            if maximum < state.peer_granted {
-                return Err(StreamFlowError::PeerStreamLimitRegressed {
-                    stream_id,
-                    current: state.peer_granted,
-                    offered: maximum,
-                });
-            }
-            state.peer_granted = maximum;
+            state.peer_granted = state.peer_granted.max(maximum);
             self.pending_stream_data_blocked.remove(&stream_id);
-        } else if !self.peer_window_known || maximum > self.peer_window {
-            // A frame for a stream we have not opened raises the default credit.
-            self.peer_window = maximum;
-            self.peer_window_known = true;
         }
+        // A grant is scoped to exactly one stream. Never turn a grant for an
+        // unknown stream into a higher default for every future stream. The
+        // endpoint validates stream direction and whether it was opened.
         Ok(())
     }
 
-    /// Apply a `MAX_STREAMS` frame. The limit may only grow.
-    ///
-    /// This is a monotonic counter, not an event: a retransmission, a duplicated frame or a
-    /// frame that was raised and lowered by the sender's own accounting must never be treated
-    /// as a violation. Only an explicit `MAX_STREAMS` that is lower than the last one *newly*
-    /// advertised is a protocol error — a re-advertisement of anything the peer already
-    /// promised is simply absorbed.
+    /// Apply MAX_STREAMS; ignore stale lower values (RFC 9000 §19.11).
     pub fn on_max_streams(&mut self, maximum: u64) -> Result<(), StreamFlowError> {
-        if maximum < self.peer_max_streams_advertised {
-            return Err(StreamFlowError::PeerStreamsRegressed {
-                current: self.peer_max_streams,
-                offered: maximum,
-            });
-        }
-        self.peer_max_streams_advertised = maximum;
-        if maximum < self.peer_max_streams {
-            return Err(StreamFlowError::PeerStreamsRegressed {
-                current: self.peer_max_streams,
-                offered: maximum,
-            });
-        }
-        self.peer_max_streams = maximum;
+        self.peer_max_streams_advertised = self.peer_max_streams_advertised.max(maximum);
+        self.peer_max_streams = self.peer_max_streams.max(maximum);
         self.peer_max_streams_known = true;
         self.pending_streams_blocked = false;
         Ok(())
@@ -502,14 +544,8 @@ mod tests {
         // MAX_STREAM_DATA opens the window, and may not close it again.
         flow.on_max_stream_data(2, 900).unwrap();
         assert_eq!(flow.try_send(2, 500, 400), Ok(()));
-        assert_eq!(
-            flow.on_max_stream_data(2, 899),
-            Err(StreamFlowError::PeerStreamLimitRegressed {
-                stream_id: 2,
-                current: 900,
-                offered: 899
-            })
-        );
+        assert_eq!(flow.on_max_stream_data(2, 899), Ok(()));
+        assert_eq!(flow.stream_peer_granted(2), Some(900));
         // A second stream needs a second stream slot.
         assert_eq!(
             flow.try_send(6, 0, 1),
@@ -520,13 +556,43 @@ mod tests {
         );
         flow.on_max_streams(2).unwrap();
         assert_eq!(flow.try_send(6, 0, 1), Ok(()));
-        assert_eq!(
-            flow.on_max_streams(1),
-            Err(StreamFlowError::PeerStreamsRegressed {
-                current: 2,
-                offered: 1
-            })
-        );
+        assert_eq!(flow.on_max_streams(1), Ok(()));
+        assert_eq!(flow.peer_max_streams(), 2);
+    }
+
+    #[test]
+    fn sparse_stream_ids_cannot_bypass_stream_count_limits() {
+        let mut flow = StreamFlowControl::new(100, 2);
+        assert_eq!(flow.on_received(10, 0, 1, false), Err(StreamFlowError::StreamsExhausted { limit: 2, opened: 3 }));
+        assert_eq!(flow.on_received(6, 0, 1, false), Ok(()));
+        assert_eq!(flow.on_received(2, 0, 1, false), Ok(()));
+        let mut sender = StreamFlowControl::new(100, 2);
+        sender.set_peer_parameters(100, 2).unwrap();
+        assert_eq!(sender.try_send(10, 0, 1), Err(StreamFlowError::StreamsExhausted { limit: 2, opened: 3 }));
+        assert_eq!(sender.try_send(6, 0, 1), Ok(()));
+        assert_eq!(sender.try_send(2, 0, 1), Ok(()));
+    }
+
+    #[test]
+    fn unknown_stream_credit_does_not_raise_future_stream_defaults() {
+        let mut flow = StreamFlowControl::new(100, 4);
+        flow.set_peer_parameters(10, 4).unwrap();
+        flow.on_max_stream_data(2, 1000).unwrap();
+        assert_eq!(flow.peer_window(), 10);
+        assert!(matches!(flow.try_send(6, 0, 11), Err(StreamFlowError::StreamDataExceeded { limit: 10, .. })));
+    }
+
+    #[test]
+    fn finished_stream_retransmissions_do_not_reopen_or_change_final_size() {
+        let mut flow = StreamFlowControl::new(100, 2);
+        flow.on_received(2, 8, 2, true).unwrap();
+        assert_eq!(flow.take_max_streams(), Some(3));
+        flow.on_received(2, 0, 8, false).unwrap();
+        flow.on_received(2, 8, 2, true).unwrap();
+        assert_eq!(flow.opened_by_peer(), 1);
+        assert_eq!(flow.take_max_streams(), None);
+        assert_eq!(flow.on_received(2, 10, 1, false), Err(StreamFlowError::FinalSize { stream_id: 2 }));
+        assert_eq!(flow.on_received(2, 0, 9, true), Err(StreamFlowError::FinalSize { stream_id: 2 }));
     }
 
     #[test]
@@ -562,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn max_streams_is_monotonic_and_a_withdrawal_is_refused() {
+    fn max_streams_is_monotonic_and_stale_values_are_ignored() {
         let mut flow = StreamFlowControl::new(1_000, 1);
         // Re-advertising the same value is idempotent — this is what a peer's own accounting
         // or a repeat frame looks like, and it must never fail a call.
@@ -571,12 +637,9 @@ mod tests {
         // A raise grows the credit. (Stream 6 still needs its own per-stream window, which is
         // what `MAX_STREAM_DATA` carries; this test is only about the stream-count limit.)
         flow.on_max_streams(12).unwrap();
-        // RFC 9000 §4.6: a peer may never reduce a limit it already granted.
-        assert_eq!(flow.on_max_streams(1), Err(StreamFlowError::PeerStreamsRegressed {
-            current: 12,
-            offered: 1,
-        }));
-        // ...and the refusal leaves the granted credit intact.
+        // A reordered smaller frame must not reduce credit or close the connection.
+        assert_eq!(flow.on_max_streams(1), Ok(()));
+        // The granted credit remains intact.
         assert_eq!(flow.peer_max_streams(), 12);
     }
 }

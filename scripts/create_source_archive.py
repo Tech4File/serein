@@ -23,9 +23,10 @@ EXCLUDED_COMPONENTS = {
     ".mypy_cache", ".next", ".nox", ".npm", ".nuxt", ".output", ".parcel-cache",
     ".playwright-cli", ".pytest_cache", ".ruff_cache", ".svelte-kit", ".swiftpm", ".tox",
     ".turbo", ".venv", ".vite", ".xcarchive", "Carthage", "DerivedData", "Pods",
-    "__pycache__", "build", "coverage", "dist", "node_modules", "out", "target",
+    "__pycache__", "build", "coverage", "dist", "node_modules", "out", "target", "plans",
     "xcuserdata", ".aws", ".azure", ".docker", ".ssh",
 }
+PRIVATE_ROOT_PATHS = {"docs", "plans", "AUDIT-call-system.md", "callsystem.txt"}
 EXCLUDED_NAMES = {
     ".netrc", ".git-credentials", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa",
     # Written next to the archive to describe it; archiving it would make it describe itself.
@@ -45,6 +46,8 @@ def included(path: Path, output: Path) -> bool:
     except ValueError:
         return False
     if path == output or path.is_symlink() or not path.is_file():
+        return False
+    if relative.parts and relative.parts[0] in PRIVATE_ROOT_PATHS:
         return False
     if any(part in EXCLUDED_COMPONENTS for part in relative.parts):
         return False
@@ -100,8 +103,8 @@ def main() -> int:
     wasm_runtime = ROOT / "frontend/web/serein_core.wasm"
     if wasm_runtime.is_file():
         candidates.add(wasm_runtime)
-    # Markdown is broadly Git-ignored in this project, so explicitly include
-    # every safe Markdown file, not only the central docs/ directory.
+    # Markdown is broadly Git-ignored. Collect it explicitly; included() still
+    # excludes private notes and anything else outside the archive policy.
     candidates.update(ROOT.rglob("*.md"))
     files = sorted(path for path in candidates if included(path, output))
     if not files:
@@ -383,8 +386,8 @@ def verify(archive_path: Path) -> int:
             relative = name.split("/", 1)[1] if "/" in name else ""
             if relative == "ARCHIVE_MANIFEST.json":
                 continue
-            if any(part in EXCLUDED_COMPONENTS for part in Path(relative).parts):
-                problems.append(f"excluded path present: {name}")
+            if not included(ROOT / relative, archive_path):
+                problems.append(f"excluded or missing path: {name}")
                 continue
             disk = ROOT / relative
             if not disk.is_file():

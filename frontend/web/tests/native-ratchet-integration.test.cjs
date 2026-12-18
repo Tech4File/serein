@@ -25,8 +25,8 @@ test('native clients advertise v3 only when loaded; web waits for the shared cor
   assert.match(ios, /encrypted\["crypto_version"\] = "3"/);
   const webEnrollment = web.slice(web.indexOf('async function ensureDeviceKeyEnrollment()'), web.indexOf('async function deriveCandidateConversationKeys('));
   assert.match(webEnrollment, /await window\.SereinCore\.ready/);
-  assert.match(webEnrollment, /ratchet_version:3/);
-  assert.doesNotMatch(webEnrollment, /ratchet_version:window\.SereinCore\?\.wasmActive\?3:2/);
+  assert.match(webEnrollment, /ratchet_version:\s*3\b/);
+  assert.doesNotMatch(webEnrollment, /ratchet_version:\s*window\.SereinCore\?\.wasmActive\s*\?\s*3\s*:\s*2/);
 });
 
 test('Android, iOS, and browser use the same v3 bootstrap, session, and layered AAD domains', () => {
@@ -51,7 +51,7 @@ test('new file uploads use nested chunk crypto v2 across clients while v1 remain
   assert.match(webCrypto, /encryptTransferChunkLayer2[\s\S]*decryptTransferChunkLayer2/);
   assert.match(androidCrypto, /encryptChunkLayer2[\s\S]*decryptChunkLayer2/);
   assert.match(iosCrypto, /encryptChunkLayer2[\s\S]*decryptChunkLayer2/);
-  assert.match(web, /chunk_crypto_version:2/);
+  assert.match(web, /chunk_crypto_version:\s*2/);
   assert.match(android, /put\("chunk_crypto_version",2\)/);
   assert.match(ios, /"chunk_crypto_version": 2/);
   assert.match(web, /decryptTransferChunk\(fileKey/);

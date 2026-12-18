@@ -78,6 +78,10 @@ mod quic_tls;
 #[allow(dead_code)]
 mod quic_transport;
 mod server_identity;
+#[allow(dead_code)] // Bridge helpers are partly test-only.
+mod webtransport_session;
+#[allow(dead_code)]
+mod h3_call_connection;
 
 use call_hub::{
     CallHub, ControlPayload, ControlRoute, MediaMode, PushPlatform, RingPlanEntry, RoutedMediaFrame,
@@ -242,6 +246,7 @@ type PeerMap = DashMap<Uuid, Peer>;
 struct QuicCallTicket {
     context: AuthContext,
     expires_at: Instant,
+    browser_only: bool,
 }
 
 #[derive(Default)]
@@ -250,7 +255,7 @@ struct QuicCallTicketStore {
 }
 
 impl QuicCallTicketStore {
-    fn issue(&self, context: &AuthContext, now: Instant) -> Result<String, ()> {
+    fn issue(&self, context: &AuthContext, now: Instant, browser_only: bool) -> Result<String, ()> {
         let mut tickets = self.tickets.lock().map_err(|_| ())?;
         tickets.retain(|_, ticket| ticket.expires_at > now);
         if tickets.len() >= MAX_QUIC_CALL_TICKETS {
@@ -263,6 +268,7 @@ impl QuicCallTicketStore {
                 entry.insert(QuicCallTicket {
                     context: context.clone(),
                     expires_at: now + QUIC_CALL_TICKET_TTL,
+                    browser_only,
                 });
                 return Ok(token);
             }
@@ -270,12 +276,14 @@ impl QuicCallTicketStore {
         Err(())
     }
 
-    fn consume(&self, token: &str, now: Instant) -> Option<AuthContext> {
+    fn consume(&self, token: &str, now: Instant, browser: bool) -> Option<AuthContext> {
         if !valid_session_token(token) {
             return None;
         }
         let mut tickets = self.tickets.lock().ok()?;
-        let ticket = tickets.remove(&token_hash(token))?;
+        let hash = token_hash(token);
+        if tickets.get(&hash)?.browser_only != browser { return None; }
+        let ticket = tickets.remove(&hash)?;
         (ticket.expires_at > now).then_some(ticket.context)
     }
 }
@@ -309,6 +317,9 @@ struct AppState {
     /// sign a Web Push and the settings row must not offer the switch.
     vapid_public_key: Option<&'static str>,
     quic_call_tickets: Arc<QuicCallTicketStore>,
+    /// Opt-in browser endpoint: the exact route plus the SHA-256 of the TLS leaf it
+    /// presents. `None` means no WebTransport listener was started in this process.
+    webtransport: Option<Arc<WebTransportListenerInfo>>,
     quic_revocations: tokio::sync::broadcast::Sender<Uuid>,
     server_identity: Option<Arc<server_identity::ServerIdentity>>,
     cookie_secure: bool,
@@ -317,7 +328,7 @@ struct AppState {
 /// Startup-time truth about the QUIC/MOQT call relay.
 ///
 /// A call needs three things the HTTP API cannot substitute for: a UDP listener, TLS material
-/// for it, and a native companion at each endpoint. Reporting `disabled` with a reason is far
+/// for it, and a native QUIC/MOQT client at each endpoint. Reporting `disabled` with a reason is far
 /// more useful than a generic readiness payload, because the usual cause is an unset
 /// `SEREIN_QUIC_LISTEN_ADDR` rather than a fault.
 #[derive(Clone, Debug)]
@@ -327,6 +338,21 @@ struct CallRelayStatus {
     listen_addr: Option<String>,
     /// Why the relay is not running, in operator language. `None` when it is running.
     reason: Option<String>,
+    /// Truthful state of the opt-in browser WebTransport listener.
+    webtransport: &'static str,
+}
+
+/// Public facts about the browser endpoint. Nothing secret: the TLS leaf hash is
+/// what the browser will itself observe, and the signed binding is the only thing
+/// that makes it trustworthy.
+struct WebTransportListenerInfo {
+    origin: String,
+    /// Exact `https://authority/path` URL the browser connects to.
+    authority: String,
+    path: String,
+    certificate_sha256: [u8; 32],
+    not_before: u64,
+    not_after: u64,
 }
 
 impl CallRelayStatus {
@@ -335,6 +361,7 @@ impl CallRelayStatus {
             enabled: false,
             listen_addr: None,
             reason: Some(reason.into()),
+            webtransport: "unavailable_not_configured",
         }
     }
 
@@ -343,6 +370,7 @@ impl CallRelayStatus {
             enabled: true,
             listen_addr: Some(addr),
             reason: None,
+            webtransport: "unavailable_not_configured",
         }
     }
 
@@ -352,7 +380,9 @@ impl CallRelayStatus {
             "protocol": "quic_moqt_only",
             "listen_addr": self.listen_addr,
             "unavailable_reason": self.reason,
-            "endpoint_requirement": "native_companion_required",
+            "endpoint_requirement": "native_quic_moqt_client",
+            // Browser listener presence is not interoperability evidence.
+            "webtransport": self.webtransport,
         })
     }
 }
@@ -468,14 +498,7 @@ struct ClaimRingInput {
 struct ClaimRingResponse {
     call_id: Uuid,
     media_mode: MediaMode,
-    /// The invitation, in the same shape the hub queues for a connected device.
-    ///
-    /// A woken phone was asleep when the hub queued `invite`, so it cannot answer a call it
-    /// cannot name. Returning the event here means the client parses one shape and the
-    /// answering path is identical whether it was awake or asleep. `None` when the call
-    /// ended between the nonce being redeemed and the snapshot being taken.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    invitation: Option<serde_json::Value>,
+    invitation: call_hub::CallEvent,
 }
 
 #[derive(Deserialize)]
@@ -850,14 +873,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     sqlx::query("DELETE FROM message_deletion_tombstones WHERE expires_at<=now()")
                         .execute(&cleanup_db)
                         .await;
-                // A ring nonce outlives its invitation window only as garbage. It is swept on the
-                // same minute as everything else so a missed claim cannot leave a call id
-                // sitting in the table.
-                match sqlx::query("DELETE FROM call_ring_nonces WHERE expires_at<=now()").execute(&cleanup_db).await {
-                    Ok(result) if result.rows_affected()>0=>info!(deleted=result.rows_affected(),"expired ring nonces purged"),
-                    Ok(_)=>{},
-                    Err(_)=>warn!("expired ring nonce cleanup failed"),
-                }
                 match sqlx::query("DELETE FROM message_receipts WHERE expired_at<=now()-make_interval(days => $1)").bind(EXPIRY_TOMBSTONE_TTL_DAYS as i32).execute(&cleanup_db).await {
                 Ok(result) if result.rows_affected()>0=>info!(deleted=result.rows_affected(),"expired-message tombstones purged"),
                 Ok(_)=>{},
@@ -884,7 +899,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
-    let call_relay = match &quic_server {
+    // The browser listener is optional and fails closed: it needs the native hub,
+    // an exact allowlisted origin, and a provisioned Serein identity to sign the
+    // endpoint binding. Without all of them it is simply not started.
+    let webtransport_config = webtransport_listener_config_from_env(&allowed_origins)?;
+    if webtransport_config.is_some() && (quic_server.is_none() || server_identity.is_none()) {
+        return Err(std::io::Error::other(
+            "SEREIN_WEBTRANSPORT_* requires the native QUIC relay and SEREIN_SERVER_IDENTITY_DIR",
+        )
+        .into());
+    }
+    let (webtransport_server, webtransport_info) = match webtransport_config {
+        Some(config) => {
+            let route = quic_server::WebTransportRoute {
+                authority: config.authority.clone(),
+                path: config.path.clone(),
+                origin: config.origin.clone(),
+            };
+            let server =
+                quic_server::QuicUdpServer::bind_webtransport(config.listen, config.tls, route)
+                    .await?;
+            (
+                Some(server),
+                Some(Arc::new(WebTransportListenerInfo {
+                    origin: config.origin,
+                    authority: config.authority,
+                    path: config.path,
+                    certificate_sha256: config.certificate_sha256,
+                    not_before: config.not_before,
+                    not_after: config.not_after,
+                })),
+            )
+        }
+        None => (None, None),
+    };
+    let mut call_relay = match &quic_server {
         Some(server) => CallRelayStatus::enabled(server.local_addr()?.to_string()),
         None => CallRelayStatus::disabled(
             "SEREIN_QUIC_LISTEN_ADDR is unset: this process has no call relay, so no call can \
@@ -892,6 +941,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              required alongside it.",
         ),
     };
+    if webtransport_server.is_some() {
+        call_relay.webtransport = "listener_started_draft02_profile_browser_interop_unverified";
+    }
     // Wake-ups: a provider pair from the environment, or an honest "none". The tokens live in
     // Postgres, so a restart does not silently stop a phone from ringing.
     let push_tokens = Arc::new(PgTokenDirectory::new(db.clone()));
@@ -938,6 +990,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         push_tokens,
         vapid_public_key,
         quic_call_tickets: Arc::new(QuicCallTicketStore::default()),
+        webtransport: webtransport_info,
         quic_revocations,
         server_identity,
         cookie_secure,
@@ -952,34 +1005,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = call_hub_reaper.reap_expired();
         }
     });
-    // The retry loop for transient push failures. It shares the transport the first attempts
-    // use, and records a claimable nonce when a retry lands, exactly as a first attempt does.
-    {
-        let retry_state = state.clone();
-        let transport = state.push_transport.clone();
-        tokio::spawn(async move {
-            let recorder = retry_state.clone();
-            let on_delivered: Arc<dyn Fn(Uuid, Vec<push_delivery::DeliveredWakeup>) + Send + Sync> =
-                Arc::new(move |call_id: Uuid, wakeups: Vec<push_delivery::DeliveredWakeup>| {
-                    // A retry that lands is still one call's ring. The call id came from the
-                    // queue entry, never from the payload, and it is used only to write the
-                    // database row the woken device will claim against.
-                    let recorder = recorder.clone();
-                    tokio::spawn(async move {
-                        record_ring_nonces(&recorder, call_id, &wakeups).await;
-                    });
-                });
-            let mut queue = push_retry::RetryQueue::new();
-            queue.drive(transport, on_delivered).await;
-        });
-    }
+    // Drive the same volatile queue that the initial delivery populates.
+    tokio::spawn(drive_ring_retries(state.clone()));
     let quic_shutdown = if let Some(quic_server) = quic_server {
+        // One dispatcher, one call hub. Both sockets feed the same event channel;
+        // a fan-out task routes each trusted command to the socket that owns the
+        // connection, identified only by the dispatcher ID the socket issued.
         let (quic_events_tx, quic_events_rx) = tokio::sync::mpsc::channel(256);
-        let (quic_commands_tx, quic_commands_rx) = tokio::sync::mpsc::channel(256);
+        let (dispatch_commands_tx, mut dispatch_commands_rx) =
+            tokio::sync::mpsc::channel::<quic_server::QuicServerCommand>(256);
+        let (native_commands_tx, native_commands_rx) = tokio::sync::mpsc::channel(256);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let server_addr = quic_server.local_addr()?;
+        let browser_commands_tx = if let Some(browser) = webtransport_server {
+            let browser_addr = browser.local_addr()?;
+            let (tx, rx) = tokio::sync::mpsc::channel(256);
+            let events = quic_events_tx.clone();
+            let shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                if let Err(error) = browser.run(shutdown, events, rx).await {
+                    warn!(%error, "WebTransport listener stopped");
+                }
+            });
+            info!(%browser_addr, "Serein HTTP/3 WebTransport listener started (draft-02 profile, unverified interop)");
+            Some(tx)
+        } else {
+            None
+        };
+        tokio::spawn(async move {
+            use quic_server::QuicServerCommand as C;
+            while let Some(command) = dispatch_commands_rx.recv().await {
+                let browser_id = match &command {
+                    C::Authenticate { connection_id, .. }
+                    | C::Close { connection_id }
+                    | C::ConnectionIdentity { connection_id, .. }
+                    | C::SendControl { connection_id, .. }
+                    | C::SendObjectDatagram { connection_id, .. }
+                    | C::SendRequestResponse { connection_id, .. } => {
+                        Some(quic_server::is_webtransport_dispatch_id(connection_id))
+                    }
+                    C::RevokeDevice { .. } | C::RevokeAll => None,
+                };
+                let delivered = match (browser_id, &browser_commands_tx) {
+                    (Some(true), Some(browser)) => browser.send(command).await.is_ok(),
+                    // A browser-shaped ID with no browser socket is dropped.
+                    (Some(true), None) => true,
+                    (Some(false), _) => native_commands_tx.send(command).await.is_ok(),
+                    (None, browser) => {
+                        let copy = match &command {
+                            C::RevokeDevice { device_id } => C::RevokeDevice { device_id: *device_id },
+                            _ => C::RevokeAll,
+                        };
+                        if let Some(browser) = browser {
+                            let _ = browser.send(copy).await;
+                        }
+                        native_commands_tx.send(command).await.is_ok()
+                    }
+                };
+                if !delivered {
+                    break;
+                }
+            }
+        });
         let mut revocations = state.quic_revocations.subscribe();
-        let revocation_commands = quic_commands_tx.clone();
+        let revocation_commands = dispatch_commands_tx.clone();
         tokio::spawn(async move {
             loop {
                 let command = match revocations.recv().await {
@@ -996,7 +1085,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         tokio::spawn(async move {
             if let Err(error) = quic_server
-                .run(shutdown_rx, quic_events_tx, quic_commands_rx)
+                .run(shutdown_rx, quic_events_tx, native_commands_rx)
                 .await
             {
                 warn!(%error,"QUIC listener stopped");
@@ -1005,7 +1094,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(quic_auth_dispatch_loop(
             state.clone(),
             quic_events_rx,
-            quic_commands_tx,
+            dispatch_commands_tx,
         ));
         info!(%server_addr,"Serein QUIC/MOQT listener started with authenticated call-control dispatch");
         Some(shutdown_tx)
@@ -1014,7 +1103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let web_root = frontend_web_root();
     let app = Router::new()
-        .route("/healthz", get(healthz)).route("/.well-known/serein/server-identity", get(server_identity_document).post(server_identity_challenge)).route("/api/v1/security/capabilities", get(security_capabilities)).route("/status", get(|| async { axum::response::Html(API_STATUS_PAGE_HTML) }))
+        .route("/healthz", get(healthz)).route("/.well-known/serein/server-identity", get(server_identity_document).post(server_identity_challenge)).route("/.well-known/serein/webtransport-binding", post(webtransport_binding)).route("/api/v1/security/capabilities", get(security_capabilities)).route("/status", get(|| async { axum::response::Html(API_STATUS_PAGE_HTML) }))
         .route("/api/v1/auth/register", post(register)).route("/api/v1/auth/verify-email", post(verify_email)).route("/api/v1/auth/resend-verification", post(resend_verification)).route("/api/v1/auth/login", post(login)).route("/api/v1/auth/verify-login", post(verify_login)).route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/me", get(me).delete(delete_account)).route("/api/v1/backups/key-envelope", post(get_backup_key_envelope)).route("/api/v1/device-key", put(register_device_public_key)).route("/api/v1/device-keys", get(list_own_device_keys)).route("/api/v1/contacts/:contact_id/device-keys", get(list_contact_device_public_keys)).route("/api/v1/messages", get(list_messages).post(send_message_api)).route("/api/v1/messages/deletions", get(list_message_deletions).post(create_message_deletions)).route("/api/v1/messages/expiries", get(list_expired_messages)).route("/api/v1/messages/receipts", post(list_message_receipts)).route("/api/v1/messages/read", post(mark_messages_read_api)).route("/api/v1/messages/:id/ack", post(ack_message_api)).route("/api/v1/messages/:id/read", post(mark_message_read_api)).route("/api/v1/settings", get(get_settings).put(put_settings)).route("/api/v1/contacts", get(list_contacts).post(create_contact_request))
         .route("/api/v1/contact-lookup", get(lookup_contact)).route("/api/v1/contact-requests", get(list_contact_requests).post(create_contact_request)).route("/api/v1/contact-requests/:request_id/accept", post(accept_contact_request)).route("/api/v1/contact-requests/:request_id", delete(delete_contact_request))
@@ -1069,20 +1158,20 @@ fn quic_ticket_origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -
     // Native clients do not have a browser Origin. Permit only an explicit,
     // non-CORS custom header; authentication and active-session checks below
     // remain mandatory. A browser cannot send this header without preflight.
-    let native_android = headers
-        .get("x-serein-native-client")
-        .and_then(|value| value.to_str().ok())
-        == Some("android-v1");
+    let native_client = matches!(
+        headers.get("x-serein-native-client").and_then(|value| value.to_str().ok()),
+        Some("android-v1" | "ios-v1")
+    );
     let allowed_web_origin =
         origin.is_some_and(|origin| allowed_origins.iter().any(|allowed| allowed == &origin));
-    allowed_web_origin || (native_android && headers.get(header::ORIGIN).is_none())
+    allowed_web_origin || (native_client && headers.get(header::ORIGIN).is_none())
 }
 
 async fn issue_quic_call_ticket(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !quic_ticket_origin_allowed(&headers, &state.allowed_origins) {
         return api_error(
             StatusCode::FORBIDDEN,
-            "a configured web origin or authenticated native Android client is required",
+            "a configured web origin or authenticated native client is required",
         );
     }
     let context = match require_user(&state, &headers).await {
@@ -1092,6 +1181,8 @@ async fn issue_quic_call_ticket(State(state): State<AppState>, headers: HeaderMa
     if !session_is_active(&state.db, &context).await {
         return api_error(StatusCode::UNAUTHORIZED, "sign in required");
     }
+    let browser = headers.contains_key(header::ORIGIN);
+    // A browser reaches its own HTTP/3 endpoint and does not use native relay discovery.
     let quic_port = match env::var("SEREIN_QUIC_LISTEN_ADDR")
         .ok()
         .and_then(|value| value.parse::<SocketAddr>().ok())
@@ -1104,6 +1195,7 @@ async fn issue_quic_call_ticket(State(state): State<AppState>, headers: HeaderMa
         {
             port
         }
+        _ if browser => 0,
         _ => {
             return api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1111,7 +1203,13 @@ async fn issue_quic_call_ticket(State(state): State<AppState>, headers: HeaderMa
             )
         }
     };
-    let ticket = match state.quic_call_tickets.issue(&context, Instant::now()) {
+    if browser && !state.webtransport.as_ref().is_some_and(|listener| {
+        headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(listener.origin.as_str())
+            && push_provider::unix_now() < listener.not_after
+    }) {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "browser calling is unavailable for this origin");
+    }
+    let ticket = match state.quic_call_tickets.issue(&context, Instant::now(), browser) {
         Ok(ticket) => ticket,
         Err(()) => {
             return api_error(
@@ -1126,30 +1224,38 @@ async fn issue_quic_call_ticket(State(state): State<AppState>, headers: HeaderMa
     // may move; trust may not — the companion still verifies the certificate against the origin's
     // host and the Serein identity pin the origin served.
     let relay_endpoint = call_relay_endpoint(&headers, quic_port);
-    let mut response = Json(match relay_endpoint {
-        Some(endpoint) => serde_json::json!({
+    // A malformed relay host is a configuration error, not something to paper over: a call
+    // pointed at the wrong host is worse than a call that refuses to start.
+    let payload = if browser {
+        serde_json::json!({
             "ticket": ticket,
             "expires_in_seconds": QUIC_CALL_TICKET_TTL.as_secs(),
-            "quic_port": endpoint.port(),
-            "quic_host": endpoint.host(),
-            // True when clients are sent somewhere other than the host they reached the API on,
-            // which is the tunnelled case. Reported so the UI can say so rather than leave the
-            // user guessing why their call is crossing a third-party relay.
-            "quic_relay_tunnelled": origin_host_of(&headers)
-                .map(|origin| endpoint.is_redirected_from(&origin))
-                .unwrap_or(false),
             "device_id": context.device_id,
-        }),
-        // A malformed relay host is a configuration error, not something to paper over: a call
-        // pointed at the wrong host is worse than a call that refuses to start.
-        None => {
-            return api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "call relay endpoint is misconfigured",
-            )
+        })
+    } else {
+        match relay_endpoint {
+            Some(endpoint) => serde_json::json!({
+                "ticket": ticket,
+                "expires_in_seconds": QUIC_CALL_TICKET_TTL.as_secs(),
+                "quic_port": endpoint.port(),
+                "quic_host": endpoint.host(),
+                // True when clients are sent somewhere other than the host they reached the API on,
+                // which is the tunnelled case. Reported so the UI can say so rather than leave the
+                // user guessing why their call is crossing a third-party relay.
+                "quic_relay_tunnelled": origin_host_of(&headers)
+                    .map(|origin| endpoint.is_redirected_from(&origin))
+                    .unwrap_or(false),
+                "device_id": context.device_id,
+            }),
+            None => {
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "call relay endpoint is misconfigured",
+                )
+            }
         }
-    })
-    .into_response();
+    };
+    let mut response = Json(payload).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1226,6 +1332,80 @@ async fn server_identity_document(State(state): State<AppState>) -> Response {
     };
     let certificate = URL_SAFE_NO_PAD.encode(identity.wire());
     ([(header::CACHE_CONTROL, "no-store"), (header::CONTENT_TYPE, "application/json")], Json(serde_json::json!({ "certificate": certificate, "server_id": Uuid::from_bytes(*identity.server_id()).to_string() }))).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebTransportBindingInput {
+    challenge: String,
+}
+
+/// The pinned Serein identity signs the exact browser WebTransport endpoint:
+/// origin, authority, path, `moqt-22`, TLS leaf SHA-256 and a short validity,
+/// over the browser's fresh challenge. A browser must verify this (with the pin
+/// it already holds) before it passes the hash to `serverCertificateHashes` or
+/// requests a call ticket. No ticket or account data is ever returned here.
+async fn webtransport_binding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<WebTransportBindingInput>,
+) -> Response {
+    let (Some(identity), Some(listener)) = (&state.server_identity, &state.webtransport) else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "browser call transport is not configured on this server",
+        );
+    };
+    // Bind the statement to the one origin the browser actually sent, and only
+    // when that origin is allowlisted. Never echo an arbitrary origin.
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .filter(|origin| *origin == listener.origin.as_str())
+        .map(str::to_owned)
+    else {
+        return api_error(StatusCode::FORBIDDEN, "an allowlisted HTTPS origin is required");
+    };
+    let Ok(challenge) = URL_SAFE_NO_PAD.decode(input.challenge.as_bytes()) else {
+        return api_error(StatusCode::BAD_REQUEST, "challenge must be canonical base64url");
+    };
+    if challenge.len() != 32 || URL_SAFE_NO_PAD.encode(&challenge) != input.challenge {
+        return api_error(StatusCode::BAD_REQUEST, "challenge must be 32 canonical bytes");
+    }
+    let binding = serein_core::server_identity::WebTransportBinding {
+        origin,
+        authority: listener.authority.clone(),
+        path: listener.path.clone(),
+        protocol: "moqt-22".to_owned(),
+        certificate_sha256: listener.certificate_sha256,
+        not_before: listener.not_before,
+        not_after: listener.not_after,
+    };
+    let Ok(signature) =
+        identity.sign_webtransport_binding(&binding, &challenge, push_provider::unix_now())
+    else {
+        // Expired or malformed configuration: rotate the certificate, never sign it.
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "browser call endpoint binding is outside its validity window",
+        );
+    };
+    (
+        [(header::CACHE_CONTROL, "no-store"), (header::CONTENT_TYPE, "application/json")],
+        Json(serde_json::json!({
+            "origin": binding.origin,
+            "url": format!("https://{}{}", binding.authority, binding.path),
+            "authority": binding.authority,
+            "path": binding.path,
+            "protocol": binding.protocol,
+            "certificate_sha256": URL_SAFE_NO_PAD.encode(binding.certificate_sha256),
+            "not_before": binding.not_before,
+            "not_after": binding.not_after,
+            "challenge": input.challenge,
+            "signature": URL_SAFE_NO_PAD.encode(signature),
+        })),
+    )
+        .into_response()
 }
 
 async fn server_identity_challenge(
@@ -1363,6 +1543,14 @@ async fn security_capabilities(State(state): State<AppState>) -> Json<Value> {
             "quic_media_transport": "source_implemented_unverified",
             "session_signaling": "source_implemented_unverified",
             "device_session_coordination": "source_implemented_unverified",
+            "webtransport_listener": state
+                .webtransport
+                .as_ref()
+                .map(|_| "listener_started_draft02_profile_browser_interop_unverified")
+                .unwrap_or("unavailable_not_configured"),
+            "webtransport_endpoint_binding": "signed_by_pinned_server_identity_challenge_bound_source_implemented_unverified",
+            "webtransport_browser_client": "source_implemented_requires_rebuilt_wasm_browser_interop_unverified",
+            "transport_keepalive": "authenticated_server_quic_ping_every_10s_idle_timeout_30s_ack_activity_refresh",
             "media_paths": "partial_client_specific_unverified",
             "mutual_media_readiness":
                 "mutual_signed_declare_and_proof_required_before_connected",
@@ -1378,6 +1566,10 @@ async fn security_capabilities(State(state): State<AppState>) -> Json<Value> {
                 "signed_control_kind_12_validated_at_every_hop_and_honoured_by_a_local_rekey",
             "video_media_transport":
                 "sealed_media_object_wiring_source_only_unverified",
+            "video_track_authorization":
+                "moqt_publish_and_subscribe_authorized_before_camera_or_video_object",
+            "video_answer_intent":
+                "capability_driven_browser_probe_downgrade_when_unsupported",
             "call_relay_runtime":
                 "reported_live_from_healthz_call_relay_not_inferred_from_configuration",
             "video_capture":
@@ -1548,10 +1740,6 @@ async fn initialize_schema(db: &PgPool) -> Result<(), sqlx::Error> {
         // Installations created before `webpush` existed carry the old, narrower CHECK. Widening
         // only ever adds a value, so this is safe to run on every start.
         "ALTER TABLE device_push_tokens DROP CONSTRAINT IF EXISTS device_push_tokens_platform_check, ADD CONSTRAINT device_push_tokens_platform_check CHECK(platform IN ('ios','android','webpush'))",
-        // SHA-256 of a nonce is all that is kept, so a database reader cannot replay a wake-up.
-        "CREATE TABLE IF NOT EXISTS call_ring_nonces (nonce_hash BYTEA PRIMARY KEY, device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE, call_id UUID NOT NULL, media_mode TEXT NOT NULL CHECK(media_mode IN ('audio','video')), created_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL DEFAULT now()+interval '120 seconds')",
-        "CREATE INDEX IF NOT EXISTS call_ring_nonces_device ON call_ring_nonces(device_id,expires_at)",
-        "CREATE INDEX IF NOT EXISTS call_ring_nonces_expiry ON call_ring_nonces(expires_at)",
         "ALTER TABLE message_receipts ADD COLUMN IF NOT EXISTS expired_at TIMESTAMPTZ NULL",
         "ALTER TABLE message_receipts DROP CONSTRAINT IF EXISTS message_receipts_terminal_state_check",
         "ALTER TABLE message_receipts ADD CONSTRAINT message_receipts_terminal_state_check CHECK(expired_at IS NULL OR delivered_at IS NULL)",
@@ -2656,107 +2844,45 @@ fn signed_call_wake_target(wire: &[u8]) -> Option<Uuid> {
     }
 }
 
-/// Decide and deliver wake-ups for a freshly created invitation.
-///
-/// Failure to wake a device is not a failure of the call: the invitation is already in
-/// that device's event queue, so a connected device still rings. That is why this runs
-/// after dispatch and why its errors are logged as a count, never surfaced to the caller
-/// as "the call failed".
-/// Record what each wake-up told the device so it can answer without a second guess.
-///
-/// The push payload carries only a nonce. The call id and media mode stay on the server until
-/// the device presents that nonce over its own authenticated session, so an intercepted payload
-/// still resolves to nothing. Rows live for the invitation window and are pruned afterwards.
-/// Record a claimable nonce for these devices.
-///
-/// This is deliberately not "record what was delivered": a wake-up that has not arrived yet may
-/// still arrive on a retry, and the moment it does the device must find something to claim. The
-/// nonce is single-use and expires with the invitation, so recording one early costs nothing —
-/// recording one late costs the user a ring with no answer behind it.
-async fn record_ring_nonces(state: &AppState, call_id: Uuid, wakeups: &[push_delivery::DeliveredWakeup]) {
-    if wakeups.is_empty() {
-        return;
-    }
-    let media_mode = match state.call_hub.call_media_mode(call_id) {
-        Ok(mode) => match mode {
-            MediaMode::Audio => "audio",
-            MediaMode::Video => "video",
-        },
-        Err(_) => return, // the call ended between planning and recording
-    };
-    let hashes: Vec<Vec<u8>> = wakeups
-        .iter()
-        .map(|wakeup| token_hash(&wakeup.nonce_b64).to_vec())
-        .collect();
-    let devices: Vec<Uuid> = wakeups.iter().map(|wakeup| wakeup.device_id).collect();
-    if sqlx::query(
-        "INSERT INTO call_ring_nonces(nonce_hash,device_id,call_id,media_mode) SELECT * FROM unnest($1::bytea[],$2::uuid[],$3::uuid[],$4::text[]) ON CONFLICT(nonce_hash) DO NOTHING",
-    )
-    .bind(&hashes)
-    .bind(&devices)
-    .bind(vec![call_id; devices.len()])
-    .bind(vec![media_mode.to_owned(); devices.len()])
-    .execute(&state.db)
-    .await
-    .is_err()
-    {
-        warn!(%call_id, "ring nonces could not be recorded; a woken device would have nothing to claim");
-    }
+/// Provider I/O is optional for the call: live devices already have a hub event.
+/// Never block the authenticated dispatcher on this I/O or persist its ring state.
+fn ring_new_invitation(state: &AppState, call_id: Uuid) {
+    static DELIVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Ok(slot) = DELIVERY_SLOTS.try_acquire() else { return; };
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let Ok(plan) = state.call_hub.begin_ringing(call_id) else { return; };
+        let report = push_delivery::deliver_plan(state.push_transport.as_ref(), &plan);
+        queue_transient_ring_failures(&state, call_id, &plan, &report);
+    });
 }
 
-fn ring_new_invitation(state: &AppState, call_id: Uuid) {
-    let plan = match state.call_hub.begin_ringing(call_id) {
-        Ok(plan) => plan,
-        Err(_) => {
-            warn!("push ringing could not be planned for a new invitation");
-            return;
-        }
-    };
-    let report = push_delivery::deliver_plan(state.push_transport.as_ref(), &plan);
-    if report.attempted > 0 || !report.suppressed.is_empty() {
-        info!(
-            provider = state.push_transport.provider(),
-            attempted = report.attempted,
-            delivered = report.delivered,
-            failed = report.failed,
-            suppressed = report.suppressed.len(),
-            "push ringing pass"
-        );
-    }
-    // A ringing pass that attempted wake-ups and delivered none is a real state: say so once
-    // per invitation instead of letting a silent zero look like success.
-    if report.attempted > 0 && !report.any_delivered() {
-        warn!(
-            provider = state.push_transport.provider(),
-            attempted = report.attempted,
-            "no wake-up was delivered; those devices only ring if they are connected"
-        );
-    }
-    // Queue the transient failures with the exact bytes that were planned, so a retry re-sends
-    // the same envelope and the same nonce and asks the hub nothing: the hub already counted
-    // this ring against the device's window, and a second decision would be a second ring.
-    queue_transient_ring_failures(state, call_id, &plan, &report);
-    // Recording is the second half of a delivery: a push that arrives but cannot be claimed is
-    // a phone ringing with nothing behind it. Every planned device gets its nonce recorded, not
-    // only the ones that were accepted, because a queued retry may still land. It runs off the
-    // dispatch path so a slow database never delays the call itself.
-    let planned: Vec<push_delivery::DeliveredWakeup> = plan
-        .iter()
-        .filter(|entry| entry.suppression().is_none())
-        .filter_map(|entry| {
-            entry.nonce_b64.as_ref().map(|nonce_b64| push_delivery::DeliveredWakeup {
-                device_id: entry.device_id,
-                nonce_b64: nonce_b64.clone(),
-            })
-        })
-        .collect();
-    if !planned.is_empty() {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let state = state.clone();
-            handle.spawn(async move {
-                record_ring_nonces(&state, call_id, &planned).await;
-            });
-        }
+async fn drive_ring_retries(state: AppState) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let worker = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let now = push_provider::unix_now();
+            let due = {
+                let mut queue = worker.push_retry.blocking_lock();
+                queue.expire(now);
+                queue.due(now)
+            };
+            for entry in due {
+                let still_pending = decode_ring_nonce(&entry.nonce_b64).is_some_and(|nonce| {
+                    worker.call_hub.claim_ring(entry.device_id, &nonce) == Ok(entry.call_id)
+                });
+                let outcome = if still_pending {
+                    worker.push_transport.deliver(entry.device_id, entry.platform, &entry.payload)
+                } else {
+                    Err(push_delivery::PushDeliveryError::Rejected)
+                };
+                worker.push_retry.blocking_lock().finish(&entry, outcome, push_provider::unix_now());
+            }
+        }).await;
     }
 }
 
@@ -3421,9 +3547,13 @@ async fn quic_auth_dispatch_loop(
                         let _ = commands.send(quic_server::QuicServerCommand::Close { connection_id: event.connection_id }).await;
                         continue;
                     };
-                    let ticket_context = state.quic_call_tickets.consume(&token, Instant::now());
+                    let ticket_context = state.quic_call_tickets.consume(&token, Instant::now(), event.ticket_only);
                     let authenticated = if let Some(context) = ticket_context {
                         session_is_active(&state.db, &context).await.then_some(context)
+                    } else if event.ticket_only {
+                        // Browser transports must never fall back to a reusable
+                        // login token if their one-use call ticket is invalid.
+                        None
                     } else {
                         match authenticate_session_token(&state.db, &token).await {
                             Ok(context) => context,
@@ -3534,6 +3664,89 @@ fn read_quic_pem_file(path: &str) -> Result<Zeroizing<Vec<u8>>, std::io::Error> 
     Ok(bytes)
 }
 type QuicListenerConfig = (SocketAddr, Arc<rustls::ServerConfig>);
+
+struct WebTransportListenerConfig {
+    listen: SocketAddr,
+    tls: Arc<rustls::ServerConfig>,
+    authority: String,
+    path: String,
+    origin: String,
+    certificate_sha256: [u8; 32],
+    not_before: u64,
+    not_after: u64,
+}
+
+/// Opt-in browser listener. All five variables are required together, the
+/// origin must be one of `ALLOWED_WEB_ORIGINS`, and the validity window is the
+/// operator's statement of the leaf certificate's lifetime (≤14 days, the
+/// browser `serverCertificateHashes` limit). Anything else refuses to start.
+fn webtransport_listener_config_from_env(
+    allowed_origins: &[String],
+) -> Result<Option<WebTransportListenerConfig>, Box<dyn std::error::Error>> {
+    let names = [
+        "SEREIN_WEBTRANSPORT_LISTEN_ADDR",
+        "SEREIN_WEBTRANSPORT_PUBLIC_AUTHORITY",
+        "SEREIN_WEBTRANSPORT_ORIGIN",
+        "SEREIN_WEBTRANSPORT_TLS_CERT_PEM",
+        "SEREIN_WEBTRANSPORT_TLS_KEY_PEM",
+        "SEREIN_WEBTRANSPORT_CERT_NOT_AFTER",
+    ];
+    let values = names.map(|name| env::var(name).ok().filter(|value| !value.trim().is_empty()));
+    if values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let [Some(listen), Some(authority), Some(origin), Some(cert), Some(key), Some(not_after)] = values
+    else {
+        return Err(std::io::Error::other(format!(
+            "{} must be configured together",
+            names.join(", ")
+        ))
+        .into());
+    };
+    let origin = normalize_web_origin(&origin).map_err(std::io::Error::other)?;
+    if !origin.starts_with("https://") || !allowed_origins.contains(&origin) {
+        return Err(std::io::Error::other(
+            "SEREIN_WEBTRANSPORT_ORIGIN must be an HTTPS origin listed in ALLOWED_WEB_ORIGINS",
+        )
+        .into());
+    }
+    let authority = authority.trim().to_ascii_lowercase();
+    // Browsers omit a default :443 from :authority, while the signed binding is exact.
+    if split_host_port(&authority).is_none_or(|(_, port)| port == 0 || port == 443) {
+        return Err(std::io::Error::other(
+            "SEREIN_WEBTRANSPORT_PUBLIC_AUTHORITY must be host:port with an explicit non-443 port",
+        )
+        .into());
+    }
+    let cert = read_quic_pem_file(&cert)?;
+    let key = read_quic_pem_file(&key)?;
+    let tls = quic_server::server_config_from_pem_with_alpn(&cert, &key, b"h3")
+        .map_err(std::io::Error::other)?;
+    let certificate_sha256 =
+        quic_server::leaf_certificate_sha256(&cert).map_err(std::io::Error::other)?;
+    let not_after: u64 = not_after.trim().parse()?;
+    let now = push_provider::unix_now();
+    let not_before = now.saturating_sub(60);
+    if not_after <= now
+        || not_after - not_before > serein_core::server_identity::MAX_WEBTRANSPORT_BINDING_SECONDS
+    {
+        return Err(std::io::Error::other(
+            "SEREIN_WEBTRANSPORT_CERT_NOT_AFTER must be in the future and at most 14 days away",
+        )
+        .into());
+    }
+    Ok(Some(WebTransportListenerConfig {
+        listen: listen.parse()?,
+        tls,
+        authority,
+        path: WEBTRANSPORT_CALL_PATH.to_owned(),
+        origin,
+        certificate_sha256,
+        not_before,
+        not_after,
+    }))
+}
+const WEBTRANSPORT_CALL_PATH: &str = "/serein/webtransport/v1";
 
 fn quic_listener_config_from_env(
 ) -> Result<Option<QuicListenerConfig>, Box<dyn std::error::Error>> {
@@ -4550,65 +4763,19 @@ async fn claim_ring(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let raw = match URL_SAFE_NO_PAD.decode(input.nonce.as_bytes()) {
-        Ok(raw) if raw.len() == 16 => raw,
-        _ => return api_error(StatusCode::BAD_REQUEST, "invalid ring nonce"),
+    let Some(nonce) = decode_ring_nonce(&input.nonce).filter(|nonce| *nonce != [0; 16]) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid ring nonce");
     };
-    let mut nonce = [0_u8; 16];
-    nonce.copy_from_slice(&raw);
-    // Two sources, in this order. The in-memory hub knows the nonce it minted for a device that
-    // is connected. A device that was *not* connected only has the nonce the provider delivered,
-    // which is recorded in `call_ring_nonces` at delivery time — a single use, so a captured
-    // payload cannot be replayed by whoever holds it.
-    let call_id = match state.call_hub.claim_ring(ctx.device_id, &nonce) {
-        Ok(call_id) => Some(call_id),
-        Err(call_hub::HubError::InvalidInput) => {
-            return api_error(StatusCode::BAD_REQUEST, "invalid ring nonce")
-        }
-        Err(_) => None,
+    let Ok(invitation) = state.call_hub.claim_ring_event(ctx.user_id, ctx.device_id, &nonce) else {
+        return api_error(StatusCode::NOT_FOUND, "no ringing invitation");
     };
-    let call_id = match call_id {
-        Some(call_id) => call_id,
-        None => match redeem_delivered_nonce(&state, ctx.device_id, &input.nonce).await {
-            Some(call_id) => call_id,
-            None => return api_error(StatusCode::NOT_FOUND, "no ringing invitation"),
-        },
-    };
-    match state.call_hub.call_media_mode(call_id) {
-        Ok(media_mode) => {
-            // Read before the record is dropped, and after the nonce proved the entitlement.
-            let invitation = state
-                .call_hub
-                .claimable_invitation(ctx.device_id, call_id)
-                .and_then(|event| serde_json::to_value(event).ok());
-            state.call_hub.forget_delivered_ring(ctx.device_id, call_id);
-            Json(ClaimRingResponse {
-                call_id,
-                media_mode,
-                invitation,
-            })
-            .into_response()
-        }
-        Err(_) => api_error(StatusCode::NOT_FOUND, "no ringing invitation"),
-    }
-}
-
-/// Burn a delivered nonce and return the call it was issued for.
-///
-/// The row is deleted in the same statement that reads it, so two devices racing the same
-/// payload cannot both ring, and one device cannot replay it later. The invitation must still
-/// be live: a nonce that outlived its call resolves to nothing.
-async fn redeem_delivered_nonce(state: &AppState, device_id: Uuid, nonce_b64: &str) -> Option<Uuid> {
-    let hash = token_hash(nonce_b64);
-    sqlx::query_scalar::<_, Uuid>(
-        "DELETE FROM call_ring_nonces WHERE nonce_hash=$1 AND device_id=$2 AND expires_at>now() RETURNING call_id",
-    )
-    .bind(hash.as_slice())
-    .bind(device_id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
+    let mut response = Json(ClaimRingResponse {
+        call_id: invitation.call_id,
+        media_mode: invitation.media_mode,
+        invitation,
+    }).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -10477,6 +10644,7 @@ mod tests {
             peer: "127.0.0.1:1234".parse().unwrap(),
             transport_ready: true,
             moqt_established: true,
+            ticket_only: false,
             authenticated_user_id: None,
             authenticated_device_id: None,
             moqt_events: vec![quic_moq::MoqtAdapterEvent::Session(
@@ -10721,26 +10889,28 @@ mod tests {
         };
         let store = QuicCallTicketStore::default();
         let now = Instant::now();
-        let ticket = store.issue(&context, now).unwrap();
+        let ticket = store.issue(&context, now, true).unwrap();
+        assert!(store.consume(&ticket, now, false).is_none());
         assert!(valid_session_token(&ticket));
         let stored = store.tickets.lock().unwrap();
         assert!(!stored.contains_key(ticket.as_bytes()));
         assert_eq!(stored.len(), 1);
         drop(stored);
         let accepted = store
-            .consume(&ticket, now)
+            .consume(&ticket, now, true)
             .expect("fresh ticket is accepted once");
         assert_eq!(accepted.user_id, context.user_id);
         assert_eq!(accepted.device_id, context.device_id);
         assert_eq!(accepted.session_hash, context.session_hash);
         assert!(
-            store.consume(&ticket, now).is_none(),
+            store.consume(&ticket, now, true).is_none(),
             "ticket replay is rejected"
         );
 
-        let expired = store.issue(&context, now).unwrap();
+        let expired = store.issue(&context, now, false).unwrap();
+        assert!(store.consume(&expired, now, true).is_none());
         assert!(store
-            .consume(&expired, now + QUIC_CALL_TICKET_TTL)
+            .consume(&expired, now + QUIC_CALL_TICKET_TTL, false)
             .is_none());
         assert_eq!(store.tickets.lock().unwrap().len(), 0);
     }
@@ -10816,20 +10986,17 @@ mod tests {
         let retry = include_str!("push_retry.rs");
         assert!(source.contains("mod push_retry;"));
         assert!(source.contains("push_ring_retry"));
-        assert!(source.contains("queue_transient_ring_failures(state, call_id, &plan, &report)"));
-        assert!(source.contains("queue.drive(transport, on_delivered).await"));
+        assert!(source.contains("queue_transient_ring_failures(&state, call_id, &plan, &report)"));
+        assert!(source.contains("tokio::spawn(drive_ring_retries(state.clone()))"));
         // Bounded: the last retry must land while the invitation is still claimable.
         assert!(retry.contains("pub const RETRY_DELAYS_SECS: &[u64] = &[1, 2, 4];"));
         assert!(retry.contains("pub const RING_FRESHNESS_SECS: u64 = 60;"));
         assert!(retry.contains("now.saturating_sub(entry.first_attempt_epoch_secs) < RING_FRESHNESS_SECS"));
         // Selective: a refusal is terminal, an unreachable provider is not.
         assert!(retry.contains("Err(PushDeliveryError::Rejected)") || retry.contains("not_retryable"));
-        // The recorded nonce now covers every planned device, so a retried ring is claimable.
-        assert!(source.contains("async fn record_ring_nonces"));
-        assert!(source.contains("a queued retry may still land"));
-        assert!(source.contains("ON CONFLICT(nonce_hash) DO NOTHING"));
-        // The claim burns the delivered nonce in the same statement that reads it.
-        assert!(source.contains("DELETE FROM call_ring_nonces WHERE nonce_hash=$1 AND device_id=$2 AND expires_at>now() RETURNING call_id"));
+        // Claim and retry both check the live hub; never persist invitation state.
+        assert!(source.contains(".claim_ring_event(ctx.user_id, ctx.device_id, &nonce)"));
+        assert!(source.contains(".claim_ring(entry.device_id, &nonce) == Ok(entry.call_id)"));
         // A revoked device is never rung, even though its endpoint row outlives the sign-out.
         assert!(source.contains("JOIN devices d ON d.id=t.device_id WHERE t.device_id=$1 AND d.revoked_at IS NULL"));
         // A dead token is forgotten; a transient failure is not.
@@ -10870,6 +11037,8 @@ mod tests {
         assert!(endpoint.contains("HeaderValue::from_static(\"no-store\")"));
         assert!(source
             .contains(".route(\"/api/v1/quic/session-ticket\", post(issue_quic_call_ticket))"));
+        assert!(endpoint.contains("issue(&context, Instant::now(), browser)"));
+        assert!(source.contains("consume(&token, Instant::now(), event.ticket_only)"));
     }
 
     #[test]
@@ -10903,6 +11072,11 @@ mod tests {
         );
         assert!(!quic_ticket_origin_allowed(&wrong_native_header, &allowed));
         assert!(!quic_ticket_origin_allowed(&HeaderMap::new(), &allowed));
+        let mut ios = HeaderMap::new();
+        ios.insert("x-serein-native-client", HeaderValue::from_static("ios-v1"));
+        assert!(quic_ticket_origin_allowed(&ios, &allowed));
+        ios.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(!quic_ticket_origin_allowed(&ios, &allowed));
     }
 
     #[test]
@@ -12270,9 +12444,15 @@ mod call_relay_status_tests {
     fn the_relay_report_advertises_no_fallback_transport() {
         let report = CallRelayStatus::enabled("0.0.0.0:9443".to_owned()).as_json();
         assert_eq!(report["protocol"], "quic_moqt_only");
-        assert_eq!(report["endpoint_requirement"], "native_companion_required");
+        assert_eq!(report["endpoint_requirement"], "native_quic_moqt_client");
+        assert_eq!(report["webtransport"], "unavailable_not_configured");
+        // Browser and native dispatcher IDs can never collide or be confused.
+        let browser = crate::quic_server::webtransport_dispatch_id(&[7; 8]);
+        assert!(crate::quic_server::is_webtransport_dispatch_id(&browser));
+        assert!(!crate::quic_server::is_webtransport_dispatch_id(&[7; 8]));
+        assert!(!crate::quic_server::is_webtransport_dispatch_id(&[0x57; 8]));
         let text = report.to_string().to_ascii_lowercase();
-        for forbidden in ["websocket", "webrtc", "webtransport", "http_relay"] {
+        for forbidden in ["websocket", "webrtc", "http_relay"] {
             assert!(
                 !text.contains(forbidden),
                 "the relay report must not imply a {forbidden} fallback"

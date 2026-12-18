@@ -155,10 +155,9 @@
     /**
      * Answer an invite, stating what this device can actually carry.
      *
-     * `video` is false on this build: the web client has no camera or video codec path,
-     * so it answers a video request as audio-only (intent 2) and the hub turns the call
-     * into an audio call. Answering "as requested" would keep a video label over an
-     * audio stream.
+     * Only a client that can run the negotiated video profile should answer a video
+     * invitation as requested. An audio-only answer sends intent 2 explicitly; this
+     * changes the call mode, not the QUIC/MOQT transport.
      */
     async function answerInvite(event, { video = false } = {}) {
       requireOpen();
@@ -179,6 +178,9 @@
     }
     /** Send one mutual media-readiness body (declare or proof) as a signed
      *  control envelope over the authenticated QUIC/MOQT session. */
+    async function sendRejoinProof(context) {
+      return send('rejoin_proof', context);
+    }
     async function sendMediaReadiness({ callId, membershipEpoch = 1, recipientDeviceId, body }) {
       requireOpen();
       if (!(body instanceof Uint8Array) || body.length < 3 || body.length > 200)
@@ -193,9 +195,20 @@
      */
     async function requestVideoKeyframe({ callId, membershipEpoch = 1, recipientDeviceId, profile = 1, reason = 1 }) {
       requireOpen();
-      if (!Number.isInteger(profile) || profile !== 1) throw new RangeError('Only the VP8 640x480@15 video profile is defined.');
-      if (![1, 2, 3, 4].includes(reason)) throw new RangeError('A keyframe reason must be 1 (first), 2 (after failure), 3 (refresh) or 4 (manual).');
-      return send('keyframe_request', { callId, membershipEpoch, recipientDeviceId, body: new Uint8Array([profile, reason]) });
+      if (![1, 2].includes(profile)) throw new RangeError('Unsupported video profile.');
+      // The video session reports a reason *name*; the wire carries the number.
+      const code = typeof reason === 'string'
+        ? ({ first_frame: 1, after_failure: 2, periodic_refresh: 3, manual: 4 })[reason]
+        : reason;
+      if (![1, 2, 3, 4].includes(code)) throw new RangeError('A keyframe reason must be 1 (first), 2 (after failure), 3 (refresh) or 4 (manual).');
+      const payload = new Uint8Array([profile, code]);
+      let body;
+      try {
+        // A keyframe demand is a phase-1 call-setup body; the hub and the peer decode the exact
+        // versioned bytes, so a bare two-byte payload would be refused at every hop.
+        body = await core.encodeCallSetupBody({ kind: 'keyframe_request', phase: 1, payload });
+        return await send('keyframe_request', { callId, membershipEpoch, recipientDeviceId, body });
+      } finally { payload.fill(0); body?.fill(0); }
     }
     async function sendSignedControlWire(wire) {
       requireOpen();
@@ -213,6 +226,7 @@
       leaveCall,
       sendSignedControlWire,
       sendMediaReadiness,
+      sendRejoinProof,
       requestVideoKeyframe,
       decodeHubEvent,
       close() { closed = true; localDevice.fill(0); },

@@ -31,8 +31,8 @@ test('call-media sessions are gated by the shared handshake and are not exposed 
   assert.doesNotMatch(webUi, /runCallMediaSelfTest|Test local encryption/);
   assert.doesNotMatch(androidUi, /showCallReadinessScreen|CALL PREVIEW|minimizedCallPreviewMode/);
   assert.match(androidUi, /audioCallButton\.setEnabled\(enabled\)/);
-  assert.match(androidUi, /videoCallButton\.setEnabled\(false\)/);
-  assert.match(androidUi, /Android video calling is unavailable until camera capture, encoder\/decoder, and video playback are implemented/);
+  assert.match(androidUi, /videoCallButton\.setEnabled\(enabled&&videoAvailable\)/);
+  assert.match(androidUi, /nativeVideoAvailable\(\)/);
   assert.match(androidUi, /callController\.startConfirmedAudio\(\)/);
   assert.match(androidUi, /Both endpoint key layers are confirmed/);
   assert.match(androidUi, /NOT CONNECTED/);
@@ -40,8 +40,8 @@ test('call-media sessions are gated by the shared handshake and are not exposed 
   assert.match(read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaSession.java'), /MediaCodec/);
   assert.match(read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaSession.java'), /decryptEncodedFrame/);
   assert.doesNotMatch(iosUi, /SereinCallReadinessView|CALL PREVIEW|minimizedCallPreview/);
-  assert.match(iosUi, /calls\.startCall\(mediaMode: 1\)/);
-  assert.match(iosUi, /Video calling unavailable[^\n]+\.disabled\(true\)/);
+  assert.match(iosUi, /calls\.openOutgoingPreview\(mediaMode: 1\)/);
+  assert.match(iosUi, /calls\.openOutgoingPreview\(mediaMode: 2\)/);
   assert.doesNotMatch(androidUi, /Running the local shared-core test|Test local encryption|createCallMedia\(/);
   assert.doesNotMatch(iosUi, /runLocalTest|Test local encryption|createCallMediaSession\(layer1Secret/);
   assert.doesNotMatch(androidJni, /nativeNewCallMedia|serein_core_call_media_new/);
@@ -96,8 +96,8 @@ test('browser media capture starts only after pinned endpoint confirmation and d
   const webUi = read('frontend/web/app.js') + read('frontend/web/index.html');
   const webCss = read('frontend/web/style.css');
   const webAudio = read('frontend/web/call-audio-session.js');
-  assert.match(readme, /Calling is in incremental implementation/);
-  assert.match(readme, /opt-in experimental browser audio path/);
+  assert.match(readme, /Calling:\*\* Under active development/);
+  assert.match(readme, /Web calls are intentionally unavailable/);
   assert.match(androidManifest, /android\.permission\.RECORD_AUDIO/);
   // The camera is a video-call requirement declared without being required at install time;
   // an audio call never requests it (see call-permissions.test.cjs for the full table).
@@ -108,7 +108,7 @@ test('browser media capture starts only after pinned endpoint confirmation and d
   // iOS captures call audio only, so it declares the microphone purpose and the
   // audio background mode, exactly like Android declares RECORD_AUDIO.
   assert.match(iosProject, /INFOPLIST_KEY_NSMicrophoneUsageDescription/);
-  assert.match(iosProject, /INFOPLIST_KEY_UIBackgroundModes = audio/);
+  assert.match(iosProject, /INFOPLIST_KEY_UIBackgroundModes = "audio voip"/);
   assert.match(webUi, /id="profileAudio"[^>]*aria-label="Audio call"/);
   assert.match(webUi, /id="profileVideo"[^>]*aria-label="Video call"/);
   assert.match(webUi, /id="callReadinessDialog"/);
@@ -120,7 +120,7 @@ test('browser media capture starts only after pinned endpoint confirmation and d
   // The call surface is a stage with a docked control row, not a preview card.
   assert.match(webUi, /class="call-stage-dock"/);
   assert.match(webUi, /id="callPreviewEnd" class="call-stage-end"/);
-  assert.match(webUi, /Browser audio is opt-in and gated by the shared call lifecycle/);
+  assert.match(webUi, /Calls use authenticated WebTransport over QUIC\/MOQT/);
   assert.match(webUi, /Enable encrypted audio/);
   assert.match(webAudio, /getUserMedia\(\{ audio: \{ channelCount: 1, sampleRate: 48000 \}, video: false \}\)/);
   assert.match(webAudio, /handshake\.mediaReady/);
@@ -224,8 +224,10 @@ test('WASM two-party handshake verifies transcript signatures, confirms both lay
   };
   const tamperedSignature = initiatorSignature.slice();
   tamperedSignature[tamperedSignature.length - 1] ^= 1;
-  assert.throws(() => initiator.establish({ transcript, role: 0, localDeviceId: initiatorId,
-    ...signatureSet, initiatorSignatureDer: tamperedSignature }), /signed call transcript/i);
+  assert.throws(() => initiator.establish({
+    transcript, role: 0, localDeviceId: initiatorId,
+    ...signatureSet, initiatorSignatureDer: tamperedSignature
+  }), /signed call transcript/i);
   tamperedSignature.fill(0);
   assert.throws(() => initiator.establish({ transcript, role: 0, localDeviceId: responderId, ...signatureSet }), /signed call transcript/i);
   const initiatorState = initiator.establish({ transcript, role: 0, localDeviceId: initiatorId, ...signatureSet });
@@ -273,7 +275,8 @@ test('WASM signed call-control API signs canonical bytes and enforces exact cont
   const coordinatorScript = read('frontend/web/call-handshake-coordinator.js');
   const wasm = fs.readFileSync(path.join(root, 'frontend/web/serein_core.wasm'));
   const { webcrypto } = require('node:crypto');
-  const sandbox = { window: {}, crypto: webcrypto,
+  const sandbox = {
+    window: {}, crypto: webcrypto,
     document: { currentScript: { src: 'https://serein.test/core-bridge.js' } },
     location: { href: 'https://serein.test/core-bridge.js', origin: 'https://serein.test' },
     fetch: async () => ({ ok: true, arrayBuffer: async () => wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength) }),
@@ -297,8 +300,10 @@ test('WASM signed call-control API signs canonical bytes and enforces exact cont
   assert.deepEqual(Array.from(decodedSetupBody.payload), Array.from(publicShares));
   await assert.rejects(core.encodeCallSetupBody({ kind: 'key_share', phase: 9, payload: publicShares }), /encoding failed/i);
   const signer = await device.generateSigningKeyPair(), publicKey = device.signingPublicKeySec1(signer.publicJwk);
-  const context = { kind: 'key_share', callId, membershipEpoch: 9, senderDeviceId: sender,
-    recipientDeviceId: recipient, nonce, body };
+  const context = {
+    kind: 'key_share', callId, membershipEpoch: 9, senderDeviceId: sender,
+    recipientDeviceId: recipient, nonce, body
+  };
   const signingBytes = await core.callControlSigningBytes(context);
   const signatureDer = await device.signCallHandshakeTranscript(signer.privateKey, signingBytes);
   const wire = await core.encodeSignedCallControl({ ...context, signatureDer });
@@ -322,21 +327,26 @@ test('WASM signed call-control API signs canonical bytes and enforces exact cont
   const recipientText = '33333333-3333-4333-8333-333333333333';
   const userText = '44444444-4444-4444-8444-444444444444';
   const uuidArray = value => Uint8Array.from(value.replaceAll('-', '').match(/../g), pair => Number.parseInt(pair, 16));
-  const routedContext = { kind: 'key_share', callId: uuidArray(callText), membershipEpoch: 9,
-    senderDeviceId: uuidArray(senderText), recipientDeviceId: uuidArray(recipientText), nonce: random(32), body };
+  const routedContext = {
+    kind: 'key_share', callId: uuidArray(callText), membershipEpoch: 9,
+    senderDeviceId: uuidArray(senderText), recipientDeviceId: uuidArray(recipientText), nonce: random(32), body
+  };
   const routedSignature = await device.signCallHandshakeTranscript(signer.privateKey,
     await core.callControlSigningBytes(routedContext));
   const routedWire = await core.encodeSignedCallControl({ ...routedContext, signatureDer: routedSignature });
   const delivered = [];
-  const consumer = sandbox.SereinCallControlConsumer.create({ core, localDeviceId: recipientText,
+  const consumer = sandbox.SereinCallControlConsumer.create({
+    core, localDeviceId: recipientText,
     resolvePinnedDevice: async (userId, deviceId) => userId === userText && deviceId === senderText ? ({
       userId, deviceId, signingPublicSec1: publicKey, signingFingerprint: fingerprint, trust: 'pinned',
     }) : null,
     onControl: message => delivered.push(message),
   });
-  const routedEvent = { kind: 'control', call_id: callText, membership_epoch: 9,
+  const routedEvent = {
+    kind: 'control', call_id: callText, membership_epoch: 9,
     sender_user_id: userText, sender_device_id: senderText,
-    control_payload_b64: device.encodeBase64Url(routedWire) };
+    control_payload_b64: device.encodeBase64Url(routedWire)
+  };
   assert.equal(await consumer.consume(routedEvent), true);
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].phase, 1);
@@ -349,7 +359,8 @@ test('WASM signed call-control API signs canonical bytes and enforces exact cont
 test('two Web endpoints complete routed signed setup, confirm both layers, and create usable test media sessions', async () => {
   const { webcrypto } = require('node:crypto');
   const wasm = fs.readFileSync(path.join(root, 'frontend/web/serein_core.wasm'));
-  const sandbox = { window: {}, crypto: webcrypto,
+  const sandbox = {
+    window: {}, crypto: webcrypto,
     document: { currentScript: { src: 'https://serein.test/core-bridge.js' } },
     location: { href: 'https://serein.test/core-bridge.js', origin: 'https://serein.test' },
     fetch: async () => ({ ok: true, arrayBuffer: async () => wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength) }),
@@ -374,30 +385,42 @@ test('two Web endpoints complete routed signed setup, confirm both layers, and c
   const pinB = new Uint8Array(await webcrypto.subtle.digest('SHA-256', secB));
   const relayNonce = webcrypto.getRandomValues(new Uint8Array(32));
   const outA = [], outB = [], sentWires = [];
-  const a = sandbox.SereinCallHandshakeCoordinator.create({ core, deviceCrypto: device,
+  const a = sandbox.SereinCallHandshakeCoordinator.create({
+    core, deviceCrypto: device,
     callId, membershipEpoch: 1, relayNonce, mediaMode: 1, mediaProfile: 2, initiator: true,
+    localPlatform: 1, peerPlatform: 3,
     localDeviceId: deviceA, peerDeviceId: deviceB, localSigningKeyPair: keyA,
     peerSigningPublicJwk: keyB.publicJwk, sendControl: wire => { outA.push(wire.slice()); sentWires.push(wire); },
   });
-  const b = sandbox.SereinCallHandshakeCoordinator.create({ core, deviceCrypto: device,
+  const b = sandbox.SereinCallHandshakeCoordinator.create({
+    core, deviceCrypto: device,
     callId, membershipEpoch: 1, relayNonce, mediaMode: 1, mediaProfile: 2, initiator: false,
+    localPlatform: 3, peerPlatform: 1,
     localDeviceId: deviceB, peerDeviceId: deviceA, localSigningKeyPair: keyB,
     peerSigningPublicJwk: keyA.publicJwk, sendControl: wire => { outB.push(wire.slice()); sentWires.push(wire); },
   });
   const inboxA = [], inboxB = [];
-  const consumerA = sandbox.SereinCallControlConsumer.create({ core, localDeviceId: deviceA,
-    resolvePinnedDevice: async (user, id) => user === userB && id === deviceB ? ({ userId: userB, deviceId: deviceB,
-      signingPublicSec1: secB, signingFingerprint: pinB, trust: 'pinned' }) : null,
+  const consumerA = sandbox.SereinCallControlConsumer.create({
+    core, localDeviceId: deviceA,
+    resolvePinnedDevice: async (user, id) => user === userB && id === deviceB ? ({
+      userId: userB, deviceId: deviceB,
+      signingPublicSec1: secB, signingFingerprint: pinB, trust: 'pinned'
+    }) : null,
     onControl: message => inboxA.push(message),
   });
-  const consumerB = sandbox.SereinCallControlConsumer.create({ core, localDeviceId: deviceB,
-    resolvePinnedDevice: async (user, id) => user === userA && id === deviceA ? ({ userId: userA, deviceId: deviceA,
-      signingPublicSec1: secA, signingFingerprint: pinA, trust: 'pinned' }) : null,
+  const consumerB = sandbox.SereinCallControlConsumer.create({
+    core, localDeviceId: deviceB,
+    resolvePinnedDevice: async (user, id) => user === userA && id === deviceA ? ({
+      userId: userA, deviceId: deviceA,
+      signingPublicSec1: secA, signingFingerprint: pinA, trust: 'pinned'
+    }) : null,
     onControl: message => inboxB.push(message),
   });
-  const event = (wire, fromA) => ({ kind: 'control', call_id: callId, membership_epoch: 1,
+  const event = (wire, fromA) => ({
+    kind: 'control', call_id: callId, membership_epoch: 1,
     sender_user_id: fromA ? userA : userB, sender_device_id: fromA ? deviceA : deviceB,
-    control_payload_b64: device.encodeBase64Url(wire) });
+    control_payload_b64: device.encodeBase64Url(wire)
+  });
   try {
     const shareA = await a.begin(), shareB = await b.begin();
     await consumerB.consume(event(shareA, true));
@@ -428,6 +451,73 @@ test('two Web endpoints complete routed signed setup, confirm both layers, and c
     for (const message of [...outA, ...outB, ...sentWires]) message.fill(0);
     pinA.fill(0); pinB.fill(0); secA.fill(0); secB.fill(0); relayNonce.fill(0);
   }
+});
+
+test('signed public shares carry video capabilities and the packed pair profile is checked', async () => {
+  const { webcrypto } = require('node:crypto');
+  const wasm = fs.readFileSync(path.join(root, 'frontend/web/serein_core.wasm'));
+  const sandbox = {
+    window: {}, crypto: webcrypto,
+    document: { currentScript: { src: 'https://serein.test/core-bridge.js' } },
+    location: { href: 'https://serein.test/core-bridge.js', origin: 'https://serein.test' },
+    fetch: async () => ({ ok: true, arrayBuffer: async () => wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength) }),
+    WebAssembly, Uint8Array, DataView, ArrayBuffer, TextEncoder, TextDecoder, URL,
+    atob: value => Buffer.from(value, 'base64').toString('binary'),
+    btoa: value => Buffer.from(value, 'binary').toString('base64'), console,
+  };
+  vm.runInNewContext(read('frontend/web/device-crypto.js'), sandbox, { filename: 'device-crypto.js' });
+  vm.runInNewContext(read('frontend/web/core-bridge.js'), sandbox, { filename: 'core-bridge.js' });
+  vm.runInNewContext(read('frontend/web/call-handshake-coordinator.js'), sandbox, { filename: 'call-handshake-coordinator.js' });
+  const core = sandbox.window.SereinCore, device = sandbox.window.SereinDeviceCrypto;
+  assert.equal(await core.ready, true);
+  assert.deepEqual({
+    ...(await core.callMediaProfiles({
+      localPlatform: 1, peerPlatform: 1,
+      localVideoCapabilities: 1, peerVideoCapabilities: 1
+    }))
+  }, { packed: 0x0101, audio: 1, video: 1 });
+  assert.deepEqual({
+    ...(await core.callMediaProfiles({
+      localPlatform: 1, peerPlatform: 3,
+      localVideoCapabilities: 1, peerVideoCapabilities: 0
+    }))
+  }, { packed: 2, audio: 2, video: 0 });
+  const ephemeral = await core.createCallEphemeralKeys();
+  try {
+    const body = await core.encodeCallPublicShares(ephemeral, 1);
+    const decoded = await core.decodeCallSetupBody({ kind: 'key_share', body });
+    assert.equal(decoded.payload.length, 65);
+    assert.equal(decoded.payload[64], 1);
+    for (const mask of [0, 4]) {
+      const invalid = decoded.payload.slice(); invalid[64] = mask;
+      await assert.rejects(core.encodeCallSetupBody({ kind: 'key_share', phase: 1, payload: invalid }), /known capability byte/i);
+      const malformedBody = body.slice(); malformedBody[malformedBody.length - 1] = mask;
+      await assert.rejects(core.decodeCallSetupBody({ kind: 'key_share', body: malformedBody }), /decoding failed/i);
+    }
+  } finally { ephemeral.close?.(); }
+
+  const keyA = await device.generateSigningKeyPair(), keyB = await device.generateSigningKeyPair();
+  const coordinator = sandbox.SereinCallHandshakeCoordinator.create({
+    core, deviceCrypto: device,
+    callId: '123e4567-e89b-42d3-a456-426614174020', membershipEpoch: 1,
+    relayNonce: webcrypto.getRandomValues(new Uint8Array(32)), mediaMode: 2, mediaProfile: 0x0101,
+    localVideoCapabilities: 1, localPlatform: 1, peerPlatform: 1, initiator: true,
+    localDeviceId: '123e4567-e89b-42d3-a456-426614174021', peerDeviceId: '123e4567-e89b-42d3-a456-426614174022',
+    localSigningKeyPair: keyA, peerSigningPublicJwk: keyB.publicJwk, sendControl: async () => { },
+  });
+  const peerShares = new Uint8Array(64).fill(0x31); peerShares.fill(0x72, 32);
+  try {
+    await coordinator.begin();
+    const accepted = await coordinator.accept({
+      callId: '123e4567-e89b-42d3-a456-426614174020', membershipEpoch: 1,
+      senderDeviceId: '123e4567-e89b-42d3-a456-426614174022', recipientDeviceId: '123e4567-e89b-42d3-a456-426614174021',
+      kind: 'key_share', phase: 1, payload: peerShares
+    });
+    assert.ok(accepted.outboundControl, 'the peer can sign an audio-only response');
+    assert.equal(coordinator.videoProfile, 0);
+    assert.equal(coordinator.audioProfile, 1);
+    assert.throws(() => coordinator.mediaSession(0, 2), /gated|not negotiated/i);
+  } finally { coordinator.close(); }
 });
 
 test('Android JNI and iOS Swift expose the same handshake-gated opaque media path without raw call-key constructors', () => {
@@ -485,22 +575,22 @@ test('Android routes confirmed audio through its single QUIC/MOQT poll pump whil
   assert.doesNotMatch(android, /CALL PREVIEW|showCallReadinessScreen|minimizedCallPreviewMode|Return to preview/);
   assert.match(android, /SereinAndroidCallController/);
   assert.match(android, /callController\.createOneToOne\(mode\)/);
-  assert.match(android, /callController\.answerInvite\(invite\)/);
+  assert.match(android, /callController\.answerInvite\(invite,video\)/);
   assert.match(android, /callController\.declineInvite\(invite\)/);
   const callControl = read('apps/android/app/src/main/java/io/serein/chat/SereinCallSessionControl.java');
   const callController = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallController.java');
   assert.match(callControl, /transport\.sendCallControl\(wire\)/);
   assert.match(callControl, /decodeHubEvent/);
   assert.match(callController, /SereinCallNativeTransport\.connect/);
-  assert.match(callController, /current\.poll\(mediaController == null \? 250 : 10\)/);
+  assert.match(callController, /current\.poll\(10\)/);
   assert.match(callController, /audio\.handleTransportEvent\(raw\)/);
   assert.match(callController, /startConfirmedAudio\(\)/);
   assert.match(android, /requestPermissions\(new String\[\]\{android\.Manifest\.permission\.RECORD_AUDIO\}/);
-  assert.match(android, /Android video capture\/playback is not implemented/);
+  assert.match(android, /nativeVideoAvailable/, 'Android video must be gated by the verified profile');
   assert.match(android, /NOT CONNECTED/);
   assert.doesNotMatch(ios, /CALL PREVIEW|SereinCallReadinessView|SereinCallMode|minimizedCallPreview|Audio preview|Video preview/);
-  assert.match(ios, /calls\.startCall\(mediaMode: 1\)/);
-  assert.match(ios, /Video calling unavailable[^\n]+\.disabled\(true\)/);
+  assert.match(ios, /calls\.openOutgoingPreview\(mediaMode: 1\)/);
+  assert.match(ios, /calls\.openOutgoingPreview\(mediaMode: 2\)/);
   assert.doesNotMatch(android + ios, /Call connected|Connected · 00:/);
 });
 
@@ -510,7 +600,9 @@ test('iOS QUIC connection controller owns one bounded event pump but never claim
   const project = fs.readFileSync(path.join(root, 'apps/ios/SereinChat.xcodeproj/project.pbxproj'), 'utf8');
   assert.match(controller, /api\.quicCallClientConfig\(\)/);
   assert.match(controller, /Task\.detached\(priority: \.userInitiated\)/);
-  assert.match(controller, /poll\(timeoutMilliseconds: 250\)/);
+  assert.match(controller, /poll\(timeoutMilliseconds: 10\)/);
+  assert.match(controller, /guard transport === source, state == \.transportReady/);
+  assert.match(controller, /pollFailed\("The call event batch exceeded the safe limit\.", from: source\)/);
   assert.match(controller, /boundedEventBatch\.count <= 128 \* 1024/);
   assert.match(controller, /state == \.transportReady/);
   assert.doesNotMatch(controller, /\.connected|mediaReady\s*=\s*true|call_connected\s*=\s*true/);
@@ -532,7 +624,7 @@ test('iOS has a registered bounded signed call-session control adapter, but it c
   assert.match(session, /struct SereinCallHubEvent/);
   assert.match(session, /static let knownKinds: Set<String> = \[/);
   assert.match(session, /func sendSetupControl\(_ wire: Data\)/);
-  assert.match(session, /func answerInvite\(_ event: SereinCallHubEvent\)/);
+  assert.match(session, /func answerInvite\(_ event: SereinCallHubEvent,\s*acceptVideo: Bool = false\) throws/);
   assert.match(session, /func answerInvite/);
   assert.match(session, /func declineInvite/);
   assert.match(session, /func endCall/);
@@ -558,8 +650,10 @@ test('iOS call coordinator drives the signed lifecycle and only reports Connecte
   assert.match(coordinator, /confirmLayer1\(\)/);
   assert.match(coordinator, /confirmLayer2\(\)/);
   assert.match(coordinator, /SereinCallAudioMedia\(/);
-  assert.match(read('apps/ios/SereinChat/SereinCallAudioMedia.swift'),
-    /guard sentAny, receivedAny, publishReady, subscribeReady else \{ return \}/);
+  const iosAudio = read('apps/ios/SereinChat/SereinCallAudioMedia.swift');
+  assert.match(iosAudio, /guard sentAny, receivedAny, publishReady, subscribeReady, !readinessReported, !closed else \{ return \}/);
+  assert.match(iosAudio, /guard started, !closed, publishReady, subscribeReady, !engineStarted else \{ return \}/);
+  assert.match(iosAudio, /readinessReported = true/);
   assert.match(coordinator, /guard lifecycle\.mutualMediaReady else/);
   assert.match(coordinator, /try lifecycle\.mediaReady\(\)/);
   assert.doesNotMatch(coordinator, /try\? lifecycle\?\.mediaReady\(\)/);
@@ -579,7 +673,7 @@ test('iOS resolvePinnedCallDevice only returns locally pinned peer signers', () 
   assert.match(engine, /var callEligiblePeerDeviceIDs/);
 });
 
-test('iOS QUIC call configuration is bound to the pinned HTTPS identity and a short-lived device ticket', () => { 
+test('iOS QUIC call configuration is bound to the pinned HTTPS identity and a short-lived device ticket', () => {
   const api = read('apps/ios/SereinChat/SereinAPI.swift');
   assert.match(api, /func quicCallClientConfig\(\) async throws -> Data/);
   assert.match(api, /request\("\/api\/v1\/quic\/session-ticket", method: "POST"/);
@@ -591,7 +685,7 @@ test('iOS QUIC call configuration is bound to the pinned HTTPS identity and a sh
   assert.match(api, /verifyServerIdentityProof\(certificate: certificate, challenge: challenge, signature: signature\)/);
   assert.match(api, /initial_destination_cid_b64/);
   assert.match(api, /session_token/);
-  assert.match(read('apps/ios/SereinChat/SereinProductView.swift'), /calls\.startCall\(mediaMode: 1\)/);
+  assert.match(read('apps/ios/SereinChat/SereinProductView.swift'), /calls\.openOutgoingPreview\(mediaMode:\s*1\)/);
 });
 
 test('Android audio lifecycle is permission-gated, bounded, and reports connected only after bidirectional playback', () => {
@@ -610,7 +704,7 @@ test('Android audio lifecycle is permission-gated, bounded, and reports connecte
   assert.match(controller, /callLifecycle\.mediaReady\(\)/);
   assert.match(controller, /handshake\.localOutboundMediaSession\(1\)/);
   assert.match(controller, /handshake\.localInboundMediaSession\(1\)/);
-  assert.match(controller, /mediaController == null \? 250 : 10/);
+  assert.match(controller, /current\.poll\(10\)/);
   assert.match(controller, /audio\.handleTransportEvent\(raw\)/);
   assert.match(controller, /callLifecycle\.mediaReady\(\)/);
   assert.match(media, /SAMPLE_RATE = 48_000/);

@@ -62,12 +62,12 @@ test('web session restore exposes connection failure and retry rather than silen
   const iosProduct = fs.readFileSync(path.resolve(root, '../../apps/ios/SereinChat/SereinProductView.swift'), 'utf8');
   assert.match(html, /id="restoreSessionRetry"/);
   assert.match(html, /id="sessionCurtain" class="session-curtain hidden"[^>]*aria-hidden="true"/);
-  assert.match(app, /state\.sessionRestoreInProgress=true;sessionCurtain\.show\(\)/);
+  assert.match(app, /state\.sessionRestoreInProgress\s*=\s*true;\s*sessionCurtain\.show\(\)/);
   assert.match(html, /Sign in to Serein/);
-  assert.match(app, /if\(!hasSavedSessionHint\(\)\)[\s\S]*?return;/);
+  assert.match(app, /if\s*\(!hasSavedSessionHint\(\)\)\s*\{[^}]*\breturn;/);
   assert.match(app, /rememberSavedSession\(\)/);
-  assert.match(app, /if\(error\?\.status===401\)\{forgetSavedSession\(\)/);
-  assert.match(app, /SereinSessionRestore\.fetchAccount\(\(\)=>api\('\/api\/v1\/me',\{cache:'no-store'\}\)/);
+  assert.match(app, /if\s*\(error\?\.status\s*===\s*401\)\s*\{\s*forgetSavedSession\(\)/);
+  assert.match(app, /SereinSessionRestore\.fetchAccount\(\(\)\s*=>\s*api\('\/api\/v1\/me',\s*\{\s*cache:\s*'no-store'\s*\}\)/);
   assert.match(app, /Your session has not been cleared/);
   assert.match(androidApi, /boolean hasSavedSession\(\)[\s\S]*?sessionVault\.load/);
   assert.match(androidMain, /if\(!api\.hasSavedSession\(\)\)return;[\s\S]*?restoreSavedSession\(0\)/);

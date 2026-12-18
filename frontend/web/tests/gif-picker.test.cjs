@@ -119,8 +119,8 @@ test('opening the GIF tab discovers categories, shows featured GIFs, and dispatc
 
 test('the selected provider GIF reaches the normal encrypted attachment uploader', () => {
   assert.match(app, /window\.addEventListener\('serein:gif-selected',[\s\S]*?sendComposerFile\(event\.detail\.file\)/);
-  assert.match(app, /function sendComposerFile\(file\)\{return stageComposerAttachment\(file\);\}/);
-  assert.match(app, /if\(!retry&&!attachment&&state\.pendingAttachment\)[\s\S]*?await encryptAndUploadAttachment\(file\)/);
+  assert.match(app, /function sendComposerFile\(file\)\s*\{\s*return stageComposerAttachment\(file\);\s*\}/);
+  assert.match(app, /if\s*\(!retry\s*&&\s*!attachment\s*&&\s*state\.pendingAttachment\)[\s\S]*?await encryptAndUploadAttachment\(file\)/);
 });
 
 test('typing searches dynamically after debounce; Enter and Search click use the same API route', async () => {

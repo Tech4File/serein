@@ -17,10 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const SEREIN_AUTHENTICATED_CONTROL_TYPE: u64 = 0x3f00;
-pub const SEREIN_CALL_CONTROL_MOQT_TYPE: u64 = 0x3f01;
-pub const SEREIN_CALL_EVENT_MOQT_TYPE: u64 = 0x3f02;
-pub const SEREIN_AUTH_ACCEPTED_MAGIC: &[u8; 5] = b"SRNQ\x01";
+pub use serein_core::web_call::{AUTH_ACK as SEREIN_AUTHENTICATED_CONTROL_TYPE,
+    AUTH_MAGIC as SEREIN_AUTH_ACCEPTED_MAGIC, CALL_CONTROL as SEREIN_CALL_CONTROL_MOQT_TYPE,
+    CALL_EVENT as SEREIN_CALL_EVENT_MOQT_TYPE};
 const MAX_UDP_DATAGRAM_BYTES: usize = 65_527;
 const MAX_POLL_SLICE: Duration = Duration::from_millis(25);
 const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);

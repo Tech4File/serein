@@ -126,7 +126,7 @@ test('every route-prefix a client builds has at least one real route under it', 
 test('the claim response is read the same way by all three clients', () => {
   // The server sends call_id and media_mode always, and invitation when there is one.
   // The doc comment between `media_mode` and `invitation` is long on purpose; allow for it.
-  assert.match(server, /struct ClaimRingResponse \{[\s\S]{0,400}call_id: Uuid,[\s\S]{0,200}media_mode: MediaMode,[\s\S]{0,900}invitation: Option<serde_json::Value>/);
+  assert.match(server, /struct ClaimRingResponse\s*\{\s*call_id: Uuid,\s*media_mode: MediaMode,\s*invitation: call_hub::CallEvent,\s*\}/);
   const web = read('frontend', 'web', 'web-push.js');
   const android = read('apps', 'android', 'app', 'src', 'main', 'java', 'io', 'serein', 'chat', 'SereinRingClaim.java');
   const ios = read('apps', 'ios', 'SereinChat', 'SereinAPI.swift');

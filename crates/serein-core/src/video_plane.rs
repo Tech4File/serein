@@ -26,6 +26,10 @@
 pub const VIDEO_FRAME_VERSION: u8 = 1;
 /// Header length in bytes: version, profile, flags.
 pub const VIDEO_FRAME_HEADER_BYTES: usize = 3;
+/// Maximum bounded H.264 AVCC access unit, including four-byte NAL lengths.
+pub const MAX_H264_ACCESS_UNIT_BYTES: usize = 64 * 1024;
+/// Maximum number of NAL units accepted in one access unit.
+pub const MAX_H264_NAL_UNITS: usize = 256;
 /// Largest payload a single frame may carry (the media object limit is the real cap;
 /// this keeps video frames well inside it so one frame can never starve control).
 pub const MAX_VIDEO_FRAME_BYTES: usize = 96 * 1024;
@@ -36,34 +40,38 @@ pub const VIDEO_FLAG_KEYFRAME: u8 = 1;
 /// quickly.
 pub const MAX_DELTA_RUN: u32 = 120;
 
-/// Codec-independent video profiles. The number is what goes on the wire; the
-/// geometry is what both ends must already have agreed to carry.
+/// Codec profiles are negotiated per authenticated endpoint pair and appear in
+/// encrypted video frame headers. These IDs are deliberately protocol-specific.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum VideoProfile {
-    /// VP8 640x480 at 15 fps. The first profile any client is expected to carry.
+    /// VP8 640x480 at 15 fps; retained for Web-to-Web calls.
     Vp8_640x480_15 = 1,
+    /// H.264 constrained baseline, AVCC, 640x480 at 15 fps; native cross-platform profile.
+    H264ConstrainedBaselineAvcc_640x480_15 = 2,
 }
 
 impl VideoProfile {
     pub fn from_wire(value: u8) -> Option<Self> {
         match value {
             x if x == Self::Vp8_640x480_15 as u8 => Some(Self::Vp8_640x480_15),
+            x if x == Self::H264ConstrainedBaselineAvcc_640x480_15 as u8 => Some(Self::H264ConstrainedBaselineAvcc_640x480_15),
             _ => None,
         }
     }
     pub fn width(self) -> u16 {
         match self {
-            Self::Vp8_640x480_15 => 640,
+            Self::Vp8_640x480_15 | Self::H264ConstrainedBaselineAvcc_640x480_15 => 640,
         }
     }
     pub fn height(self) -> u16 {
         match self {
-            Self::Vp8_640x480_15 => 480,
+            Self::Vp8_640x480_15 | Self::H264ConstrainedBaselineAvcc_640x480_15 => 480,
         }
     }
     pub fn frames_per_second(self) -> u8 {
         match self {
-            Self::Vp8_640x480_15 => 15,
+            Self::Vp8_640x480_15 | Self::H264ConstrainedBaselineAvcc_640x480_15 => 15,
         }
     }
     /// Sanity bound for a keyframe of this profile. A keyframe this large is a bug in
@@ -71,6 +79,7 @@ impl VideoProfile {
     pub fn peak_keyframe_bytes(self) -> usize {
         match self {
             Self::Vp8_640x480_15 => 64 * 1024,
+            Self::H264ConstrainedBaselineAvcc_640x480_15 => MAX_H264_ACCESS_UNIT_BYTES,
         }
     }
 }
@@ -91,6 +100,12 @@ pub enum VideoPlaneError {
     NeedsKeyframe,
     /// The receiver is already past `MAX_DELTA_RUN`; a keyframe is owed.
     KeyframeOverdue,
+}
+
+impl VideoProfile {
+    pub const fn is_h264(self) -> bool {
+        matches!(self, Self::H264ConstrainedBaselineAvcc_640x480_15)
+    }
 }
 
 impl VideoPlaneError {
@@ -120,6 +135,11 @@ pub fn encode_video_frame(
     if keyframe && payload.len() > profile.peak_keyframe_bytes() {
         return Err(VideoPlaneError::KeyframeTooLarge);
     }
+    // H.264 is wire-normalized before encryption. Native Annex-B output must be
+    // converted to AVCC at the codec edge; malformed access units never reach peers.
+    if profile.is_h264() {
+        validate_h264_avcc_access_unit(payload, keyframe)?;
+    }
     let mut out = Vec::with_capacity(VIDEO_FRAME_HEADER_BYTES + payload.len());
     out.push(VIDEO_FRAME_VERSION);
     out.push(profile as u8);
@@ -136,8 +156,208 @@ pub struct VideoFrameRef<'a> {
     pub payload: &'a [u8],
 }
 
+/// Only the leading header fields are inspected, so only a bounded RBSP prefix is unescaped.
+const H264_RBSP_PREFIX_BYTES: usize = 64;
+
+/// Exp-Golomb reader over a bounded, emulation-prevention-stripped RBSP prefix.
+struct RbspBits {
+    bytes: [u8; H264_RBSP_PREFIX_BYTES],
+    len: usize,
+    bit: usize,
+}
+
+impl RbspBits {
+    fn new(ebsp: &[u8]) -> Option<Self> {
+        let mut bytes = [0_u8; H264_RBSP_PREFIX_BYTES];
+        let mut len = 0;
+        let mut zeros = 0_u8;
+        for (index, &byte) in ebsp.iter().enumerate() {
+            if len == bytes.len() {
+                break;
+            }
+            if zeros >= 2 && byte == 3 {
+                if *ebsp.get(index + 1)? > 3 {
+                    return None;
+                }
+                zeros = 0;
+                continue;
+            }
+            // 0x000000, 0x000001 and 0x000002 cannot occur inside a NAL payload.
+            if zeros >= 2 && byte < 3 {
+                return None;
+            }
+            bytes[len] = byte;
+            len += 1;
+            zeros = if byte == 0 { zeros.saturating_add(1) } else { 0 };
+        }
+        (len > 0).then_some(Self { bytes, len, bit: 0 })
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        if self.bit >= self.len * 8 {
+            return None;
+        }
+        let bit = (self.bytes[self.bit / 8] >> (7 - self.bit % 8)) & 1;
+        self.bit += 1;
+        Some(u32::from(bit))
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut leading_zeroes = 0_u32;
+        while self.read_bit()? == 0 {
+            leading_zeroes += 1;
+            if leading_zeroes > 31 {
+                return None;
+            }
+        }
+        let mut suffix = 0_u32;
+        for _ in 0..leading_zeroes {
+            suffix = (suffix << 1) | self.read_bit()?;
+        }
+        ((1_u32 << leading_zeroes) - 1).checked_add(suffix)
+    }
+}
+
+/// `(first_mb_in_slice, slice_type % 5)` from a slice header.
+fn parse_h264_slice_start(payload: &[u8]) -> Option<(u32, u32)> {
+    let mut bits = RbspBits::new(payload)?;
+    let first_mb = bits.read_ue()?;
+    let slice_type = bits.read_ue()?;
+    (slice_type <= 9).then_some((first_mb, slice_type % 5))
+}
+
+/// Check the constrained-baseline SPS subset this profile negotiates: 640x480 progressive,
+/// at most one reference frame, no cropping, and POC type 0 or 2.
+fn h264_sps_matches_profile(profile: VideoProfile, sps: &[u8]) -> bool {
+    // profile_idc 66 is Baseline; constraint_set1 (0x40) marks constrained baseline.
+    if sps.len() < 5 || sps[1] != 66 || (sps[2] & 0x43) != 0x40 {
+        return false;
+    }
+    let Some(mut bits) = RbspBits::new(&sps[4..]) else { return false };
+    let mut parse = || -> Option<bool> {
+        if bits.read_ue()? > 31 || bits.read_ue()? > 12 {
+            return Some(false);
+        }
+        match bits.read_ue()? {
+            0 => {
+                if bits.read_ue()? > 12 {
+                    return Some(false);
+                }
+            }
+            2 => {}
+            _ => return Some(false),
+        }
+        if bits.read_ue()? > 1 {
+            return Some(false);
+        }
+        let _gaps_allowed = bits.read_bit()?;
+        let width = bits.read_ue()?.checked_add(1)?.checked_mul(16)?;
+        let height = bits.read_ue()?.checked_add(1)?.checked_mul(16)?;
+        if bits.read_bit()? != 1 {
+            return Some(false);
+        }
+        let _direct_8x8_inference = bits.read_bit()?;
+        if bits.read_bit()? == 1 {
+            for _ in 0..4 {
+                if bits.read_ue()? != 0 {
+                    return Some(false);
+                }
+            }
+        }
+        Some(width == u32::from(profile.width())
+            && height == u32::from(profile.height()))
+    };
+    parse().unwrap_or(false)
+}
+
+/// Parse a baseline H.264 AVCC access unit without allocating. This validates framing,
+/// NAL policy, the SPS dimensions/reference subset and slice-header types; it is not a
+/// full PPS/slice-data decoder, so codec implementations must still reject unsupported
+/// syntax. IDRs carry SPS then PPS before the IDR slice; deltas cannot reconfigure.
+pub fn validate_h264_avcc_access_unit(
+    access_unit: &[u8],
+    keyframe: bool,
+) -> Result<(), VideoPlaneError> {
+    if access_unit.is_empty() || access_unit.len() > MAX_H264_ACCESS_UNIT_BYTES {
+        return Err(VideoPlaneError::InvalidLength);
+    }
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    let mut saw_sps = false;
+    let mut saw_pps = false;
+    let mut saw_idr = false;
+    let mut saw_delta = false;
+    let mut previous_first_mb = None;
+    let max_macroblocks = 40 * 30;
+    while offset < access_unit.len() {
+        if access_unit.len().saturating_sub(offset) < 4 || count >= MAX_H264_NAL_UNITS {
+            return Err(VideoPlaneError::InvalidHeader);
+        }
+        let size = u32::from_be_bytes(access_unit[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        let end = offset.checked_add(size).ok_or(VideoPlaneError::InvalidLength)?;
+        if size == 0 || end > access_unit.len() {
+            return Err(VideoPlaneError::InvalidLength);
+        }
+        let nal = &access_unit[offset..end];
+        let header = nal[0];
+        let nal_type = header & 0x1f;
+        if nal.len() < 2 || header & 0x80 != 0 || !(1..=12).contains(&nal_type)
+            || (matches!(nal_type, 5 | 7 | 8) && header & 0x60 == 0)
+            || (matches!(nal_type, 6 | 9 | 12) && header & 0x60 != 0)
+        {
+            return Err(VideoPlaneError::InvalidHeader);
+        }
+        match nal_type {
+            1 | 5 => {
+                // Constrained baseline permits I and P slices only; IDR slices must be I.
+                let (first_mb, slice_type) =
+                    parse_h264_slice_start(&nal[1..]).ok_or(VideoPlaneError::InvalidHeader)?;
+                let allowed_slice = if nal_type == 5 { slice_type == 2 } else { matches!(slice_type, 0 | 2) };
+                if !allowed_slice || first_mb >= max_macroblocks
+                    || previous_first_mb.map_or(first_mb != 0, |previous| first_mb <= previous)
+                {
+                    return Err(VideoPlaneError::InvalidHeader);
+                }
+                previous_first_mb = Some(first_mb);
+                if nal_type == 1 {
+                    if keyframe { return Err(VideoPlaneError::InvalidHeader); }
+                    saw_delta = true;
+                } else {
+                    if !keyframe || !saw_sps || !saw_pps { return Err(VideoPlaneError::InvalidHeader); }
+                    saw_idr = true;
+                }
+            }
+            7 => {
+                if !keyframe || saw_sps
+                    || !h264_sps_matches_profile(VideoProfile::H264ConstrainedBaselineAvcc_640x480_15, nal)
+                {
+                    return Err(VideoPlaneError::InvalidHeader);
+                }
+                saw_sps = true;
+            }
+            8 => {
+                if !keyframe || !saw_sps || saw_pps { return Err(VideoPlaneError::InvalidHeader); }
+                saw_pps = true;
+            }
+            // AUD must lead the access unit; SEI and filler may precede the primary slice.
+            9 if count == 0 => {}
+            6 | 12 if !saw_idr && !saw_delta => {}
+            _ => return Err(VideoPlaneError::InvalidHeader),
+        }
+        count += 1;
+        offset = end;
+    }
+    if count == 0 || (keyframe && (!saw_sps || !saw_pps || !saw_idr || saw_delta))
+        || (!keyframe && (saw_idr || saw_sps || saw_pps || !saw_delta))
+    {
+        return Err(VideoPlaneError::InvalidHeader);
+    }
+    Ok(())
+}
+
 /// Split a received frame into its header and payload, rejecting anything this build
-/// would never have produced.
+/// would never have produced. H.264 additionally enforces canonical AVCC AU boundaries.
 pub fn decode_video_frame(frame: &[u8]) -> Result<VideoFrameRef<'_>, VideoPlaneError> {
     if frame.len() <= VIDEO_FRAME_HEADER_BYTES {
         return Err(VideoPlaneError::InvalidLength);
@@ -153,6 +373,9 @@ pub fn decode_video_frame(frame: &[u8]) -> Result<VideoFrameRef<'_>, VideoPlaneE
     let payload = &frame[VIDEO_FRAME_HEADER_BYTES..];
     if payload.len() > MAX_VIDEO_FRAME_BYTES {
         return Err(VideoPlaneError::InvalidLength);
+    }
+    if profile.is_h264() {
+        validate_h264_avcc_access_unit(payload, flags & VIDEO_FLAG_KEYFRAME != 0)?;
     }
     Ok(VideoFrameRef {
         profile,
@@ -234,9 +457,8 @@ impl VideoReceiveState {
         KeyframeDemand::None
     }
 
-    /// Accept one decoded header. Returns `Ok(true)` when the frame may be fed to the
-    /// decoder, `Ok(false)` when it was intentionally dropped (a delta frame before the
-    /// first keyframe), and an error when the frame is not acceptable at all.
+    /// Accept one frame already validated by `decode_video_frame`. Returns `Ok(true)`
+    /// when it may be fed to the decoder, or `Ok(false)` when awaiting a keyframe.
     pub fn accept(&mut self, frame: &VideoFrameRef<'_>) -> Result<bool, VideoPlaneError> {
         if frame.profile != self.profile {
             return Err(VideoPlaneError::UnknownProfile);
@@ -273,9 +495,6 @@ impl VideoReceiveState {
 /// Convenience for callers that only have bytes: decode, then gate.
 pub fn receive(state: &mut VideoReceiveState, frame: &[u8]) -> Result<bool, VideoPlaneError> {
     let decoded = decode_video_frame(frame)?;
-    if decoded.payload.is_empty() {
-        return Err(VideoPlaneError::InvalidLength);
-    }
     state.accept(&decoded)
 }
 
@@ -333,7 +552,7 @@ pub unsafe extern "C" fn serein_core_video_frame_encode(
     output: *mut u8,
     capacity: usize,
 ) -> isize {
-    if payload.is_null() || output.is_null() || payload_len == 0 {
+    if payload.is_null() || output.is_null() || payload_len == 0 || keyframe > 1 {
         return -1;
     }
     let Some(profile) = VideoProfile::from_wire(profile) else {
@@ -349,11 +568,12 @@ pub unsafe extern "C" fn serein_core_video_frame_encode(
 }
 
 /// Decode a frame and feed it to `handle`. Both out-parameters receive the payload
-/// length and the keyframe flag; the payload is copied into `output` when it fits.
-/// Returns 1 accepted, 0 dropped (awaiting a keyframe), a negative error, or
-/// `-(payload_len)` style 0 when the buffer is too small (see `payload_len_out`).
+/// length and the keyframe flag. Payload is copied only when accepted.
+/// Returns 1 accepted, 0 dropped, or a negative error. A missing/short output
+/// buffer returns -7 and reports the required length without advancing the gate.
 /// # Safety
-/// `handle` must be live; `frame` readable for `frame_len`; the out pointers valid.
+/// `handle` must be live; `frame` readable for `frame_len` bytes. Outputs must be
+/// writable for their respective sizes and must not overlap each other or the input.
 #[no_mangle]
 pub unsafe extern "C" fn serein_core_video_receive_accept(
     handle: *mut SereinVideoReceive,
@@ -377,12 +597,18 @@ pub unsafe extern "C" fn serein_core_video_receive_accept(
         *payload_len_out = decoded.payload.len();
         *keyframe_out = u8::from(decoded.keyframe);
     }
-    if !output.is_null() && decoded.payload.len() <= capacity {
+    if output.is_null() || decoded.payload.len() > capacity {
+        return -7;
+    }
+    let status = plane_status(handle.0.accept(&decoded));
+    if status == 1 {
         unsafe {
             core::ptr::copy_nonoverlapping(decoded.payload.as_ptr(), output, decoded.payload.len());
         }
+    } else {
+        unsafe { *payload_len_out = 0; }
     }
-    plane_status(handle.0.accept(&decoded))
+    status
 }
 
 /// Report a decoder failure so the receiver demands a fresh keyframe.
@@ -635,6 +861,110 @@ mod tests {
         state.reset();
         assert_eq!(state.demand(), KeyframeDemand::AfterFailure);
         assert_eq!(receive(&mut state, &frame(false, 16)), Ok(false));
+    }
+
+    fn avcc(nals: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for nal in nals {
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+    // Synthetic NALs exercise structural validation only; not decoder fixtures.
+    // seq_id 0, frame_num 4 bits, POC type 2, one reference, 40x30 macroblocks.
+    fn sps(width_mbs: u32, references: u32) -> Vec<u8> {
+        fn ue(bits: &mut Vec<bool>, value: u32) {
+            let count = 32 - (value + 1).leading_zeros();
+            for _ in 1..count { bits.push(false); }
+            for index in (0..count).rev() { bits.push((value + 1) & (1 << index) != 0); }
+        }
+        let mut bits = Vec::new();
+        ue(&mut bits, 0); // seq_parameter_set_id
+        ue(&mut bits, 0); // log2_max_frame_num_minus4
+        ue(&mut bits, 2); // pic_order_cnt_type
+        ue(&mut bits, references);
+        bits.push(false); // gaps_in_frame_num_value_allowed_flag
+        ue(&mut bits, width_mbs - 1);
+        ue(&mut bits, 30 - 1);
+        bits.extend([true, false, false, false, true]); // progressive, no crop/VUI, stop bit
+        while bits.len() % 8 != 0 { bits.push(false); }
+        let mut payload = vec![0x67, 66, 0xC0, 30];
+        for byte in bits.chunks(8) {
+            payload.push(byte.iter().fold(0, |value, &bit| (value << 1) | u8::from(bit)));
+        }
+        payload
+    }
+    const PPS: &[u8] = &[0x68, 0xCE];
+    const IDR: &[u8] = &[0x65, 0x88];
+    const DELTA: &[u8] = &[0x41, 0x9A];
+    const SEI: &[u8] = &[0x06, 0x05];
+
+    #[test]
+    fn h264_avcc_keyframes_and_deltas_round_trip_through_the_gate() {
+        let h264 = VideoProfile::H264ConstrainedBaselineAvcc_640x480_15;
+        assert_eq!((h264.width(), h264.height(), h264.frames_per_second()), (640, 480, 15));
+        let valid_sps = sps(40, 1);
+        assert_eq!(valid_sps, &[0x67, 66, 0xC0, 30, 0xDA, 0x02, 0x80, 0xF4, 0x40]);
+        let key = encode_video_frame(h264, true, &avcc(&[valid_sps.as_slice(), PPS, IDR])).unwrap();
+        let delta = encode_video_frame(h264, false, &avcc(&[DELTA])).unwrap();
+        let mut state = VideoReceiveState::new(h264);
+        assert_eq!(receive(&mut state, &delta), Ok(false));
+        assert_eq!(receive(&mut state, &key), Ok(true));
+        assert_eq!(receive(&mut state, &delta), Ok(true));
+        state.note_decode_failure();
+        assert_eq!(state.demand(), KeyframeDemand::AfterFailure);
+        assert_eq!(receive(&mut state, &delta), Ok(false));
+        assert_eq!(receive(&mut state, &key), Ok(true));
+        // AUD first and SEI before the primary slice are allowed.
+        assert!(validate_h264_avcc_access_unit(&avcc(&[&[0x09, 0xF0], &[0x06, 0x05], DELTA]), false).is_ok());
+    }
+
+    #[test]
+    fn h264_policy_rejects_malformed_or_reconfiguring_access_units() {
+        let bad = |au: Vec<u8>, key: bool| validate_h264_avcc_access_unit(&au, key).is_err();
+        // Annex-B start code instead of a length prefix.
+        assert!(bad(vec![0, 0, 0, 1, 0x65, 0x88], true));
+        // Truncated length, zero length, and length overrunning the unit.
+        assert!(bad(vec![0, 0, 2], false));
+        assert!(bad(vec![0, 0, 0, 0], false));
+        assert!(bad(vec![0, 0, 0, 9, 0x41, 0x9A], false));
+        // Forbidden-zero bit and reserved NAL types.
+        assert!(bad(avcc(&[&[0xC1, 0x9A]]), false));
+        assert!(bad(avcc(&[&[0x58, 0x00]]), false));
+        // Keyframe ordering, duplicates, missing parts, and mixed slices.
+        let valid_sps = sps(40, 1);
+        assert!(bad(avcc(&[PPS, valid_sps.as_slice(), IDR]), true));
+        assert!(bad(avcc(&[valid_sps.as_slice(), IDR]), true));
+        assert!(bad(avcc(&[valid_sps.as_slice(), valid_sps.as_slice(), PPS, IDR]), true));
+        assert!(bad(avcc(&[valid_sps.as_slice(), PPS, PPS, IDR]), true));
+        assert!(bad(avcc(&[valid_sps.as_slice(), PPS, IDR, DELTA]), true));
+        // Non-baseline profile_idc, unconstrained flags, wrong dimensions, and too many references.
+        assert!(bad(avcc(&[&[0x67, 77, 0x40, 30, 0xDA, 0x02, 0x80, 0xF4, 0x40], PPS, IDR]), true));
+        assert!(bad(avcc(&[&[0x67, 66, 0x00, 30, 0xDA, 0x02, 0x80, 0xF4, 0x40], PPS, IDR]), true));
+        assert!(bad(avcc(&[&sps(20, 1), PPS, IDR]), true));
+        assert!(bad(avcc(&[&sps(40, 2), PPS, IDR]), true));
+        // A B slice and an IDR labelled as P are rejected.
+        assert!(bad(avcc(&[&[0x41, 0xA6]]), false));
+        assert!(bad(avcc(&[valid_sps.as_slice(), PPS, &[0x65, 0x9A]]), true));
+        // Deltas may not carry IDR or decoder configuration; flags must match content.
+        assert!(bad(avcc(&[valid_sps.as_slice(), PPS, IDR]), false));
+        assert!(bad(avcc(&[PPS, DELTA]), false));
+        assert!(bad(avcc(&[DELTA]), true));
+        // SEI after the slice and AUD not first.
+        assert!(bad(avcc(&[DELTA, &[0x06, 0x05]]), false));
+        assert!(bad(avcc(&[DELTA, &[0x09, 0xF0]]), false));
+        // Access-unit byte and NAL-count bounds.
+        assert!(bad(vec![0; MAX_H264_ACCESS_UNIT_BYTES + 1], false));
+        let mut many: Vec<&[u8]> = vec![SEI; MAX_H264_NAL_UNITS - 1];
+        many.push(DELTA);
+        assert!(!bad(avcc(&many), false));
+        many.insert(0, SEI);
+        assert!(bad(avcc(&many), false));
+        // A relayed frame with a valid header but a bad AU is refused on decode too.
+        let mut wire = vec![VIDEO_FRAME_VERSION, 2, 0];
+        wire.extend_from_slice(&avcc(&[IDR]));
+        assert_eq!(decode_video_frame(&wire), Err(VideoPlaneError::InvalidHeader));
     }
 
     #[test]

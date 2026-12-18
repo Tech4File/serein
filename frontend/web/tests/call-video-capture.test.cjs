@@ -177,7 +177,7 @@ test('the renderer draws one frame, sizes the canvas, and always closes the fram
   assert.equal(renderer.stats().droppedInvalid, 1);
 
   renderer.close();
-  assert.equal(canvas.removed, true);
+  assert.equal(canvas.removed, false, 'a caller-supplied canvas stays owned by its caller');
   assert.throws(() => renderer.draw(makeFrame()), /closed/i);
 });
 

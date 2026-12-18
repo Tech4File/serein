@@ -10,7 +10,7 @@ test('attachment previews have an Escape/cancel close path on all clients', () =
   const android = read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java');
   const ios = read('apps/ios/SereinChat/SereinProductView.swift');
   assert.match(web, /attachmentPreviewDialog'\)\.addEventListener\('cancel'/);
-  assert.match(web, /event\.key==='Escape'&&preview\.open/);
+  assert.match(web, /event\.key\s*===\s*'Escape'\s*&&\s*preview\.open/);
   assert.match(android, /KEYCODE_ESCAPE&&event\.getAction\(\)==android\.view\.KeyEvent\.ACTION_UP/);
   assert.match(ios, /UIKeyCommand\.inputEscape/);
 });

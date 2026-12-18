@@ -16,6 +16,7 @@
 //! component that enforces the window, the pacer, the Retry tokens and the
 //! stateless-reset rules.
 use crate::{
+    bidi_flow::{BidiError, BidiFlow, DEFAULT_MAX_BIDI},
     quic_moq::{MoqtAdapterError, MoqtAdapterEvent, MoqtControlAdapter},
     quic_packet,
     quic_tls::{EncryptionLevel, QuicTlsEndpoint},
@@ -33,8 +34,9 @@ use serein_core::{
     },
     quic::transport_parameters::{
         MAX_QUIC_CID_LEN, TP_INITIAL_MAX_DATA, TP_INITIAL_MAX_STREAMS_UNI,
-        TP_INITIAL_MAX_STREAM_DATA_UNI, TP_INITIAL_SOURCE_CONNECTION_ID,
-        TP_MAX_DATAGRAM_FRAME_SIZE, TP_ORIGINAL_DESTINATION_CONNECTION_ID,
+        TP_INITIAL_MAX_STREAMS_BIDI, TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
+        TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, TP_INITIAL_MAX_STREAM_DATA_UNI, TP_INITIAL_SOURCE_CONNECTION_ID,
+        TP_MAX_DATAGRAM_FRAME_SIZE, TP_ORIGINAL_DESTINATION_CONNECTION_ID, TP_RETRY_SOURCE_CONNECTION_ID,
     },
     quic::{
         self, AckOutcome, EndpointRole as TransportRole, Frame, LongHeader, LongPacketType,
@@ -97,6 +99,7 @@ pub enum EndpointError {
     FlowControl(FlowControlError),
     /// RFC 9000 §4.1 per-stream flow control refused the exchange.
     StreamFlow(StreamFlowError),
+    BidiFlow(BidiError),
     /// A second Retry, or a Retry that does not authenticate, is fatal (§8.1.2).
     InvalidRetry,
     /// A Retry arrived but the client has no retained Initial flight to resend.
@@ -123,6 +126,9 @@ impl From<quic_packet::PacketError> for EndpointError {
     fn from(e: quic_packet::PacketError) -> Self {
         Self::Packet(e)
     }
+}
+impl From<BidiError> for EndpointError {
+    fn from(value: BidiError) -> Self { Self::BidiFlow(value) }
 }
 impl From<StreamFlowError> for EndpointError {
     fn from(e: StreamFlowError) -> Self {
@@ -168,6 +174,7 @@ pub struct QuicHandshakeEndpoint {
     flow: FlowControl,
     /// RFC 9000 §4.1 per-stream accounting, bounded and payload-free.
     stream_flow: StreamFlowControl,
+    bidi_flow: BidiFlow,
     /// Client-only: the first Initial flight's frames, retained so a Retry can be
     /// answered by resending the same ClientHello under the new CID and token.
     initial_flight: Option<Vec<Frame>>,
@@ -175,6 +182,7 @@ pub struct QuicHandshakeEndpoint {
     initial_token: Vec<u8>,
     /// Client-only: a Retry is accepted at most once per connection.
     retried: bool,
+    retry_source_cid: Option<Vec<u8>>,
     tls: QuicTlsEndpoint,
     local_cid: Vec<u8>,
     initial_dcid: Vec<u8>,
@@ -257,6 +265,25 @@ impl QuicHandshakeEndpoint {
         ))
     }
 
+    /// Explicit HTTP/3 QUIC endpoint; this is not a WebTransport session and
+    /// cannot be wrapped as a native MOQT connection.
+    pub fn client_h3(config: Arc<ClientConfig>, server_name: ServerName<'static>, initial_dcid: Vec<u8>, local_cid: Vec<u8>) -> Result<Self, EndpointError> {
+        validate_cids(&initial_dcid, &local_cid)?;
+        let (client_initial, server_initial) = derive_v1_initial_keys(&initial_dcid).map_err(|_| EndpointError::InvalidConnectionId)?;
+        let params = encode_client_parameters(&local_cid)?;
+        let tls = QuicTlsEndpoint::client_h3(config, server_name, params)?;
+        Ok(Self::new(EndpointRole::Client, tls, local_cid, initial_dcid, None, client_initial, server_initial))
+    }
+
+    pub fn server_h3(config: Arc<ServerConfig>, original_dcid: Vec<u8>, peer_cid: Vec<u8>, local_cid: Vec<u8>) -> Result<Self, EndpointError> {
+        validate_cids(&original_dcid, &peer_cid)?;
+        if local_cid.is_empty() || local_cid.len() > MAX_QUIC_CID_LEN { return Err(EndpointError::InvalidConnectionId); }
+        let (client_initial, server_initial) = derive_v1_initial_keys(&original_dcid).map_err(|_| EndpointError::InvalidConnectionId)?;
+        let params = encode_server_parameters(&local_cid, &original_dcid)?;
+        let tls = QuicTlsEndpoint::server_h3(config, params)?;
+        Ok(Self::new(EndpointRole::Server, tls, local_cid, original_dcid, Some(peer_cid), server_initial, client_initial))
+    }
+
     /// Construct after an Initial header has supplied the original DCID and
     /// client SCID. Listener code must validate/retry/rate-limit before calling.
     pub fn server(
@@ -306,7 +333,7 @@ impl QuicHandshakeEndpoint {
         }
         let (client_initial, server_initial) = derive_v1_initial_keys(&presented_dcid)
             .map_err(|_| EndpointError::InvalidConnectionId)?;
-        let local_parameters = encode_server_parameters(&local_cid, &original_dcid)?;
+        let local_parameters = encode_server_parameters_after_retry(&local_cid, &original_dcid, &presented_dcid)?;
         let tls = QuicTlsEndpoint::server(config, local_parameters)?;
         Ok(Self::new(
             EndpointRole::Server,
@@ -317,6 +344,22 @@ impl QuicHandshakeEndpoint {
             server_initial,
             client_initial,
         ))
+    }
+
+    /// HTTP/3 counterpart to the native Retry constructor. The listener still
+    /// validates the address-bound token before calling this; no socket or H3
+    /// admission is implied by a successful QUIC handshake.
+    pub fn server_h3_after_retry(
+        config: Arc<ServerConfig>, original_dcid: Vec<u8>, presented_dcid: Vec<u8>,
+        peer_cid: Vec<u8>, local_cid: Vec<u8>,
+    ) -> Result<Self, EndpointError> {
+        validate_cids(&presented_dcid, &peer_cid)?;
+        if local_cid.is_empty() || local_cid.len() > MAX_QUIC_CID_LEN { return Err(EndpointError::InvalidConnectionId); }
+        if presented_dcid != local_cid { return Err(EndpointError::ConnectionIdMismatch); }
+        let (client_initial, server_initial) = derive_v1_initial_keys(&presented_dcid).map_err(|_| EndpointError::InvalidConnectionId)?;
+        let params = encode_server_parameters_after_retry(&local_cid, &original_dcid, &presented_dcid)?;
+        let tls = QuicTlsEndpoint::server_h3(config, params)?;
+        Ok(Self::new(EndpointRole::Server, tls, local_cid, presented_dcid, Some(peer_cid), server_initial, client_initial))
     }
 
     fn new(
@@ -333,9 +376,11 @@ impl QuicHandshakeEndpoint {
             flow: FlowControl::new(crate::quic_transport::MAX_QUIC_STREAM_BUFFER_BYTES as u64),
             max_data_granted: 0,
             stream_flow: StreamFlowControl::new(DEFAULT_STREAM_WINDOW, DEFAULT_MAX_STREAMS_UNI),
+            bidi_flow: BidiFlow::new(role == EndpointRole::Client, DEFAULT_STREAM_WINDOW, DEFAULT_MAX_BIDI),
             initial_flight: None,
             initial_token: Vec::new(),
             retried: false,
+            retry_source_cid: None,
             tls,
             local_cid,
             initial_dcid,
@@ -388,7 +433,7 @@ impl QuicHandshakeEndpoint {
     }
 
     pub fn is_ready(&self) -> bool {
-        if self.failed || !self.transport_parameters_match() || !self.tls.is_moqt_ready() {
+        if self.failed || !self.transport_parameters_match() || !self.tls.is_transport_ready() {
             return false;
         }
         match self.role {
@@ -403,6 +448,19 @@ impl QuicHandshakeEndpoint {
 
     pub fn negotiated_alpn(&self) -> Option<&[u8]> {
         self.tls.negotiated_alpn()
+    }
+
+    /// Authenticated RFC 9221 receive budget, including the QUIC frame header.
+    pub fn peer_max_datagram_frame_size(&self) -> u64 {
+        if !self.is_ready() { return 0; }
+        self.tls.validated_peer_transport_parameters().ok().flatten()
+            .and_then(|parameters| parameter_integer(&parameters, TP_MAX_DATAGRAM_FRAME_SIZE))
+            .unwrap_or(0)
+    }
+
+    pub fn retire_peer_bidi(&mut self, stream_id: u64) -> Result<(), EndpointError> {
+        self.bidi_flow.retire_peer_stream(stream_id)?;
+        Ok(())
     }
 
     /// Current retained reliable-frame recovery memory for server accounting.
@@ -527,6 +585,7 @@ impl QuicHandshakeEndpoint {
             return Err(EndpointError::RetryUnavailable);
         };
         self.retried = true;
+        self.retry_source_cid = Some(source_connection_id.to_vec());
         self.initial_token = token.to_vec();
         // RFC 9001 §5.2: the new destination connection ID changes the Initial
         // keys, so both directions are re-derived from it. The original DCID stays
@@ -789,25 +848,75 @@ impl QuicHandshakeEndpoint {
                         data,
                     } = &frame
                     {
-                        self.flow
-                            .on_received(data.len() as u64)
-                            .map_err(EndpointError::FlowControl)?;
-                        self.stream_flow
-                            .on_received(*stream_id, *offset, data.len() as u64, *fin)?;
+                        if stream_id & 2 != 0 && (stream_id & 1 == 0) == (self.role == EndpointRole::Client) {
+                            // A peer cannot send on our unidirectional stream.
+                            return Err(EndpointError::UnexpectedFrame);
+                        }
+                        let end = offset.checked_add(data.len() as u64).ok_or(EndpointError::HandshakeFailed)?;
+                        let previous = if stream_id & 2 == 0 {
+                            self.bidi_flow.received_end(*stream_id)
+                        } else {
+                            self.stream_flow.stream_received_end(*stream_id).unwrap_or(0)
+                        };
+                        // QUIC charges increases in the highest offset, including
+                        // gaps, not bytes retransmitted or overlapping old data.
+                        let mut next_flow = self.flow;
+                        next_flow.on_received(end.saturating_sub(previous)).map_err(EndpointError::FlowControl)?;
+                        if stream_id & 2 == 0 {
+                            self.bidi_flow.received(*stream_id, *offset, data.len() as u64, *fin)?;
+                        } else {
+                            self.stream_flow.on_received(*stream_id, *offset, data.len() as u64, *fin)?;
+                        }
+                        self.flow = next_flow;
                     }
-                    app.push(frame);
+                    if let Frame::Stream { stream_id, .. } = &frame {
+                        let reset = if stream_id & 2 == 0 { self.bidi_flow.was_reset(*stream_id) } else { self.stream_flow.was_reset(*stream_id) };
+                        if !reset { app.push(frame); }
+                    }
+                }
+                frame @ Frame::ResetStream { .. } => {
+                    let mut already_reset = false;
+                    if let Frame::ResetStream { stream_id, final_size, .. } = &frame {
+                        already_reset = if stream_id & 2 == 0 { self.bidi_flow.was_reset(*stream_id) } else { self.stream_flow.was_reset(*stream_id) };
+                        if stream_id & 2 != 0 && (stream_id & 1 == 0) == (self.role == EndpointRole::Client) {
+                            return Err(EndpointError::UnexpectedFrame);
+                        }
+                        let previous = if stream_id & 2 == 0 {
+                            self.bidi_flow.received_end(*stream_id)
+                        } else {
+                            self.stream_flow.stream_received_end(*stream_id).unwrap_or(0)
+                        };
+                        let mut next_flow = self.flow;
+                        next_flow.on_received(final_size.saturating_sub(previous)).map_err(EndpointError::FlowControl)?;
+                        // RESET_STREAM final size consumes connection credit even
+                        // for missing bytes and must agree with any prior FIN.
+                        if stream_id & 2 == 0 {
+                            self.bidi_flow.reset_received(*stream_id, *final_size)?;
+                        } else {
+                            self.stream_flow.on_reset(*stream_id, *final_size)?;
+                        }
+                        self.flow = next_flow;
+                    }
+                    if !already_reset { app.push(frame); }
                 }
                 Frame::MaxStreamData { stream_id, maximum } => {
+                    if stream_id & 2 != 0 && (stream_id & 1 == 0) != (self.role == EndpointRole::Client) {
+                        return Err(EndpointError::UnexpectedFrame);
+                    }
                     // §4.1: a stream window may only grow.
-                    self.stream_flow.on_max_stream_data(stream_id, maximum)?;
+                    if stream_id & 2 == 0 {
+                        self.bidi_flow.on_max_stream_data(stream_id, maximum)?;
+                    } else {
+                        self.stream_flow.on_max_stream_data(stream_id, maximum)?;
+                    }
                 }
                 Frame::MaxStreams {
                     bidirectional,
                     maximum,
                 } => {
-                    // We only track the peer's unidirectional credit here; a
-                    // bidirectional MAX_STREAMS frame grants nothing we use.
-                    if !bidirectional {
+                    if bidirectional {
+                        self.bidi_flow.on_max_streams(maximum)?;
+                    } else {
                         self.stream_flow.on_max_streams(maximum)?;
                     }
                 }
@@ -816,11 +925,8 @@ impl QuicHandshakeEndpoint {
                     // already reacts to its own credit, so nothing changes here.
                 }
                 Frame::MaxData(limit) => {
-                    // RFC 9000 §4.1: MAX_DATA may raise our send budget and may
-                    // never lower it.
-                    self.flow
-                        .set_peer_limit(limit)
-                        .map_err(EndpointError::FlowControl)?;
+                    // Reordered smaller MAX_DATA advertisements are ignored.
+                    self.flow.on_max_data(limit);
                 }
                 Frame::PathChallenge(data) if level == EncryptionLevel::OneRtt => {
                     // RFC 9000 §8.2.2: echo the eight bytes back on the path the
@@ -907,7 +1013,7 @@ impl QuicHandshakeEndpoint {
             }
         }
         if self.role == EndpointRole::Server
-            && self.tls.is_moqt_ready()
+            && self.tls.is_transport_ready()
             && self.transport_parameters_match()
             && !self.handshake_done_sent
             && self.one_rtt_local.is_some()
@@ -945,6 +1051,12 @@ impl QuicHandshakeEndpoint {
                     frames.push(Frame::MaxData(grown));
                 }
                 // §4.1: return window we no longer need, and answer a blocked peer.
+                for (stream_id, maximum) in self.bidi_flow.take_window_updates() {
+                    frames.push(Frame::MaxStreamData { stream_id, maximum });
+                }
+                if let Some(maximum) = self.bidi_flow.take_max_streams() {
+                    frames.push(Frame::MaxStreams { bidirectional: true, maximum });
+                }
                 for (stream_id, maximum) in self.stream_flow.take_max_stream_data() {
                     frames.push(Frame::MaxStreamData { stream_id, maximum });
                 }
@@ -1275,7 +1387,7 @@ impl QuicHandshakeEndpoint {
     /// parameters that TLS has already validated. Until then the send budget is
     /// zero, so no stream byte leaves on credit the peer never granted.
     fn sync_peer_flow_limit(&mut self) {
-        if self.flow.peer_limit_known() && self.stream_flow.peer_known() {
+        if self.flow.peer_limit_known() && self.stream_flow.peer_known() && self.bidi_flow.peer_known() {
             return;
         }
         let Ok(Some(parameters)) = self.tls.validated_peer_transport_parameters() else {
@@ -1296,6 +1408,13 @@ impl QuicHandshakeEndpoint {
         {
             self.failed = true;
         }
+        if !self.bidi_flow.peer_known() && self.bidi_flow.set_peer(
+            parameter_integer(&parameters, TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL).unwrap_or(0),
+            parameter_integer(&parameters, TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE).unwrap_or(0),
+            parameter_integer(&parameters, TP_INITIAL_MAX_STREAMS_BIDI).unwrap_or(0),
+        ).is_err() {
+            self.failed = true;
+        }
     }
 
     /// Bounded per-stream flow-control snapshot (RFC 9000 §4.1).
@@ -1314,43 +1433,61 @@ impl QuicHandshakeEndpoint {
             || frames.iter().any(|frame| {
                 !matches!(
                     frame,
-                    Frame::Stream { .. } | Frame::Datagram { .. } | Frame::Ping
+                    Frame::Stream { .. } | Frame::ResetStream { .. } | Frame::Datagram { .. } | Frame::Ping
                 )
             })
         {
             return Err(EndpointError::HandshakeFailed);
         }
-        // RFC 9000 §4.1 outbound quota: charge every STREAM byte against the
-        // peer's advertised MAX_DATA before the frames are protected. DATAGRAM
-        // payloads are not flow controlled.
+        // RFC 9000 §4: charge only growth of each stream's highest offset
+        // against MAX_DATA. DATAGRAM payloads are not flow controlled.
         self.sync_peer_flow_limit();
-        let stream_bytes = frames
-            .iter()
-            .map(|frame| match frame {
-                Frame::Stream { data, .. } => data.len() as u64,
-                _ => 0,
-            })
-            .fold(0u64, u64::saturating_add);
-        if stream_bytes > 0 {
-            self.flow
-                .try_send(stream_bytes)
-                .map_err(EndpointError::FlowControl)?;
-        }
-        // Per-stream credit is charged before the packet is protected, and a
-        // refused send spends nothing (§4.1).
+        // Make credit updates atomic: refusing a later stream in a packet must
+        // not spend connection or per-stream credit for earlier frames.
+        let mut next_flow = self.flow;
+        let mut next_uni = self.stream_flow.clone();
+        let mut next_bidi = self.bidi_flow.clone();
         for frame in frames {
-            if let Frame::Stream {
-                stream_id,
-                offset,
-                data,
-                ..
-            } = frame
-            {
-                self.stream_flow
-                    .try_send(*stream_id, *offset, data.len() as u64)?;
+            if let Frame::Stream { stream_id, offset, fin, data } = frame {
+                if stream_id & 2 != 0 && (stream_id & 1 == 0) != (self.role == EndpointRole::Client) {
+                    return Err(EndpointError::UnexpectedFrame);
+                }
+                let end = offset.checked_add(data.len() as u64).ok_or(EndpointError::HandshakeFailed)?;
+                let previous = if stream_id & 2 == 0 {
+                    next_bidi.sent_end(*stream_id)
+                } else {
+                    next_uni.stream_sent_end(*stream_id).unwrap_or(0)
+                };
+                next_flow.try_send(end.saturating_sub(previous)).map_err(EndpointError::FlowControl)?;
+                if stream_id & 2 == 0 {
+                    next_bidi.send(*stream_id, *offset, data.len() as u64, *fin)?;
+                } else if *fin {
+                    next_uni.try_send_fin(*stream_id, *offset, data.len() as u64)?;
+                } else {
+                    next_uni.try_send(*stream_id, *offset, data.len() as u64)?;
+                }
+            } else if let Frame::ResetStream { stream_id, final_size, .. } = frame {
+                if stream_id & 2 != 0 && (stream_id & 1 == 0) != (self.role == EndpointRole::Client) {
+                    return Err(EndpointError::UnexpectedFrame);
+                }
+                let previous = if stream_id & 2 == 0 {
+                    next_bidi.sent_end(*stream_id)
+                } else {
+                    next_uni.stream_sent_end(*stream_id).unwrap_or(0)
+                };
+                next_flow.try_send(final_size.saturating_sub(previous)).map_err(EndpointError::FlowControl)?;
+                if stream_id & 2 == 0 {
+                    next_bidi.send(*stream_id, *final_size, 0, true)?;
+                } else {
+                    next_uni.try_reset(*stream_id, *final_size)?;
+                }
             }
         }
-        Ok(vec![self.encode_frames(EncryptionLevel::OneRtt, frames)?])
+        let packet = self.encode_frames(EncryptionLevel::OneRtt, frames)?;
+        self.flow = next_flow;
+        self.stream_flow = next_uni;
+        self.bidi_flow = next_bidi;
+        Ok(vec![packet])
     }
 
     /// Remaining time until this endpoint's next recovery timer. Call
@@ -1605,13 +1742,21 @@ impl QuicHandshakeEndpoint {
                 .is_some_and(|limit| limit >= 1)
                 && parameter_integer(&parameters, TP_MAX_DATAGRAM_FRAME_SIZE)
                     .is_some_and(|limit| limit > 0);
-        if !source_matches || !peer_limits_allow_moqt {
+        // Native MOQT retains its existing minimum windows; an h3 peer may
+        // advertise smaller/zero credit and raise it later via QUIC flow control.
+        if !source_matches || self.tls.expects_moqt() && !peer_limits_allow_moqt {
             return false;
         }
         if self.role == EndpointRole::Client {
-            parameters.iter().any(|p| {
+            let original_matches = parameters.iter().any(|p| {
                 p.id == TP_ORIGINAL_DESTINATION_CONNECTION_ID && p.value == self.initial_dcid
-            })
+            });
+            let retry = parameters.iter().find(|p| p.id == TP_RETRY_SOURCE_CONNECTION_ID);
+            original_matches && match (&self.retry_source_cid, retry) {
+                (Some(expected), Some(actual)) => &actual.value == expected,
+                (None, None) => true,
+                _ => false,
+            }
         } else {
             !parameters
                 .iter()
@@ -1659,6 +1804,9 @@ impl QuicMoqSession {
         endpoint: QuicHandshakeEndpoint,
         role: serein_core::quic::moqt::EndpointRole,
     ) -> Result<Self, QuicMoqSessionError> {
+        if !endpoint.tls.expects_moqt() {
+            return Err(EndpointError::HandshakeFailed.into());
+        }
         let control = MoqtControlAdapter::new(role, serein_core::quic::moqt::DRAFT_22_ALPN)?;
         Ok(Self { endpoint, control })
     }
@@ -1820,7 +1968,11 @@ impl QuicMoqSession {
         let frame = self
             .control
             .send_request_response(stream_id, response, fin)?;
-        Ok(self.endpoint.send_application_frames(&[frame])?)
+        let packets = self.endpoint.send_application_frames(&[frame])?;
+        if self.control.incoming_request_complete(stream_id) {
+            self.endpoint.bidi_flow.retire_peer_stream(stream_id).map_err(EndpointError::from)?;
+        }
+        Ok(packets)
     }
 
     pub fn send_object_datagram(
@@ -1864,6 +2016,9 @@ impl QuicMoqSession {
                     data,
                 } => {
                     moqt_events.extend(self.control.receive_stream(stream_id, offset, fin, &data)?);
+                    if self.control.incoming_request_complete(stream_id) {
+                        self.endpoint.bidi_flow.retire_peer_stream(stream_id).map_err(EndpointError::from)?;
+                    }
                 }
                 Frame::Datagram(payload)
                     if self.control.phase()
@@ -2006,10 +2161,25 @@ pub fn encode_server_parameters(
         .map_err(EndpointError::TransportParameters)
 }
 
+/// Server transport parameters after an authenticated Retry. RFC 9000 requires
+/// the Retry packet's source connection ID so a browser can validate the path.
+pub fn encode_server_parameters_after_retry(local_cid: &[u8], original_dcid: &[u8], retry_cid: &[u8]) -> Result<Vec<u8>, EndpointError> {
+    let mut parameters = vec![
+        TransportParameter { id: TP_ORIGINAL_DESTINATION_CONNECTION_ID, value: original_dcid.to_vec() },
+        TransportParameter { id: TP_INITIAL_SOURCE_CONNECTION_ID, value: local_cid.to_vec() },
+        TransportParameter { id: TP_RETRY_SOURCE_CONNECTION_ID, value: retry_cid.to_vec() },
+    ];
+    parameters.extend(moqt_transport_parameters()?);
+    quic::encode_transport_parameters(&parameters, TransportRole::Server).map_err(EndpointError::TransportParameters)
+}
+
 fn moqt_transport_parameters() -> Result<Vec<TransportParameter>, EndpointError> {
     let stream_limit = crate::quic_transport::MAX_QUIC_STREAM_BUFFER_BYTES as u64;
     Ok(vec![
         integer_transport_parameter(TP_INITIAL_MAX_DATA, stream_limit)?,
+        integer_transport_parameter(TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, DEFAULT_STREAM_WINDOW)?,
+        integer_transport_parameter(TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, DEFAULT_STREAM_WINDOW)?,
+        integer_transport_parameter(TP_INITIAL_MAX_STREAMS_BIDI, DEFAULT_MAX_BIDI)?,
         integer_transport_parameter(TP_INITIAL_MAX_STREAM_DATA_UNI, DEFAULT_STREAM_WINDOW)?,
         integer_transport_parameter(TP_INITIAL_MAX_STREAMS_UNI, DEFAULT_MAX_STREAMS_UNI)?,
         integer_transport_parameter(TP_MAX_DATAGRAM_FRAME_SIZE, 65_527)?,
@@ -2069,6 +2239,134 @@ mod tests {
             .unwrap();
         server.alpn_protocols = vec![DRAFT_22_ALPN.to_vec()];
         (Arc::new(client), Arc::new(server))
+    }
+
+    #[test]
+    fn retry_parameters_include_retry_source_and_bidi_credit() {
+        let server = vec![0x11; 8];
+        let original = vec![0x22; 8];
+        let retry = vec![0x33; 8];
+        let wire = encode_server_parameters_after_retry(&server, &original, &retry).unwrap();
+        let fields = quic::decode_transport_parameters(&wire, TransportRole::Server).unwrap();
+        assert!(fields.iter().any(|p| p.id == TP_RETRY_SOURCE_CONNECTION_ID && p.value == retry));
+        assert_eq!(parameter_integer(&fields, TP_INITIAL_MAX_STREAMS_BIDI), Some(DEFAULT_MAX_BIDI));
+        assert_eq!(parameter_integer(&fields, TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL), Some(DEFAULT_STREAM_WINDOW));
+        assert_eq!(parameter_integer(&fields, TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE), Some(DEFAULT_STREAM_WINDOW));
+        let wire = encode_server_parameters(&server, &original).unwrap();
+        let fields = quic::decode_transport_parameters(&wire, TransportRole::Server).unwrap();
+        assert!(!fields.iter().any(|p| p.id == TP_RETRY_SOURCE_CONNECTION_ID));
+    }
+
+    #[test]
+    fn h3_negotiates_over_quic_and_exchanges_control_and_bidirectional_data() {
+        use crate::h3_control::H3ControlConnection;
+        let (client_config, server_config) = configs();
+        let mut h3_client = (*client_config).clone(); h3_client.alpn_protocols = vec![b"h3".to_vec()];
+        let mut h3_server = (*server_config).clone(); h3_server.alpn_protocols = vec![b"h3".to_vec()];
+        let c = vec![0x11; 8]; let s = vec![0x22; 8]; let initial = vec![0x33; 8];
+        assert!(QuicHandshakeEndpoint::client_h3(client_config, ServerName::try_from("localhost".to_owned()).unwrap(), initial.clone(), c.clone()).is_err());
+        let endpoint = QuicHandshakeEndpoint::client_h3(Arc::new(h3_client.clone()), ServerName::try_from("localhost".to_owned()).unwrap(), initial.clone(), c.clone()).unwrap();
+        assert!(QuicMoqSession::new(endpoint, serein_core::quic::moqt::EndpointRole::Client).is_err());
+        let mut client = QuicHandshakeEndpoint::client_h3(Arc::new(h3_client), ServerName::try_from("localhost".to_owned()).unwrap(), initial.clone(), c.clone()).unwrap();
+        let mut server = QuicHandshakeEndpoint::server_h3(Arc::new(h3_server), initial, c, s).unwrap();
+        let mut to_server = client.start().unwrap();
+        for _ in 0..24 {
+            let mut to_client = Vec::new();
+            for packet in to_server.drain(..) { to_client.extend(server.receive_datagram(&packet).unwrap().outbound); }
+            for packet in to_client { to_server.extend(client.receive_datagram(&packet).unwrap().outbound); }
+            if client.is_ready() && server.is_ready() { break; }
+        }
+        assert!(client.is_ready() && server.is_ready());
+        assert_eq!(client.negotiated_alpn(), Some(&b"h3"[..]));
+        assert_eq!(server.negotiated_alpn(), Some(&b"h3"[..]));
+        // Exchange the actual HTTP/3 critical streams over encrypted QUIC.
+        // Empty settings intentionally advertise no WebTransport support.
+        let mut client_h3 = H3ControlConnection::new(true);
+        let mut server_h3 = H3ControlConnection::new(false);
+        for frame in client_h3.start().unwrap() {
+            for packet in client.send_application_frames(&[frame]).unwrap() {
+                for incoming in server.receive_datagram(&packet).unwrap().application_frames {
+                    if let Frame::Stream { stream_id, offset, fin, data } = incoming {
+                        server_h3.receive(stream_id, offset, fin, &data).unwrap();
+                    }
+                }
+            }
+        }
+        for frame in server_h3.start().unwrap() {
+            for packet in server.send_application_frames(&[frame]).unwrap() {
+                for incoming in client.receive_datagram(&packet).unwrap().application_frames {
+                    if let Frame::Stream { stream_id, offset, fin, data } = incoming {
+                        client_h3.receive(stream_id, offset, fin, &data).unwrap();
+                    }
+                }
+            }
+        }
+        assert_eq!(client_h3.settings(), Some(&[][..]));
+        assert_eq!(server_h3.settings(), Some(&[][..]));
+        // A real QPACK field section crosses encrypted QUIC, then passes exact
+        // origin/authority validation. Empty peer settings still prohibit WT
+        // acceptance; this is only an in-process decoding test.
+        let fields = [(":method", "CONNECT"), (":protocol", "webtransport"), (":scheme", "https"),
+            (":authority", "relay.example:443"), (":path", "/call"), ("origin", "https://chat.example")];
+        let frame = crate::h3_connect::headers_frame(&fields).unwrap();
+        let packets = client.send_application_frames(&[Frame::Stream { stream_id: 0, offset: 0, fin: false, data: frame }]).unwrap();
+        let mut request = crate::h3_connect::ConnectRequest::new(0, "relay.example:443", "/call", "https://chat.example").unwrap();
+        let mut decoded = None;
+        for packet in packets {
+            for f in server.receive_datagram(&packet).unwrap().application_frames {
+                if let Frame::Stream { stream_id, offset, fin, data } = f { decoded = request.receive(stream_id, offset, fin, &data).unwrap(); }
+            }
+        }
+        assert_eq!(decoded.unwrap()[0].value, "CONNECT");
+        let refused = crate::h3_connect::headers_frame(&[(":status", "403")]).unwrap();
+        let packets = server.send_application_frames(&[Frame::Stream { stream_id: 0, offset: 0, fin: true, data: refused }]).unwrap();
+        for packet in packets { assert!(client.receive_datagram(&packet).unwrap().application_frames.iter().any(|f| matches!(f, Frame::Stream { stream_id: 0, .. }))); }
+    }
+
+    #[tokio::test]
+    async fn h3_tls_and_critical_streams_cross_real_local_udp() {
+        use crate::h3_control::H3ControlConnection;
+        let (c, s) = configs();
+        let mut cc = (*c).clone(); cc.alpn_protocols = vec![b"h3".to_vec()];
+        let mut ss = (*s).clone(); ss.alpn_protocols = vec![b"h3".to_vec()];
+        let cid = vec![1; 8]; let sid = vec![2; 8]; let dcid = vec![3; 8];
+        let mut client = QuicHandshakeEndpoint::client_h3(Arc::new(cc), ServerName::try_from("localhost".to_owned()).unwrap(), dcid.clone(), cid.clone()).unwrap();
+        let mut server = QuicHandshakeEndpoint::server_h3(Arc::new(ss), dcid, cid, sid).unwrap();
+        let cs = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ss = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ca = cs.local_addr().unwrap(); let sa = ss.local_addr().unwrap();
+        async fn pump(socket: &tokio::net::UdpSocket, peer: std::net::SocketAddr, endpoint: &mut QuicHandshakeEndpoint, h3: &mut H3ControlConnection) {
+            let mut buffer = [0u8; 65536];
+            loop {
+                let Ok(Ok((n, source))) = tokio::time::timeout(Duration::from_millis(5), socket.recv_from(&mut buffer)).await else { break };
+                assert_eq!(source, peer);
+                let result = endpoint.receive_datagram(&buffer[..n]).unwrap();
+                for frame in result.application_frames {
+                    if let Frame::Stream { stream_id, offset, fin, data } = frame {
+                        h3.receive(stream_id, offset, fin, &data).unwrap();
+                    }
+                }
+                for packet in result.outbound { socket.send_to(&packet, peer).await.unwrap(); }
+            }
+        }
+        let mut ch = H3ControlConnection::new(true); let mut sh = H3ControlConnection::new(false);
+        for packet in client.start().unwrap() { cs.send_to(&packet, sa).await.unwrap(); }
+        for _ in 0..20 {
+            pump(&ss, ca, &mut server, &mut sh).await;
+            pump(&cs, sa, &mut client, &mut ch).await;
+            if client.is_ready() && server.is_ready() { break; }
+        }
+        assert!(client.is_ready() && server.is_ready());
+        for frame in ch.start().unwrap() {
+            for packet in client.send_application_frames(&[frame]).unwrap() { cs.send_to(&packet, sa).await.unwrap(); }
+        }
+        for frame in sh.start().unwrap() {
+            for packet in server.send_application_frames(&[frame]).unwrap() { ss.send_to(&packet, ca).await.unwrap(); }
+        }
+        pump(&ss, ca, &mut server, &mut sh).await;
+        pump(&cs, sa, &mut client, &mut ch).await;
+        assert_eq!(ch.settings(), Some(&[][..]));
+        assert_eq!(sh.settings(), Some(&[][..]));
     }
 
     #[test]
@@ -2595,9 +2893,7 @@ mod tests {
             fin: true,
             data: vec![0x44, 0x45],
         };
-        client
-            .send_application_frames(&[frame])
-            .expect("the extended window is spendable");
+        client.send_application_frames(&[frame]).expect("the extended window is spendable");
     }
 
     #[test]
@@ -2614,6 +2910,62 @@ mod tests {
             assert_eq!(flow.sent(), 0);
             assert_eq!(flow.send_remaining(), limit);
         }
+    }
+
+    #[test]
+    fn connection_credit_tracks_highest_offsets_including_reordered_and_duplicate_data() {
+        let (mut client, mut server) = handshaken_pair();
+        let send = |client: &mut QuicHandshakeEndpoint, server: &mut QuicHandshakeEndpoint, id, offset, data: &[u8], fin| {
+            let frames = [Frame::Stream { stream_id: id, offset, fin, data: data.to_vec() }];
+            for packet in client.send_application_frames(&frames).unwrap() {
+                server.receive_datagram(&packet).unwrap();
+            }
+        };
+        send(&mut client, &mut server, 0, 80, &[7; 20], false);
+        assert_eq!((client.flow_control().sent(), server.flow_control().received()), (100, 100));
+        send(&mut client, &mut server, 0, 0, &[7; 40], false);
+        send(&mut client, &mut server, 0, 80, &[7; 20], false);
+        assert_eq!((client.flow_control().sent(), server.flow_control().received()), (100, 100));
+        send(&mut client, &mut server, 2, 10, &[9; 10], true);
+        send(&mut client, &mut server, 2, 0, &[9; 10], false);
+        send(&mut client, &mut server, 2, 10, &[9; 10], true);
+        assert_eq!((client.flow_control().sent(), server.flow_control().received()), (120, 120));
+        assert_eq!(server.stream_flow().opened_by_peer(), 1);
+    }
+
+    #[test]
+    fn reset_final_size_is_charged_once_and_conflicts_fail_closed() {
+        let (mut client, mut server) = handshaken_pair();
+        let frame = Frame::Stream { stream_id: 2, offset: 0, fin: false, data: vec![1; 10] };
+        let packet = client.send_application_frames(&[frame]).unwrap().remove(0);
+        server.receive_datagram(&packet).unwrap();
+        let reset = Frame::ResetStream { stream_id: 2, application_error_code: 0, final_size: 100 };
+        let packet = client.send_application_frames(std::slice::from_ref(&reset)).unwrap().remove(0);
+        server.receive_datagram(&packet).unwrap();
+        assert_eq!(server.flow_control().received(), 100);
+        let packet = client.send_application_frames(&[reset]).unwrap().remove(0);
+        assert!(server.receive_datagram(&packet).unwrap().application_frames.is_empty());
+        assert_eq!(server.flow_control().received(), 100);
+        let late = Frame::Stream { stream_id: 2, offset: 10, fin: false, data: vec![7; 20] };
+        let packet = client.encode_frames(EncryptionLevel::OneRtt, &[late]).unwrap();
+        assert!(server.receive_datagram(&packet).unwrap().application_frames.is_empty());
+        assert_eq!(server.flow_control().received(), 100);
+        let bad = Frame::ResetStream { stream_id: 2, application_error_code: 0, final_size: 101 };
+        assert!(client.send_application_frames(std::slice::from_ref(&bad)).is_err());
+        let packet = client.encode_frames(EncryptionLevel::OneRtt, &[bad]).unwrap();
+        assert!(server.receive_datagram(&packet).is_err());
+    }
+
+    #[test]
+    fn peer_cannot_write_or_grant_credit_to_wrong_unidirectional_stream() {
+        let (mut client, mut server) = handshaken_pair();
+        let illegal = Frame::Stream { stream_id: 3, offset: 0, fin: false, data: vec![1] };
+        assert!(client.send_application_frames(&[illegal]).is_err());
+        let packet = client.encode_frames(EncryptionLevel::OneRtt, &[Frame::Stream { stream_id: 3, offset: 0, fin: false, data: vec![1] }]).unwrap();
+        assert!(server.receive_datagram(&packet).is_err());
+        let (mut client, mut server) = handshaken_pair();
+        let packet = client.encode_frames(EncryptionLevel::OneRtt, &[Frame::MaxStreamData { stream_id: 2, maximum: 999 }]).unwrap();
+        assert!(server.receive_datagram(&packet).is_err());
     }
 
     #[test]
@@ -2666,7 +3018,7 @@ mod tests {
                 matches!(frame, Frame::Stream { data, .. } if data.len() == 300)
             }));
         }
-        assert_eq!(server.flow_control().received(), 300);
+        assert_eq!(server.flow_control().received(), 1_500, "gaps count toward MAX_DATA");
     }
 
     /// RFC 9001 §4.9.2 / RFC 9002 §6.4: once the handshake is confirmed the Initial and
@@ -3309,9 +3661,34 @@ mod tests {
             response_events,
             vec![MoqtAdapterEvent::RequestResponse {
                 stream_id: 0,
-                response: error_response,
+                response: error_response.clone(),
             }]
         );
+
+        // More than the initial 16 bidi streams: every fully reassembled request
+        // and finished response returns peer stream credit. A native audio session
+        // must not stall after its first handful of track requests/retries.
+        for n in 1..25u64 {
+            let stream_id = n * 4;
+            let request = crate::quic_moq::MoqtRequest::Subscribe(moqt::SubscribeMessage {
+                request_id: 41 + n,
+                track: moqt::FullTrackName::new(vec![b"serein".to_vec()], b"audio".to_vec()).unwrap(),
+                parameters: Vec::new(),
+            });
+            for packet in client.send_request(stream_id, request, true).unwrap() {
+                client_socket.send_to(&packet, server_addr).await.unwrap();
+            }
+            let (events, _) = pump_udp(&server_socket, client_addr, &mut server).await;
+            assert!(events.iter().any(|event| matches!(event, MoqtAdapterEvent::Request { stream_id: got, .. } if *got == stream_id)));
+            for packet in server.send_request_response(stream_id, error_response.clone(), true).unwrap() {
+                server_socket.send_to(&packet, client_addr).await.unwrap();
+            }
+            let (events, _) = pump_udp(&client_socket, server_addr, &mut client).await;
+            assert!(events.iter().any(|event| matches!(event, MoqtAdapterEvent::RequestResponse { stream_id: got, .. } if *got == stream_id)));
+            // Response ACKs trigger server output, including MAX_STREAMS_BIDI.
+            pump_udp(&server_socket, client_addr, &mut server).await;
+            pump_udp(&client_socket, server_addr, &mut client).await;
+        }
 
         let object = serein_core::quic::moqt_datagram::ObjectDatagram {
             track_alias: 7,

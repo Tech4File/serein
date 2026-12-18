@@ -212,7 +212,7 @@ test('the page loads the picker and wires it to the call surface', () => {
   assert.ok(/id="addPersonPicker"/.test(index), 'the mount point exists');
   assert.ok(/id="callAddPerson"/.test(index), 'the call surface has an add-person control');
   assert.ok(/openAddPerson/.test(app) && /closeAddPerson/.test(app), 'app.js opens and closes it');
-  assert.ok(/groupCallsAvailable:false/.test(app), 'the page states group calling is off');
+  assert.ok(/groupCallsAvailable:\s*false/.test(app), 'the page states group calling is off');
   assert.ok(/group calling is not available in this build/.test(app), 'and says so in words');
   assert.ok(/add-person-picker/.test(fs.readFileSync(path.join(__dirname, '..', 'experience.css'), 'utf8')),
     'the picker is styled');

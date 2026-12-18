@@ -1,17 +1,8 @@
 #!/usr/bin/env bash
-# Prove the Codespace can actually carry a call, from inside the container.
-#
-# What this checks, in order, and why each step is separate:
-#   1. the API answers /healthz                         (the process is alive)
-#   2. the QUIC/MOQT relay is configured and listening   (calls have a transport at all)
-#   3. TLS material for the relay is usable              (the listener refuses to start without it)
-#   4. the native companion binary exists                (the browser has no transport of its own)
-#   5. the Web client serves the call modules            (the page really ships the code above)
-#
-# It deliberately does not attempt a two-account call: that needs two provisioned accounts,
-# and `scripts/qa/provision_two_accounts.py` plus `scripts/qa/e2e_live_call.cjs` do it
-# properly. This script answers one question -- "is calling wired in this workspace?" -- in a
-# few seconds, and says which step failed instead of failing generically.
+# Diagnose local call prerequisites without claiming end-to-end readiness.
+# Browser calling requires the in-progress WebTransport/HTTP3 server; a QUIC
+# listener alone or a built native client does not prove Web calling works.
+# This check does not start services or access account databases.
 #
 # Usage: bash scripts/codespaces-call-check.sh [api-port] [web-port] [quic-port]
 set -uo pipefail
@@ -100,9 +91,9 @@ fi
 PUBLIC_ENDPOINT="${SEREIN_QUIC_PUBLIC_ENDPOINT:-}"
 PUBLIC_HOST="${SEREIN_QUIC_PUBLIC_HOST:-}"
 if [[ -n "$PUBLIC_ENDPOINT" ]]; then
-  pass "tickets advertise a tunnelled relay at $PUBLIC_ENDPOINT"
+  info "this diagnostic shell configures SEREIN_QUIC_PUBLIC_ENDPOINT=$PUBLIC_ENDPOINT; the running API and external reachability have not been verified"
 elif [[ -n "$PUBLIC_HOST" ]]; then
-  pass "tickets advertise a tunnelled relay at $PUBLIC_HOST:$QUIC_PORT"
+  info "this diagnostic shell configures SEREIN_QUIC_PUBLIC_HOST=$PUBLIC_HOST; the running API and external reachability have not been verified"
 elif [[ -n "${CODESPACE_NAME:-}" ]]; then
   fail "no public relay endpoint is configured: Codespaces forwards TCP only, so calls reach this container but not your desk"
   info "attach a UDP tunnel (bash scripts/udp-tunnel.sh --check) and set SEREIN_QUIC_PUBLIC_ENDPOINT"
@@ -110,34 +101,23 @@ else
   info "no tunnelled endpoint configured; tickets name the origin host (fine for a host that has public UDP)"
 fi
 
-CALLER_CA="${SSL_CERT_FILE:-}"
-if [[ -n "$CALLER_CA" && -s "$CALLER_CA" ]]; then
-  pass "caller-side trust path present ($CALLER_CA)"
+# Browser trust is checked by the browser itself, not this shell's SSL_CERT_FILE.
+info "browser trust of the eventual WebTransport certificate must be verified on the browser device"
+WEBTRANSPORT_STATE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("webtransport", "unknown"))' "$RELAY_JSON")"
+if [[ "$WEBTRANSPORT_STATE" == "unknown" ]]; then
+  fail "the running API does not report WebTransport support; browser calling cannot be assumed ready"
 else
-  CA_FALLBACK="$ROOT/.devcontainer/tls/ca-cert.pem"
-  if [[ -s "$CA_FALLBACK" ]]; then
-    info "no SSL_CERT_FILE set; the companion will not trust the dev relay until it is. Use:"
-    info "  export SSL_CERT_FILE=$CA_FALLBACK"
-  else
-    fail "no development CA found, so a dev-signed relay certificate cannot be verified by the companion"
-  fi
+  fail "running API reports WebTransport=$WEBTRANSPORT_STATE; browser audio and video cannot start"
 fi
 
-# 4. Companion binary.
-if [[ -x "$ROOT/target/debug/serein_call_companion" || -x "$ROOT/target/release/serein_call_companion" ]]; then
-  pass "native companion binary is built"
-else
-  fail "native companion is not built (cargo build -p serein-api --bins); the browser has no transport without it"
-fi
-
-# 5. The Web client ships the call modules the companion talks to.
+# 5. Check local call module files (not proof that the browser fetched them).
 missing=()
-for module in call-session-control.js call-control-consumer.js call-handshake-coordinator.js \
+for module in web-call-transport.js call-session-control.js call-control-consumer.js call-handshake-coordinator.js \
   call-audio-session.js call-media-readiness.js call-permissions.js call-media-evidence.js; do
   [[ -s "$ROOT/frontend/web/$module" ]] || missing+=("$module")
 done
 if [[ ${#missing[@]} -eq 0 ]]; then
-  pass "Web call modules present ($WEB_PORT serves ${#missing[@]} missing)"
+  pass "Web call module files are present (serving and browser execution are not checked)"
 else
   fail "Web call modules missing: ${missing[*]}"
 fi
@@ -149,11 +129,11 @@ fi
 
 if [[ -n "${CODESPACE_NAME:-}" ]]; then
   info "Codespaces forwards TCP only: the forwarded browser URL reaches 5173/5000, not UDP $QUIC_PORT."
-  info "Calls must be tested from inside this container (or with a UDP-forwarding tunnel)."
+  info "An eventual WebTransport endpoint also needs browser-reachable UDP and a browser-trusted certificate."
 fi
 
 if [[ $failures -eq 0 ]]; then
-  echo "Call readiness: OK (transport, relay, certificate, companion and client modules all present)."
+  echo "Local prerequisites passed; this check does not prove a browser or device call."
   exit 0
 fi
 echo "Call readiness: $failures problem(s) above. Calls will not connect until they are fixed." >&2

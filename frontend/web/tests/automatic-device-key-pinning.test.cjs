@@ -9,9 +9,9 @@ test('all three clients check both key layers and automatically pin a first-seen
   const web = read('frontend/web/app.js');
   const android = read('apps/android/app/src/main/java/io/serein/chat/SereinChatEngine.java');
   const ios = read('apps/ios/SereinChat/SereinChatEngine.swift');
-  assert.match(web, /fingerprintDeviceKeyBundle\(entry\.public_key,entry\.layer2_public_key\)/);
-  assert.match(web, /const firstSeen=!trust/);
-  assert.match(web, /source:'app-first-use'/);
+  assert.match(web, /fingerprintDeviceKeyBundle\(entry\.public_key,\s*entry\.layer2_public_key\)/);
+  assert.match(web, /const firstSeen\s*=\s*!trust/);
+  assert.match(web, /source:\s*'app-first-use'/);
   assert.match(android, /fingerprintBundle\(jwk,layer2Jwk\)/);
   assert.match(android, /boolean firstSeen=trustedFingerprint\.isEmpty\(\);[\s\S]*?if\(firstSeen\)\{local\.trustDeviceIdentity\(contactId,id,fingerprint,ratchetVersion,keyEpoch,signingJwk\)/);
   assert.match(ios, /fingerprintBundle\(layer1: jwk, layer2: layer2JWK\)/);
@@ -23,9 +23,9 @@ test('fingerprint changes and capability downgrades block send/decrypt, while sa
   const web = read('frontend/web/app.js');
   const android = read('apps/android/app/src/main/java/io/serein/chat/SereinChatEngine.java');
   const ios = read('apps/ios/SereinChat/SereinChatEngine.swift');
-  assert.match(web, /const capabilityAccepted=\[2,3\]\.includes\(previousRatchetVersion\)&&ratchetVersion>=previousRatchetVersion/);
-  assert.match(web, /previousFingerprint===fingerprint&&capabilityAccepted/);
-  assert.match(web, /else if\(trusted\)\{trust=\{\.\.\.trust,fingerprint,ratchetVersion/);
+  assert.match(web, /const capabilityAccepted\s*=\s*\[2,\s*3\]\.includes\(previousRatchetVersion\)\s*&&\s*ratchetVersion\s*>=\s*previousRatchetVersion/);
+  assert.match(web, /previousFingerprint\s*===\s*fingerprint\s*&&\s*capabilityAccepted/);
+  assert.match(web, /else if\s*\(trusted\)\s*\{\s*trust\s*=\s*\{\s*\.\.\.trust,\s*fingerprint,\s*ratchetVersion/);
   assert.match(web, /Changed key · sending blocked/);
   assert.match(android, /boolean capabilityAccepted=\(pinnedVersion==2\|\|pinnedVersion==3\)&&ratchetVersion>=pinnedVersion/);
   assert.match(android, /sameFingerprint&&capabilityAccepted&&signerMatches&&legacyBootstrapAccepted/);
@@ -40,9 +40,9 @@ test('clients and server reject unsupported key algorithms, ratchet capabilities
   const android = read('apps/android/app/src/main/java/io/serein/chat/SereinChatEngine.java');
   const ios = read('apps/ios/SereinChat/SereinChatEngine.swift');
   const backend = read('backend/src/main.rs');
-  assert.match(web, /entry\.algorithm!=='ECDH-P256'/);
-  assert.match(web, /if\(!\[2,3\]\.includes\(ratchetVersion\)\)/);
-  assert.match(web, /peer\.ratchetVersion!==3\|\|!window\.SereinCore\?\.wasmActive/);
+  assert.match(web, /entry\.algorithm\s*!==\s*'ECDH-P256'/);
+  assert.match(web, /if\s*\(!\[2,\s*3\]\.includes\(ratchetVersion\)\)/);
+  assert.match(web, /peer\.ratchetVersion\s*!==\s*3\s*\|\|\s*!window\.SereinCore\?\.wasmActive/);
   assert.match(android, /if\(ratchetVersion!=2&&ratchetVersion!=3\)/);
   assert.match(ios, /guard ratchetVersion == 2 \|\| ratchetVersion == 3/);
   assert.match(backend, /parse_p256_public_jwk\s*\(\s*layer1\s*\)\s*\?\s*;\s*parse_p256_public_jwk\s*\(\s*layer2\s*\)\s*\?/);

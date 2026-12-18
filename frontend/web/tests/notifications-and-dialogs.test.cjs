@@ -15,9 +15,9 @@ test('connection request dialog close and cancel bypass required-field validatio
   assert.match(dialog, /id="contactClose"[^>]*type="button"/);
   assert.match(dialog, /id="contactCancel"[^>]*type="button"/);
   assert.match(dialog, /<button id="contactSubmit" class="btn btn-primary" type="submit" disabled>Find profile<\/button>/);
-  assert.match(js, /\$\('contactClose'\)\.addEventListener\('click',\(\)=>el\.contactDialog\.close\(\)\)/);
-  assert.match(js, /\$\('contactCancel'\)\.addEventListener\('click',\(\)=>el\.contactDialog\.close\(\)\)/);
-  assert.match(js, /async function addContact\(event\)\{event\.preventDefault\(\)/);
+  assert.match(js, /\$\('contactClose'\)\.addEventListener\('click',\s*\(\)\s*=>\s*el\.contactDialog\.close\(\)\)/);
+  assert.match(js, /\$\('contactCancel'\)\.addEventListener\('click',\s*\(\)\s*=>\s*el\.contactDialog\.close\(\)\)/);
+  assert.match(js, /async function addContact\(event\)\s*\{\s*event\.preventDefault\(\)/);
 });
 
 test('web notification control requests permission from an explicit user action and reports denied state', () => {
@@ -27,13 +27,13 @@ test('web notification control requests permission from an explicit user action 
   assert.match(html, /id="notificationToggle"[^>]*type="button"/);
   assert.match(js, /async function toggleBrowserNotifications\(\)/);
   assert.match(js, /Notification\.requestPermission\(\)/);
-  assert.match(js, /permission==='denied'/);
+  assert.match(js, /permission\s*===\s*'denied'/);
   assert.match(js, /browser’s address bar or settings/);
-  assert.match(js, /Notification\.permission==='granted'/);
+  assert.match(js, /Notification\.permission\s*===\s*'granted'/);
   assert.match(html, /id="notificationSoundToggle"/);
   assert.match(js, /function playIncomingTone\(\)/);
   assert.match(js, /function notifyIncomingMessage\(contact\)/);
-  assert.match(js, /if\(liveSocketPacket\)notifyIncomingMessage\(contact\)/);
+  assert.match(js, /if\s*\(liveSocketPacket\)\s*notifyIncomingMessage\(contact\)/);
 });
 
 test('Android requests runtime notification permission and exposes a real sound preference', () => {

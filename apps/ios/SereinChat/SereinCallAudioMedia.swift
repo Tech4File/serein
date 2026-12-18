@@ -1,6 +1,30 @@
 import AVFoundation
 import Foundation
 
+/// Bounds immutable capture buffers waiting to cross from the audio callback to
+/// the main actor. A stalled UI must not retain unbounded microphone samples.
+private final class SereinCallAudioCaptureMailbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outstanding = 0
+    private var closed = false
+    private let limit = 8
+
+    func reserve() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed, outstanding < limit else { return false }
+        outstanding += 1
+        return true
+    }
+    func release() {
+        lock.lock(); defer { lock.unlock() }
+        outstanding = max(0, outstanding - 1)
+    }
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        closed = true
+    }
+}
+
 /// Real iOS audio media plane for authenticated Serein calls.
 ///
 /// Audio profile **2** is raw little-endian mono PCM16 at 16 kHz in 20 ms
@@ -25,6 +49,9 @@ final class SereinCallAudioMedia {
     static let publishAlias: UInt64 = 1
     private static let maxQueuedFrames = 8
     private static let maxInboundBytes = 4 * SereinCallAudioMedia.frameBytes
+    private static let maxScheduledPlaybackFrames = 6
+    private static let trackSetupTimeout: TimeInterval = 8
+    private static let trackRetryNanos: UInt64 = 200_000_000
 
     struct Listener {
         let onStatus: (String) -> Void
@@ -45,6 +72,7 @@ final class SereinCallAudioMedia {
     private let player = AVAudioPlayerNode()
     private let outputFormat: AVAudioFormat?
     private let lock = NSRecursiveLock()
+    private let captureMailbox = SereinCallAudioCaptureMailbox()
     private var converter: AVAudioConverter?
     private var reassembler: SereinCoreBridge.CallPacketReassembler?
     private var captureBuffer = Data()
@@ -56,11 +84,18 @@ final class SereinCallAudioMedia {
     private var subscribeReady = false
     private var sentAny = false
     private var receivedAny = false
+    private var readinessReported = false
     private var draining = false
     private var started = false
     private var closed = false
     private var muted = false
     private var speakerEnabled = false
+    private var engineStarted = false
+    private var trackDeadline: TimeInterval = 0
+    private var trackTimeoutTask: Task<Void, Never>?
+    private var retryTasks: [UInt8: Task<Void, Never>] = [:]
+    private var scheduledPlaybackFrames = 0
+    private var playbackGeneration: UInt64 = 0
 
     init(controller: SereinCallConnectionController,
          outbound: SereinCoreBridge.CallMediaSession,
@@ -88,30 +123,68 @@ final class SereinCallAudioMedia {
         guard !started, !closed else { throw SereinCoreBridge.RatchetError.operationFailed }
         guard SereinCallAudioMedia.audioProfile == 2 else { throw SereinCoreBridge.RatchetError.invalidInput }
         let session = AVAudioSession.sharedInstance()
-        guard await Self.requestMicrophonePermission() else {
+        guard session.recordPermission == .granted else {
             throw NSError(domain: "SereinCallAudio", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Microphone access was not granted, so no audio is captured or sent."])
         }
-        guard !closed else { throw SereinCoreBridge.RatchetError.unavailable }
+        // CallKit owns AVAudioSession activation. This leg only owns its audio engine.
         do {
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
-            try session.setActive(true)
+            reassembler = try SereinCoreBridge.CallPacketReassembler()
+            started = true
+            trackDeadline = ProcessInfo.processInfo.systemUptime + Self.trackSetupTimeout
+            trackTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(Self.trackSetupTimeout * 1_000_000_000))
+                guard !Task.isCancelled, let self, !self.closed,
+                      !self.publishReady || !self.subscribeReady else { return }
+                self.fail("The hub did not authorize both audio tracks before the setup deadline. Try the call again.")
+            }
+            listener.onStatus("Requesting encrypted MOQT audio tracks; not connected.")
+            try await requestTrack(operation: 1)
+            guard !closed else { throw SereinCoreBridge.RatchetError.unavailable }
+            try await requestTrack(operation: 2)
+            guard !closed else { throw SereinCoreBridge.RatchetError.unavailable }
+            try startMediaIfAuthorized()
         } catch {
-            throw NSError(domain: "SereinCallAudio", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "The iOS audio session could not be activated for this call."])
+            stop()
+            throw error
         }
-        reassembler = try SereinCoreBridge.CallPacketReassembler()
-        listener.onStatus("Requesting encrypted MOQT audio tracks…")
-        try await controller.requestTrack(operation: 1, callID: callID, membershipEpoch: membershipEpoch,
-            trackDeviceID: localDeviceID, peerDeviceID: peerDeviceID, mediaKind: Self.audioKind,
-            trackAlias: Self.publishAlias)
-        guard !closed else { throw SereinCoreBridge.RatchetError.unavailable }
-        try await controller.requestTrack(operation: 2, callID: callID, membershipEpoch: membershipEpoch,
-            trackDeviceID: peerDeviceID, peerDeviceID: localDeviceID, mediaKind: Self.audioKind,
-            trackAlias: 0)
-        guard !closed else { throw SereinCoreBridge.RatchetError.unavailable }
+    }
+
+    private func requestTrack(operation: UInt8) async throws {
+        guard started, !closed, operation == 1 || operation == 2 else {
+            throw SereinCoreBridge.RatchetError.unavailable
+        }
+        try await controller.requestTrack(operation: operation, callID: callID,
+            membershipEpoch: membershipEpoch,
+            trackDeviceID: operation == 1 ? localDeviceID : peerDeviceID,
+            peerDeviceID: operation == 1 ? peerDeviceID : localDeviceID,
+            mediaKind: Self.audioKind, trackAlias: operation == 1 ? Self.publishAlias : 0)
+    }
+
+    private func retryTrack(operation: UInt8) {
+        guard !closed, started, retryTasks[operation] == nil else { return }
+        guard ProcessInfo.processInfo.systemUptime + 0.2 < trackDeadline else {
+            fail("The hub did not authorize the audio track. Try the call again.")
+            return
+        }
+        listener.onStatus("Waiting for authenticated audio track authorization; not connected.")
+        retryTasks[operation] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.trackRetryNanos)
+            guard !Task.isCancelled, let self, !self.closed, self.started else { return }
+            self.retryTasks[operation] = nil
+            guard ProcessInfo.processInfo.systemUptime < self.trackDeadline,
+                  !(operation == 1 ? self.publishReady : self.subscribeReady) else { return }
+            do { try await self.requestTrack(operation: operation) }
+            catch { if !self.closed { self.fail("The authenticated audio track could not be retried.") } }
+        }
+    }
+
+    private func startMediaIfAuthorized() throws {
+        guard started, !closed, publishReady, subscribeReady, !engineStarted else { return }
+        trackTimeoutTask?.cancel()
+        trackTimeoutTask = nil
         try startEngine()
-        started = true
+        engineStarted = true
         listener.onStatus("Microphone capture is active. Encrypted audio is not yet verified in both directions.")
     }
 
@@ -128,11 +201,17 @@ final class SereinCallAudioMedia {
         engine.connect(player, to: engine.mainMixerNode, format: outputFormat)
         // The tap runs on a realtime audio thread, so it only uses the captured
         // converter/format and hands an immutable Data value to the main actor.
+        let mailbox = captureMailbox
         input.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { [weak self] buffer, _ in
-            guard let self else { return }
-            let pcm = Self.convertToPCM16(buffer, using: converter, to: outputFormat)
-            guard let pcm, !pcm.isEmpty else { return }
-            DispatchQueue.main.async { self.ingest(pcm) }
+            guard self != nil, mailbox.reserve() else { return }
+            guard let pcm = Self.convertToPCM16(buffer, using: converter, to: outputFormat), !pcm.isEmpty else {
+                mailbox.release()
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                defer { mailbox.release() }
+                self?.ingest(pcm)
+            }
         }
         tapInstalled = true
         engine.prepare()
@@ -173,7 +252,10 @@ final class SereinCallAudioMedia {
     }
 
     private func enqueue(_ frame: Data) {
-        if queuedFrames.count >= Self.maxQueuedFrames { queuedFrames.removeFirst() } // shed rather than grow
+        if queuedFrames.count >= Self.maxQueuedFrames {
+            var stale = queuedFrames.removeFirst()
+            stale.resetBytes(in: 0..<stale.count) // shed rather than accumulate plaintext
+        }
         queuedFrames.append(frame)
         drainOutbound()
     }
@@ -228,19 +310,31 @@ final class SereinCallAudioMedia {
 
     /// Returns true when the event belonged to the call media plane.
     func handle(_ event: [String: Any]) -> Bool {
-        guard !closed, let kind = event["kind"] as? String else { return false }
+        guard !closed, (event["media_kind"] as? NSNumber)?.uint8Value == Self.audioKind,
+              let kind = event["kind"] as? String else { return false }
         switch kind {
         case "publish_ok":
-            guard (event["track_alias"] as? NSNumber)?.uint64Value == Self.publishAlias else { return true }
+            guard (event["membership_epoch"] as? NSNumber)?.uint64Value == membershipEpoch,
+                  (event["track_alias"] as? NSNumber)?.uint64Value == Self.publishAlias else { return false }
             publishReady = true
+            do { try startMediaIfAuthorized() } catch { fail("Audio capture could not start after track authorization.") }
             return true
         case "subscribe_ok":
-            guard let alias = (event["track_alias"] as? NSNumber)?.uint64Value, alias > 0 else { return true }
+            guard (event["membership_epoch"] as? NSNumber)?.uint64Value == membershipEpoch,
+                  let alias = (event["track_alias"] as? NSNumber)?.uint64Value, alias > 0 else { return false }
             remoteAlias = alias
             subscribeReady = true
+            do { try startMediaIfAuthorized() } catch { fail("Audio capture could not start after track authorization.") }
             return true
         case "request_error":
-            fail("The hub rejected an audio track request (\(event["reason"] as? String ?? "no reason given")).")
+            guard (event["membership_epoch"] as? NSNumber)?.uint64Value == membershipEpoch,
+                  let operation = (event["operation"] as? NSNumber)?.uint8Value,
+                  operation == 1 || operation == 2 else { return false }
+            if (event["error_code"] as? NSNumber)?.uint64Value == 1 {
+                retryTrack(operation: operation)
+            } else {
+                fail("The hub rejected an audio track request (\(event["reason"] as? String ?? "no reason given")).")
+            }
             return true
         case "object":
             guard receiveObject(event) else { return true }
@@ -251,8 +345,9 @@ final class SereinCallAudioMedia {
     }
 
     private func receiveObject(_ event: [String: Any]) -> Bool {
-        guard started, let reassembler, subscribeReady else { return false }
-        guard (event["group_id"] as? NSNumber)?.uint64Value == membershipEpoch,
+        guard started, engineStarted, let reassembler, subscribeReady else { return false }
+        guard (event["group_id"] as? NSNumber)?.uint64Value == membershipEpoch, let remoteAlias,
+              (event["track_alias"] as? NSNumber)?.uint64Value == remoteAlias,
               let objectID = (event["object_id"] as? NSNumber)?.uint64Value,
               let payloadText = event["payload_b64"] as? String else { return false }
         do {
@@ -269,7 +364,8 @@ final class SereinCallAudioMedia {
             guard clear.count >= 2, clear.count % 2 == 0, clear.count <= Self.maxInboundBytes else {
                 throw SereinCoreBridge.RatchetError.invalidInput
             }
-            guard play(clear) else { throw SereinCoreBridge.RatchetError.operationFailed }
+            guard let scheduled = play(clear) else { return true } // bounded playout overflow: shed live audio
+            guard scheduled else { throw SereinCoreBridge.RatchetError.operationFailed }
             if !receivedAny {
                 receivedAny = true
                 listener.onStatus("Authenticated remote audio was decrypted and scheduled for playback.")
@@ -282,9 +378,12 @@ final class SereinCallAudioMedia {
         }
     }
 
-    private func play(_ pcm: Data) -> Bool {
+    // nil means a valid authenticated frame was intentionally dropped to bound
+    // playout latency; false means an actual playback setup failure.
+    private func play(_ pcm: Data) -> Bool? {
         guard let outputFormat, !pcm.isEmpty else { return false }
         let frames = AVAudioFrameCount(pcm.count / 2)
+        guard scheduledPlaybackFrames + Int(frames) <= Self.maxScheduledPlaybackFrames * Self.frameSamples else { return nil }
         guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frames) else { return false }
         buffer.frameLength = frames
         guard let destination = buffer.int16ChannelData?[0] else { return false }
@@ -294,13 +393,21 @@ final class SereinCallAudioMedia {
             return true
         }
         guard copied else { return false }
-        player.scheduleBuffer(buffer, completionHandler: nil)
+        scheduledPlaybackFrames += Int(frames)
+        let generation = playbackGeneration
+        player.scheduleBuffer(buffer) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackGeneration == generation else { return }
+                self.scheduledPlaybackFrames = max(0, self.scheduledPlaybackFrames - Int(frames))
+            }
+        }
         if !player.isPlaying { player.play() }
         return true
     }
 
     private func announceReadyIfPossible() {
-        guard sentAny, receivedAny, publishReady, subscribeReady else { return }
+        guard sentAny, receivedAny, publishReady, subscribeReady, !readinessReported, !closed else { return }
+        readinessReported = true
         listener.onReady()
     }
 
@@ -326,7 +433,18 @@ final class SereinCallAudioMedia {
         guard !closed else { return }
         closed = true
         started = false
+        captureMailbox.invalidate()
+        trackTimeoutTask?.cancel()
+        trackTimeoutTask = nil
+        retryTasks.values.forEach { $0.cancel() }
+        retryTasks.removeAll()
+        playbackGeneration &+= 1
+        scheduledPlaybackFrames = 0
         lock.lock()
+        for index in queuedFrames.indices {
+            let count = queuedFrames[index].count
+            queuedFrames[index].resetBytes(in: 0..<count)
+        }
         queuedFrames.removeAll()
         captureBuffer.resetBytes(in: 0..<captureBuffer.count)
         captureBuffer.removeAll(keepingCapacity: false)
@@ -334,7 +452,6 @@ final class SereinCallAudioMedia {
         if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
         player.stop()
         engine.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         reassembler = nil
         remoteAlias = nil
         publishReady = false
@@ -347,13 +464,6 @@ final class SereinCallAudioMedia {
         listener.onFailure(message)
     }
 
-    private static func requestMicrophonePermission() async -> Bool {
-        await withCheckedContinuation { continuation in
-            AVAudioSession.sharedInstance().requestRecordPermission { granted in
-                continuation.resume(returning: granted)
-            }
-        }
-    }
 
     private static func decodeCanonicalBase64URL(_ value: String) throws -> Data {
         guard !value.isEmpty, value.count <= 4_096, value.count % 4 != 1,

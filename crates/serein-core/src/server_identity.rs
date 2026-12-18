@@ -15,6 +15,10 @@ const MAGIC: &[u8; 4] = b"SRID";
 const VERSION: u8 = 1;
 const DOMAIN: &[u8] = b"Serein/server-identity-certificate/v1\0";
 const PROOF_DOMAIN: &[u8] = b"Serein/server-identity-proof/v1\0";
+const WT_BINDING_DOMAIN: &[u8] = b"Serein/webtransport-endpoint-binding/v1\0";
+/// Longest validity accepted for a browser endpoint binding. Browsers cap pinned
+/// `serverCertificateHashes` leaves at 14 days; the binding never outlives that.
+pub const MAX_WEBTRANSPORT_BINDING_SECONDS: u64 = 14 * 24 * 60 * 60;
 const PUBKEY_LEN: usize = 65;
 const MIN_SIGNATURE_LEN: usize = 8;
 const MAX_SIGNATURE_LEN: usize = 72;
@@ -223,6 +227,28 @@ impl ServerIdentityCertificate {
         Ok(message)
     }
 
+    /// Verify a signed WebTransport endpoint binding against this (already
+    /// pinned and update-verified) identity. Fails closed on any mismatch.
+    pub fn verify_webtransport_binding(
+        &self,
+        binding: &WebTransportBinding,
+        challenge: &[u8],
+        now_unix_seconds: u64,
+        signature_der: &[u8],
+    ) -> Result<(), ServerIdentityError> {
+        binding.validate(now_unix_seconds)?;
+        let message = binding.signing_bytes(&self.server_id, self.generation, challenge)?;
+        let key = parse_public_key(&self.identity_public_key)
+            .map_err(|_| ServerIdentityError::InvalidIdentity)?;
+        if !(MIN_SIGNATURE_LEN..=MAX_SIGNATURE_LEN).contains(&signature_der.len()) {
+            return Err(ServerIdentityError::InvalidServerProof);
+        }
+        let signature = Signature::from_der(signature_der)
+            .map_err(|_| ServerIdentityError::InvalidServerProof)?;
+        key.verify(&message, &signature)
+            .map_err(|_| ServerIdentityError::InvalidServerProof)
+    }
+
     pub fn server_id(&self) -> &[u8; 16] {
         &self.server_id
     }
@@ -324,6 +350,70 @@ impl ServerIdentityPin {
     }
     pub fn recovery_public_key(&self) -> &[u8; PUBKEY_LEN] {
         &self.recovery_public_key
+    }
+}
+
+/// The exact WebTransport endpoint a browser may use for one pinned server
+/// identity. The identity key signs: origin, authority (host:port), path,
+/// required MOQT protocol, SHA-256 of the TLS leaf certificate, validity window,
+/// server id/generation and a fresh client challenge. A browser passes the
+/// certificate hash to `serverCertificateHashes` only after this verifies, so
+/// that option is never trusted on its own.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WebTransportBinding {
+    pub origin: String,
+    pub authority: String,
+    pub path: String,
+    pub protocol: String,
+    pub certificate_sha256: [u8; 32],
+    pub not_before: u64,
+    pub not_after: u64,
+}
+
+impl WebTransportBinding {
+    pub fn validate(&self, now: u64) -> Result<(), ServerIdentityError> {
+        let ascii = |value: &str, max: usize| {
+            !value.is_empty() && value.len() <= max
+                && value.bytes().all(|b| b.is_ascii_graphic())
+        };
+        if !ascii(&self.origin, 2048) || !self.origin.starts_with("https://")
+            || self.origin[8..].contains(['/', '?', '#', '@'])
+            || !ascii(&self.authority, 260) || self.authority.contains(['/', '?', '#', '@'])
+            || !ascii(&self.path, 256) || !self.path.starts_with('/') || self.path.contains(['?', '#'])
+            || self.protocol != "moqt-22"
+            || self.certificate_sha256 == [0; 32]
+            || self.not_after <= self.not_before
+            || self.not_after - self.not_before > MAX_WEBTRANSPORT_BINDING_SECONDS
+            || now < self.not_before || now >= self.not_after
+        {
+            return Err(ServerIdentityError::InvalidServerProof);
+        }
+        Ok(())
+    }
+
+    /// Canonical length-prefixed statement shared by signer and verifiers.
+    pub fn signing_bytes(
+        &self,
+        server_id: &[u8; 16],
+        generation: u64,
+        challenge: &[u8],
+    ) -> Result<Vec<u8>, ServerIdentityError> {
+        if challenge.len() != 32 {
+            return Err(ServerIdentityError::InvalidServerProof);
+        }
+        let mut out = Vec::with_capacity(WT_BINDING_DOMAIN.len() + 2700);
+        out.extend_from_slice(WT_BINDING_DOMAIN);
+        out.extend_from_slice(server_id);
+        out.extend_from_slice(&generation.to_be_bytes());
+        for field in [&self.origin, &self.authority, &self.path, &self.protocol] {
+            out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+            out.extend_from_slice(field.as_bytes());
+        }
+        out.extend_from_slice(&self.certificate_sha256);
+        out.extend_from_slice(&self.not_before.to_be_bytes());
+        out.extend_from_slice(&self.not_after.to_be_bytes());
+        out.extend_from_slice(challenge);
+        Ok(out)
     }
 }
 
@@ -464,6 +554,151 @@ pub unsafe extern "C" fn serein_server_identity_verify_proof(
             .verify_server_proof(challenge, signature)
             .is_ok(),
     )
+}
+
+/// Verify a server-signed WebTransport endpoint binding for the browser (WASM)
+/// and native callers. `pin` must already reflect this exact certificate (the
+/// caller ran bootstrap/update first); a rollback or other server fails closed.
+/// Returns 1 only when the pinned identity signed exactly these values with the
+/// caller's fresh 32-byte challenge, and `now` is inside the short window.
+/// # Safety
+/// Non-null input pointers must reference the declared readable ranges.
+#[no_mangle]
+pub unsafe extern "C" fn serein_server_identity_verify_webtransport_binding(
+    certificate: *const u8,
+    certificate_len: usize,
+    pin: *const u8,
+    pin_len: usize,
+    origin: *const u8,
+    origin_len: usize,
+    authority: *const u8,
+    authority_len: usize,
+    path: *const u8,
+    path_len: usize,
+    certificate_sha256: *const u8,
+    not_before: u64,
+    not_after: u64,
+    now: u64,
+    challenge: *const u8,
+    challenge_len: usize,
+    signature: *const u8,
+    signature_len: usize,
+) -> u8 {
+    if [certificate, pin, origin, authority, path, certificate_sha256, challenge, signature]
+        .iter()
+        .any(|pointer| pointer.is_null())
+        || certificate_len > SERVER_IDENTITY_CERTIFICATE_MAX_BYTES
+        || pin_len != 94
+        || origin_len > 2048
+        || authority_len > 260
+        || path_len > 256
+        || challenge_len != 32
+        || !(MIN_SIGNATURE_LEN..=MAX_SIGNATURE_LEN).contains(&signature_len)
+    {
+        return 0;
+    }
+    let text = |pointer: *const u8, len: usize| {
+        core::str::from_utf8(unsafe { core::slice::from_raw_parts(pointer, len) })
+            .ok()
+            .map(str::to_owned)
+    };
+    let (Some(origin), Some(authority), Some(path)) = (
+        text(origin, origin_len),
+        text(authority, authority_len),
+        text(path, path_len),
+    ) else {
+        return 0;
+    };
+    let Ok(certificate) = ServerIdentityCertificate::decode(unsafe {
+        core::slice::from_raw_parts(certificate, certificate_len)
+    }) else {
+        return 0;
+    };
+    let Ok(mut current) =
+        ServerIdentityPin::decode(unsafe { core::slice::from_raw_parts(pin, pin_len) })
+    else {
+        return 0;
+    };
+    if certificate.verify_update(&mut current).is_err()
+        || current.generation() != certificate.generation()
+    {
+        return 0;
+    }
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(unsafe { core::slice::from_raw_parts(certificate_sha256, 32) });
+    let binding = WebTransportBinding {
+        origin,
+        authority,
+        path,
+        protocol: "moqt-22".to_owned(),
+        certificate_sha256: hash,
+        not_before,
+        not_after,
+    };
+    u8::from(
+        certificate
+            .verify_webtransport_binding(
+                &binding,
+                unsafe { core::slice::from_raw_parts(challenge, challenge_len) },
+                now,
+                unsafe { core::slice::from_raw_parts(signature, signature_len) },
+            )
+            .is_ok(),
+    )
+}
+
+#[cfg(test)]
+mod webtransport_binding_tests {
+    use super::*;
+    #[test]
+    fn binding_is_bound_to_every_field_and_window() {
+        let recovery = SigningKey::from_bytes((&[31u8; 32]).into()).unwrap();
+        let identity = SigningKey::from_bytes((&[32u8; 32]).into()).unwrap();
+        let public: [u8; PUBKEY_LEN] = identity
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        let certificate = ServerIdentityCertificate::issue([5; 16], 3, public, &recovery).unwrap();
+        let binding = WebTransportBinding {
+            origin: "https://chat.example".into(),
+            authority: "chat.example:4443".into(),
+            path: "/serein/webtransport/v1".into(),
+            protocol: "moqt-22".into(),
+            certificate_sha256: [9; 32],
+            not_before: 100,
+            not_after: 400,
+        };
+        let challenge = [0x33; 32];
+        let message = binding.signing_bytes(&[5; 16], 3, &challenge).unwrap();
+        let signature: Signature = identity.sign(&message);
+        let der = signature.to_der();
+        assert!(certificate
+            .verify_webtransport_binding(&binding, &challenge, 200, der.as_bytes())
+            .is_ok());
+        for changed in [
+            WebTransportBinding { origin: "https://evil.example".into(), ..binding.clone() },
+            WebTransportBinding { path: "/other".into(), ..binding.clone() },
+            WebTransportBinding { certificate_sha256: [8; 32], ..binding.clone() },
+            WebTransportBinding { protocol: "moqt-18".into(), ..binding.clone() },
+        ] {
+            assert!(certificate
+                .verify_webtransport_binding(&changed, &challenge, 200, der.as_bytes())
+                .is_err());
+        }
+        assert!(certificate
+            .verify_webtransport_binding(&binding, &[0x34; 32], 200, der.as_bytes())
+            .is_err());
+        assert!(certificate
+            .verify_webtransport_binding(&binding, &challenge, 400, der.as_bytes())
+            .is_err());
+        let too_long = WebTransportBinding {
+            not_after: 100 + MAX_WEBTRANSPORT_BINDING_SECONDS + 1,
+            ..binding
+        };
+        assert!(too_long.validate(200).is_err());
+    }
 }
 
 #[cfg(test)]

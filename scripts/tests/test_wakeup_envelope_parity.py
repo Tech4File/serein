@@ -97,10 +97,10 @@ class EnvelopeParityTests(unittest.TestCase):
         toast, not invent a caller, not silently drop it.
         """
         server = read(ROOT / "backend/src/main.rs")
-        self.assertIn("invitation: Option<serde_json::Value>", server)
-        self.assertIn("claimable_invitation", server)
+        self.assertIn("invitation: call_hub::CallEvent", server)
+        self.assertIn("claim_ring_event", server)
         hub = read(ROOT / "backend/src/call_hub.rs")
-        self.assertIn("pub fn claimable_invitation", hub)
+        self.assertIn("pub fn claim_ring_event", hub)
         self.assertIn("delivered_rings", hub)
 
         web = read(ROOT / "frontend/web/web-push.js")
@@ -122,8 +122,10 @@ class EnvelopeParityTests(unittest.TestCase):
         self.assertIn("offerWokenInvitation", coordinator)
         router = read(ROOT / "apps/ios/SereinChat/SereinWakeUpRouter.swift")
         # Apple's rule, and the honest one: report first, then refine or end.
+        self.assertIn("self?.reportWakeUp()", router)
         self.assertIn("reportIncoming", router)
-        self.assertIn("ringer.stop(reason: .remoteEnded)", router)
+        self.assertIn("ringer.stopWakeUp(callID: reportedCallID, reason: reason)", router)
+        self.assertIn("takeReportedCallID(for: event.callID)", coordinator)
 
     def test_the_service_worker_still_decodes_eighteen_bytes(self):
         worker = read(SW)

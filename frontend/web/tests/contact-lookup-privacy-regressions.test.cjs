@@ -39,11 +39,11 @@ test('Web lookup is exact-match and debounced, previews a profile card, and give
   assert.match(html, /Exact username or verified email/);
   assert.match(web, /function normalizeContactLookupIdentity/);
   assert.match(web, /function lookupContactIdentity/);
-  assert.match(web, /setTimeout\(run,500\)/);
+  assert.match(web, /setTimeout\(run,\s*500\)/);
   assert.match(web, /\/api\/v1\/contact-lookup\?identity=/);
   assert.match(web, /Available to receive a request/);
   assert.match(web, /Request sent · awaiting acceptance/);
-  assert.match(web, /relationship==='connected'\?'message'/);
+  assert.match(web, /relationship\s*===\s*'connected'\s*\?\s*'message'/);
   assert.match(web, /\/api\/v1\/contact-requests\/\$\{encodeURIComponent\(result\.request_id\)\}\/accept/);
   assert.match(web, /Request sent to @\$\{result\.username\}/);
   assert.match(css, /\.contact-lookup-card/);

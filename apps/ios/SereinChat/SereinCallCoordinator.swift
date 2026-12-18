@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Combine
 import CryptoKit
@@ -10,8 +11,7 @@ import CryptoKit
 /// verification and endpoint key confirmation, then the Opus/PCM audio media
 /// plane. `Connected` is reported only after both capture and playback frames
 /// have been proven in the shared core; until then the phase stays at
-/// `Connecting…`. Video and group media are absent, so their controls stay
-/// disabled instead of simulating a state this build cannot reach.
+/// `Connecting…`. Native video has separate readiness; group join remains disabled.
 /// Call state is volatile only: it is never persisted or written to the
 /// database, and no fallback transport, HTTP control path or P2P path exists.
 @MainActor
@@ -53,6 +53,9 @@ final class SereinCallCoordinator: ObservableObject {
     /// True when the ringing invitation belongs to a group call this build cannot join.
     @Published private(set) var incomingIsGroup = false
     @Published private(set) var hubMemberJoined = false
+    // The hub may admit a peer before this actor completes the pinned handshake.
+    // Hold the new epoch until the local setup transcript is initialized.
+    private var pendingJoinedEpoch: UInt64?
     @Published private(set) var incomingInvite: SereinCallHubEvent?
     /// An invitation that came from a wake-up claim and had no transport to be offered on yet.
     private var pendingWokenInvitation: SereinCallHubEvent?
@@ -61,6 +64,62 @@ final class SereinCallCoordinator: ObservableObject {
     @Published private(set) var mediaConnected = false
     @Published private(set) var muted = false
     @Published private(set) var speakerEnabled = false
+    private var mutedBeforeAudioDeactivation = false
+    private var resumeAudioOnSystemActivation = false
+    @Published private(set) var outgoingPreview: UInt8?
+    @Published private(set) var video: SereinCallVideoMedia?
+    @Published private(set) var remoteVideoVisible = false
+    @Published private(set) var cameraEnabled = false
+    @Published private(set) var videoStatus = ""
+    private var cameraConsent = false
+
+    /// CallKit may act only on this live conversation's current call.
+    var callKitActionAllowed: Bool { SereinCallKitRinger.activeCoordinator === self && phase.isBusy }
+    private var audioSessionActive = false
+    private var ownsAudioSession = false
+    private var requestedCallKitVideo: Bool?
+
+    func setMutedFromCallKit(_ value: Bool) {
+        guard phase == .connected, let audio else { return }
+        audio.setMuted(value)
+        muted = audio.isMuted
+    }
+
+    func audioSessionActivated() {
+        audioSessionActive = true
+        if resumeAudioOnSystemActivation {
+            resumeAudioOnSystemActivation = false
+            statusText = "iOS reactivated the call audio session. Reattaching encrypted audio."
+        }
+        startAudioIfPossible()
+    }
+
+    func audioSessionDeactivated() {
+        audioSessionActive = false
+        ownsAudioSession = false
+        resumeAudioOnSystemActivation = true
+        mutedBeforeAudioDeactivation = muted
+        if phase == .connected {
+            statusText = "iOS deactivated the call audio session. Encrypted audio is paused until the system permits it again."
+        }
+        stopVideo()
+        audio?.stop()
+        audio = nil
+        mediaConnected = false
+        connectedAt = nil
+        if phase == .connected { phase = .connecting }
+        resetMediaReadiness()
+        muted = mutedBeforeAudioDeactivation
+    }
+
+    /// Device validation is required before advertising H.264 from release builds.
+    nonisolated static let nativeVideoAvailable: Bool = {
+        #if DEBUG
+        return SereinCallVideoCodec.isSupported()
+        #else
+        return false
+        #endif
+    }()
 
     private var engine: SereinChatEngine?
     private var api: SereinAPI?
@@ -113,6 +172,7 @@ final class SereinCallCoordinator: ObservableObject {
         guard data.count <= 128 * 1024,
               let batch = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
         for raw in batch {
+            if let video, video.handle(raw) { continue }
             if let media = audio, media.handle(raw) { continue }
             guard let event = try? SereinCallSessionControl.decodeHubEvent(raw) else { continue }
             handle(event)
@@ -131,14 +191,25 @@ final class SereinCallCoordinator: ObservableObject {
 
     // MARK: - Outgoing
 
+    func openOutgoingPreview(mediaMode: UInt8) {
+        guard phase == .idle, mediaMode == 1 || (mediaMode == 2 && Self.nativeVideoAvailable) else { return }
+        outgoingPreview = mediaMode
+    }
+
+    func cancelOutgoingPreview() { outgoingPreview = nil }
+
+    /// Picture-in-Picture is offered only while a decoded remote frame is rendering.
+    func startPictureInPicture() { video?.startPictureInPicture() }
+    func setVideoRenderingAllowed(_ allowed: Bool) { video?.setRenderingAllowed(allowed) }
+
     func startCall(mediaMode: UInt8) async {
         guard phase == .idle else { return }
         guard let engine, let api else {
             phase = .failed("This conversation is not ready for calling.")
             return
         }
-        guard mediaMode == 1 else {
-            phase = .failed("Video calling is not implemented in this iOS build.")
+        guard mediaMode == 1 || (mediaMode == 2 && Self.nativeVideoAvailable) else {
+            phase = .failed("The native video profile is not available on this device and build.")
             return
         }
         guard engine.ready, let localUserID = engine.callLocalUserID,
@@ -159,15 +230,27 @@ final class SereinCallCoordinator: ObservableObject {
         isCaller = true
         peerName = engine.peerDisplayName
         phase = .preparing
-        statusText = "Opening an authenticated QUIC/MOQT session…"
+        outgoingPreview = nil
+        statusText = "Checking call permissions…"
         incomingInvite = nil
         keysConfirmed = false
         hubMemberJoined = false
+        pendingJoinedEpoch = nil
         inviteDelivered = false
         rejoinDriver = nil
         pausedElapsed = 0
         incomingIsGroup = false
 
+        let allowed = await Self.requestCallPermissions(video: mediaMode == 2)
+        guard callGeneration == generation, phase == .preparing else { return }
+        guard allowed else {
+            phase = .failed("Required call permission was denied. Enable it in Settings or choose an audio call.")
+            statusText = "No invitation was sent and no media was captured."
+            return
+        }
+        cameraConsent = mediaMode == 2
+        cameraEnabled = cameraConsent
+        statusText = "Opening an authenticated QUIC/MOQT session…"
         let connection = makeController(api: api)
         do {
             try await connection.connectAndWait()
@@ -177,8 +260,18 @@ final class SereinCallCoordinator: ObservableObject {
             consumer = try makeConsumer(engine: engine, peerUserID: peerUserID,
                                         devices: devices, localDeviceID: localDeviceID)
             sessionControl = control
+            guard SereinCallKitRinger.activeCoordinator == nil else {
+                throw SereinCoreBridge.RatchetError.unavailable
+            }
             let callID = UUID()
             self.callID = callID
+            SereinCallKitRinger.activeCoordinator = self
+            SereinCallKitRinger.shared.startOutgoing(callID: callID, peerName: peerName, hasVideo: mediaMode == 2) { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.callID == callID else { return }
+                    await self.endCall()
+                }
+            }
             membershipEpoch = 1
             let callBytes = Self.uuidBytes(callID)
             lifecycle = try SereinCoreBridge.CallLifecycle(callID: callBytes, localDeviceID: Self.uuidBytes(localDeviceID))
@@ -200,24 +293,39 @@ final class SereinCallCoordinator: ObservableObject {
 
     // MARK: - Incoming
 
-    func acceptIncoming() async {
-        guard phase == .ringing, let invite = incomingInvite,
+    func acceptIncoming(withVideo: Bool = true) async {
+        guard phase == .ringing, callKitActionAllowed, let invite = incomingInvite,
               let control = sessionControl, let localDeviceID else { return }
         guard !incomingIsGroup else {
             // Group calls need the group key/epoch-rekey protocol: never fake a join.
             await declineIncoming(message: "Group calling is not implemented in this iOS build.")
             return
         }
-        guard invite.mediaMode == "audio" else {
-            await declineIncoming(message: "Video calling is not implemented in this iOS build.")
-            return
-        }
         generation += 1
         let callGeneration = generation
         phase = .connecting
+        statusText = "Checking call permissions…"
+        let videoRequested = invite.mediaModeByte == 2 && withVideo && Self.nativeVideoAvailable
+        let allowed = await Self.requestCallPermissions(video: videoRequested)
+        guard callGeneration == generation, phase == .connecting, incomingInvite?.callID == invite.callID else { return }
+        guard allowed else {
+            await declineIncoming(message: "Required permission was denied. No media was captured.")
+            return
+        }
+        cameraConsent = videoRequested
+        cameraEnabled = videoRequested
+        mediaMode = videoRequested ? 2 : 1
         statusText = "Answering over the authenticated QUIC/MOQT session…"
         do {
-            try control.answerInvite(invite)
+            if !SereinCallKitRinger.shared.hasActiveCall, !audioSessionActive {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playAndRecord, mode: .voiceChat,
+                                        options: [.allowBluetooth, .defaultToSpeaker])
+                try session.setActive(true)
+                ownsAudioSession = true
+                audioSessionActive = true
+            }
+            try control.answerInvite(invite, acceptVideo: videoRequested)
             let callBytes = Self.uuidBytes(invite.callID)
             let localBytes = Self.uuidBytes(localDeviceID)
             if lifecycle == nil {
@@ -239,6 +347,30 @@ final class SereinCallCoordinator: ObservableObject {
     func declineIncoming() async {
         guard phase == .ringing else { return }
         await declineIncoming(message: nil)
+    }
+
+    /// In-app and lock-screen answers both go through CallKit audio activation.
+    func requestIncomingAnswer(withVideo: Bool) {
+        guard phase == .ringing, !incomingIsGroup, callKitActionAllowed,
+              requestedCallKitVideo == nil, let callID else { return }
+        requestedCallKitVideo = withVideo
+        let submitted = SereinCallKitRinger.shared.requestAnswer { [weak self] in
+            guard let self, self.callID == callID, self.phase == .ringing else { return }
+            self.requestedCallKitVideo = nil
+            self.statusText = "iOS could not answer this call. No media was started."
+        }
+        if !submitted {
+            // CallKit presentation failed or was unavailable. The in-app sheet may still
+            // answer, but then this coordinator owns the audio-session activation.
+            requestedCallKitVideo = nil
+            Task { await self.acceptIncoming(withVideo: withVideo) }
+        }
+    }
+
+    func acceptIncomingFromCallKit() async {
+        let withVideo = requestedCallKitVideo ?? true
+        requestedCallKitVideo = nil
+        await acceptIncoming(withVideo: withVideo)
     }
 
     private func declineIncoming(message: String?) async {
@@ -304,7 +436,17 @@ final class SereinCallCoordinator: ObservableObject {
         case "participant_connecting":
             Task { await beginEndpointSetup(with: event) }
         case "participant_joined":
-            hubMemberJoined = true
+            guard event.callID == callID, phase == .ringing || phase == .dialing || phase == .connecting else { return }
+            guard !hubMemberJoined, pendingJoinedEpoch == nil, event.membershipEpoch > membershipEpoch else {
+                fail(generation, message: "Invalid or stale hub membership epoch; call setup stopped.")
+                return
+            }
+            if handshake == nil || lifecycle == nil {
+                pendingJoinedEpoch = event.membershipEpoch
+            } else {
+                do { try applyJoinedEpoch(event.membershipEpoch) }
+                catch { fail(generation, message: "Hub membership could not be verified: \(Self.describe(error))"); return }
+            }
             statusText = keysConfirmed
                 ? "Endpoint keys confirmed. Starting encrypted audio…"
                 : "Peer joined the hub. Completing authenticated endpoint setup…"
@@ -399,16 +541,14 @@ final class SereinCallCoordinator: ObservableObject {
         guard let engine, let localUserID = engine.callLocalUserID,
               let localDeviceID = engine.callLocalDeviceID else { return }
         guard phase == .idle || phase == .ended || isTerminalFailure else { return }
+        guard SereinCallKitRinger.activeCoordinator == nil else { return }
         guard event.callerDeviceID != localDeviceID,
               event.participants.contains(where: { $0.userID == localUserID && $0.deviceID == localDeviceID }) else { return }
         guard event.callerUserID == engine.callPeerUserID else { return }
         // A group invitation still rings and still offers Decline: refusing silently
         // would leave the peer ringing for two minutes. Joining stays unavailable.
         let groupInvite = event.isGroup
-        guard groupInvite || event.mediaMode == "audio" else {
-            statusText = "Video calling is not implemented in this iOS build."
-            return
-        }
+        let videoInvite = event.mediaMode == "video" && Self.nativeVideoAvailable && !groupInvite
         guard let connection = controller, connection.state == .transportReady else {
             statusText = "An incoming call arrived without an authenticated session."
             return
@@ -430,28 +570,46 @@ final class SereinCallCoordinator: ObservableObject {
         isCaller = false
         keysConfirmed = false
         hubMemberJoined = false
+        pendingJoinedEpoch = nil
         incomingInvite = event
         incomingIsGroup = groupInvite
         callID = event.callID
         membershipEpoch = event.membershipEpoch
         peerDeviceID = event.callerDeviceID
-        mediaMode = event.mediaModeByte
+        mediaMode = videoInvite ? 2 : 1
         peerName = engine.peerDisplayName
         statusText = groupInvite
             ? "Incoming group call from \(peerName) · joining is unavailable in this build; declining affects only this invitation."
-            : "Incoming \(event.mediaModeLabel) from \(peerName)"
+            : videoInvite ? "Incoming video call from \(peerName)" : "Incoming call from \(peerName) · audio answer available"
         // iOS owns the ringtone, vibration, and call UI; Serein only supplies the
         // handle plus the answer/decline callbacks.
-        SereinCallKitRinger.shared.reportIncoming(callID: event.callID, callerName: peerName,
+        let wakeUpID = SereinWakeUpRouter.shared.takeReportedCallID(for: event.callID)
+        SereinCallKitRinger.activeCoordinator = self
+        SereinCallKitRinger.shared.reportIncoming(callID: event.callID, callerName: peerName, hasVideo: videoInvite,
+            replacingWakeUpID: wakeUpID,
             onAnswer: { [weak self] in
-                Task { @MainActor in await self?.acceptIncoming() }
+                Task { @MainActor in await self?.acceptIncomingFromCallKit() }
             },
             onDecline: { [weak self] in
-                Task { @MainActor in await self?.declineIncoming() }
+                Task { @MainActor in
+                    guard let self else { return }
+                    if self.phase == .ringing { await self.declineIncoming() }
+                    else { await self.endCall() }
+                }
             })
         startDeadline(seconds: Self.ringDeadlineSeconds, generation: callGeneration) {
             "Missed call. The invitation expired after \(Self.ringDeadlineSeconds) seconds."
         }
+    }
+
+    /// Apply a join only after the pinned setup has established its transcript epoch.
+    private func applyJoinedEpoch(_ epoch: UInt64) throws {
+        guard handshake != nil, let lifecycle, epoch > membershipEpoch else {
+            throw SereinCoreBridge.RatchetError.invalidInput
+        }
+        try lifecycle.verifyMembershipEpoch(expected: epoch, peer: epoch)
+        membershipEpoch = epoch
+        hubMemberJoined = true
     }
 
     private func beginEndpointSetup(with event: SereinCallHubEvent) async {
@@ -471,16 +629,30 @@ final class SereinCallCoordinator: ObservableObject {
             }
             peerDeviceID = peer
             let signingKey = try engine.callSigningKey()
+            let peerPlatform = engine.peerKeys.first(where: { UUID(uuidString: $0.id) == peer && $0.trusted })?.platform ?? ""
+            let platform = SereinChatEngine.platformCode(peerPlatform)
+            mediaMode = event.mediaModeByte
+            if mediaMode == 1 { cameraConsent = false; cameraEnabled = false }
+            let videoCapabilities: UInt8 = mediaMode == 2 && cameraConsent && Self.nativeVideoAvailable
+                && (platform == 2 || platform == 3) ? 2 : 0
+            let profile = SereinCoreBridge.callMediaProfiles(localPlatform: SereinCoreBridge.CallPlatform.ios.rawValue,
+                peerPlatform: platform)
             let coordinator = try SereinCallHandshakeCoordinator(
                 callID: event.callID, localDeviceID: localDeviceID, peerDeviceID: peer,
                 membershipEpoch: event.membershipEpoch, mediaMode: event.mediaModeByte,
-                mediaProfile: event.mediaModeByte == 1 ? Self.audioProfile : 0x101,
+                mediaProfile: profile,
                 initiator: isCaller, relayNonce: event.relayNonce,
-                localSigningKey: signingKey, pinnedPeerSigningSEC1: pinned.signingPublicSEC1)
+                localSigningKey: signingKey, pinnedPeerSigningSEC1: pinned.signingPublicSEC1,
+                localPlatform: SereinCoreBridge.CallPlatform.ios.rawValue,
+                peerPlatform: platform, localVideoCapabilities: videoCapabilities)
             handshake = coordinator
             membershipEpoch = event.membershipEpoch
             try lifecycle?.peerIdentityVerified()
             try lifecycle?.verifyMembershipEpoch(expected: event.membershipEpoch, peer: event.membershipEpoch)
+            if let joined = pendingJoinedEpoch {
+                try applyJoinedEpoch(joined)
+                pendingJoinedEpoch = nil
+            }
             var share = try coordinator.begin()
             defer { share.resetBytes(in: 0..<share.count) }
             try control.sendSetupControl(share)
@@ -516,6 +688,12 @@ final class SereinCallCoordinator: ObservableObject {
                 guard acceptRejoinProof(payload: verified.payload) else {
                     throw SereinCoreBridge.RatchetError.invalidInput
                 }
+                return
+            }
+            if verified.kind == 12 {
+                if verified.membershipEpoch == membershipEpoch, verified.senderUserID == engine?.callPeerUserID,
+                   verified.senderDeviceID == peerDeviceID, verified.recipientDeviceID == localDeviceID,
+                   verified.payload.first == 2 { video?.refreshEncoder() }
                 return
             }
             if verified.kind == 11 {
@@ -567,6 +745,11 @@ final class SereinCallCoordinator: ObservableObject {
         try lifecycle?.confirmLayer1()
         try lifecycle?.confirmLayer2()
         keysConfirmed = true
+        if mediaMode == 2, handshake?.videoProfile != 2 {
+            mediaMode = 1
+            cameraEnabled = false
+            videoStatus = "No compatible video profile was negotiated. Encrypted audio only."
+        }
         statusText = "Both endpoint key layers are confirmed. Starting encrypted audio…"
         startAudioIfPossible()
     }
@@ -575,6 +758,10 @@ final class SereinCallCoordinator: ObservableObject {
         guard keysConfirmed, hubMemberJoined, audio == nil, phase != .connected,
               let controller, let handshake, let callID, let localDeviceID, let peerDeviceID,
               let lifecycle else { return }
+        guard audioSessionActive else {
+            statusText = "Endpoint keys confirmed. Waiting for iOS to activate the call audio session."
+            return
+        }
         let outboundDirection: UInt8 = isCaller ? 0 : 1
         let inboundDirection: UInt8 = isCaller ? 1 : 0
         do {
@@ -590,6 +777,7 @@ final class SereinCallCoordinator: ObservableObject {
                         self.fail(self.generation, message: message)
                     }))
             audio = media
+            media.setMuted(muted)
             try beginMediaReadiness()
             let generation = self.generation
             Task { [weak self] in
@@ -597,7 +785,7 @@ final class SereinCallCoordinator: ObservableObject {
                     try await media.start()
                     _ = lifecycle
                 } catch {
-                    guard let self, self.generation == generation else { return }
+                    guard let self, self.generation == generation, self.audio === media else { return }
                     self.fail(generation, message: Self.describe(error))
                 }
             }
@@ -696,11 +884,58 @@ final class SereinCallCoordinator: ObservableObject {
         }
         mediaConnected = true
         phase = .connected
-        connectedAt = Date()
+        connectedAt = Date().addingTimeInterval(-pausedElapsed)
         deadlineTask?.cancel()
         deadlineTask = nil
-        SereinCallKitRinger.shared.markConnected()
+        if isCaller { SereinCallKitRinger.shared.markConnected() }
         statusText = "Connected with end-to-end encrypted audio in both directions."
+        startVideoIfPossible()
+    }
+
+    private func startVideoIfPossible() {
+        guard phase == .connected, hubMemberJoined, keysConfirmed, video == nil,
+              let handshake, handshake.videoProfile == 2, let controller, let control = sessionControl,
+              let callID, let localDeviceID, let peerDeviceID else { return }
+        do {
+            let outbound = try handshake.mediaSession(direction: isCaller ? 0 : 1, mediaKind: 2)
+            let inbound = try handshake.mediaSession(direction: isCaller ? 1 : 0, mediaKind: 2)
+            let leg = try SereinCallVideoMedia(controller: controller, control: control, outbound: outbound, inbound: inbound,
+                callID: callID, epoch: membershipEpoch, localDeviceID: localDeviceID, peerDeviceID: peerDeviceID,
+                onRemoteVideo: { [weak self] visible in self?.remoteVideoVisible = visible },
+                onStatus: { [weak self] status in self?.videoStatus = status; self?.cameraEnabled = false })
+            videoStatus = "Waiting for an authenticated decoded video frame…"
+            video = leg
+            leg.setCameraEnabled(cameraEnabled)
+            leg.start()
+        } catch {
+            cameraEnabled = false
+            videoStatus = "Encrypted video could not start. Audio can continue."
+        }
+    }
+
+    func toggleCamera() {
+        guard let video, phase == .connected, cameraConsent else { return }
+        cameraEnabled.toggle()
+        video.setCameraEnabled(cameraEnabled)
+    }
+
+    private func stopVideo() {
+        video?.stop()
+        video = nil
+        remoteVideoVisible = false
+    }
+
+    private static func requestCallPermissions(video: Bool) async -> Bool {
+        let microphone = await withCheckedContinuation { (result: CheckedContinuation<Bool, Never>) in
+            AVAudioSession.sharedInstance().requestRecordPermission { result.resume(returning: $0) }
+        }
+        guard microphone else { return false }
+        if !video { return true }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: return true
+        case .notDetermined: return await AVCaptureDevice.requestAccess(for: .video)
+        default: return false
+        }
     }
 
     var connectedElapsed: TimeInterval? {
@@ -742,6 +977,7 @@ final class SereinCallCoordinator: ObservableObject {
             return
         }
         pausedElapsed = connectedElapsed ?? pausedElapsed
+        stopVideo()
         audio?.stop()
         audio = nil
         resetMediaReadiness()
@@ -828,7 +1064,7 @@ final class SereinCallCoordinator: ObservableObject {
     /// then resume the shared lifecycle. Throwing keeps the call ended rather than
     /// resuming without audible audio.
     private func restartAudioAfterReconnect(controller: SereinCallConnectionController) throws {
-        guard let handshake, let callID, let localDeviceID, let peerDeviceID,
+        guard audioSessionActive, let handshake, let callID, let localDeviceID, let peerDeviceID,
               let lifecycle, phase == .reconnecting else {
             throw SereinCoreBridge.RatchetError.invalidInput
         }
@@ -872,6 +1108,7 @@ final class SereinCallCoordinator: ObservableObject {
         deadlineTask = nil
         rejoinDriver = nil
         statusText = "Reconnected · both endpoints proved the same call key layers and encrypted audio is flowing again."
+        startVideoIfPossible()
     }
 
     private func startDeadline(seconds: UInt64, generation: Int, message: @escaping () -> String) {
@@ -980,13 +1217,28 @@ final class SereinCallCoordinator: ObservableObject {
     }
 
     private func teardown(keepStatus: Bool) {
-        SereinCallKitRinger.shared.stop(reason: .remoteEnded)
+        if ownsAudioSession {
+            ownsAudioSession = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        }
+        if SereinCallKitRinger.activeCoordinator === self {
+            SereinCallKitRinger.activeCoordinator = nil
+            SereinCallKitRinger.shared.stop(reason: .remoteEnded)
+        }
+        requestedCallKitVideo = nil
         deadlineTask?.cancel()
         deadlineTask = nil
         deferredControls.removeAll()
         resetMediaReadiness()
+        stopVideo()
+        cameraConsent = false
+        cameraEnabled = false
+        videoStatus = ""
+        outgoingPreview = nil
         audio?.stop()
         audio = nil
+        audioSessionActive = false
+        resumeAudioOnSystemActivation = false
         mediaConnected = false
         muted = false
         speakerEnabled = false
@@ -1009,7 +1261,9 @@ final class SereinCallCoordinator: ObservableObject {
         peerDeviceID = nil
         keysConfirmed = false
         hubMemberJoined = false
+        pendingJoinedEpoch = nil
         incomingInvite = nil
+        incomingIsGroup = false
         isCaller = false
         membershipEpoch = 1
         if !keepStatus { statusText = "" }

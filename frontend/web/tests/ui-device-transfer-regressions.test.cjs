@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { appFunction, assertOrdered } = require('./helpers/formatted-source.cjs');
 const root = path.resolve(__dirname, '../../..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const html = read('frontend/web/index.html');
@@ -50,31 +51,32 @@ test('GIF search controls keep intrinsic button width and let the search input s
 });
 
 test('web refreshes recipient device discovery before message/file fan-out and retries one stale key-directory snapshot', () => {
-  assert.match(app, /async function deriveCandidateConversationKeys\(contact,allowSnapshotRefresh=true\)/);
-  assert.match(app, /const snapshotMismatch=remote\.some\(item=>!activeIds\.has\(item\.device_id\)\)\|\|active\.some\(device=>!byId\.has\(device\.id\)\)/);
-  assert.match(app, /if\(snapshotMismatch&&allowSnapshotRefresh\)\{\s*await refreshContacts\(\)/);
-  const send = app.slice(app.indexOf('async function sendMessage('), app.indexOf('async function encryptAndUploadAttachment('));
-  assert.ok(send.indexOf('await refreshContacts()') < send.indexOf('const targets=contact.devices.filter'));
-  const upload = app.slice(app.indexOf('async function encryptAndUploadAttachment('), app.indexOf('function clearAttachmentPreview('));
-  assert.ok(upload.indexOf('await refreshContacts()') < upload.indexOf('const targets=contact.devices.filter'));
-  assert.match(app, /await refreshContacts\(\);contact=state\.contacts\.find\(item=>item\.devices\.some\(device=>device\.id===packet\.from\)\)/);
-  const incoming = app.slice(app.indexOf('async function processPacket('), app.indexOf('async function handlePacket('));
-  assert.ok(incoming.indexOf('await deriveCandidateConversationKeys(contact)') < incoming.indexOf('const peer=state.conversationKeys.get'));
-  assert.match(incoming, /if\(!peer\?\.trusted\)\{if\(state\.selected\?\.id===contact\.id\)state\.peerKeyState='Sender device key changed or is not locally pinned\.'/);
+  const derive = appFunction(app, 'deriveCandidateConversationKeys');
+  assert.match(derive, /deriveCandidateConversationKeys\(contact,\s*allowSnapshotRefresh\s*=\s*true\)/);
+  assert.match(derive, /const snapshotMismatch\s*=\s*remote\.some\(item\s*=>\s*!activeIds\.has\(item\.device_id\)\)\s*\|\|\s*active\.some\(device\s*=>\s*!byId\.has\(device\.id\)\)/);
+  assert.match(derive, /if\s*\(snapshotMismatch\s*&&\s*allowSnapshotRefresh\)\s*\{\s*await refreshContacts\(\)/);
+  assert.match(derive, /return deriveCandidateConversationKeys\(contact,\s*false\)/);
+  for (const fn of ['sendMessage', 'encryptAndUploadAttachment']) {
+    assertOrdered(appFunction(app, fn), 'await refreshContacts()', 'const targets = contact.devices.filter');
+  }
+  const incoming = appFunction(app, 'processPacket');
+  assert.match(incoming, /if\s*\(!contact\)\s*\{\s*await refreshContacts\(\);\s*contact\s*=\s*state\.contacts\.find\(item\s*=>\s*item\.devices\.some\(device\s*=>\s*device\.id\s*===\s*packet\.from\)\)/);
+  assertOrdered(incoming, 'await deriveCandidateConversationKeys(contact)', 'const peer = state.conversationKeys.get');
+  assert.match(incoming, /if\s*\(!peer\?\.trusted\)\s*\{\s*if\s*\(state\.selected\?\.id\s*===\s*contact\.id\)\s*state\.peerKeyState\s*=\s*'Sender device key changed or is not locally pinned\.'/);
 });
 
 test('file uploads rebuild one stale live-device manifest after refreshing contacts and keys', () => {
-  const send = app.slice(app.indexOf('async function sendMessage('), app.indexOf('async function encryptAndUploadAttachment('));
-  const upload = app.slice(app.indexOf('async function encryptAndUploadAttachment('), app.indexOf('function clearAttachmentPreview('));
+  const send = appFunction(app, 'sendMessage');
+  const upload = appFunction(app, 'encryptAndUploadAttachment');
   assert.match(send, /expectedRecipientDeviceIds[\s\S]*?stale_attachment_targets/);
-  assert.match(upload, /retryManifestSnapshot=true/);
-  assert.match(upload, /await refreshContacts\(\)[\s\S]*?encryptAndUploadAttachment\(file,false,contact\.id,true\)/);
+  assert.match(upload, /retryManifestSnapshot\s*=\s*true/);
+  assert.match(upload, /if\s*\(retryManifestSnapshot\)[\s\S]*?encryptAndUploadAttachment\(file,\s*false,\s*contact\.id,\s*true\)/);
   assert.match(upload, /No transfer was created[\s\S]*A changed pinned key will remain blocked/);
-  assert.match(upload, /sendMessage\(null,attachment,contact,targets\.map\(device=>device\.id\)\)/);
-  assert.match(upload, /created&&complete&&error\.code==='stale_attachment_targets'[\s\S]*?No chat notice was sent/);
+  assert.match(upload, /sendMessage\(null,\s*attachment,\s*contact,\s*targets\.map\(device\s*=>\s*device\.id\)\)/);
+  assert.match(upload, /created\s*&&\s*complete\s*&&\s*error\.code\s*===\s*'stale_attachment_targets'[\s\S]*?No chat notice was sent/);
   assert.match(upload, /A recipient device key differs from its local pin/);
   assert.match(upload, /A recipient device lowered its pinned ratchet capability/);
-  assert.match(upload, /if\(!created&&error\.status===400&&error\.message==='manifest must include the sending session and every active recipient device'\)/);
+  assert.match(upload, /if\s*\(!created\s*&&\s*error\.status\s*===\s*400\s*&&\s*error\.message\s*===\s*'manifest must include the sending session and every active recipient device'\)/);
 });
 
 test('native text and file sends refresh device discovery immediately and retry only snapshot races', () => {
@@ -161,8 +163,8 @@ test('shared Rust ratchets preserve transactional authentication and document bo
 });
 
 test('recipient key pins and exact transfer manifests remain fail-closed with actionable stale-race errors', () => {
-  assert.match(app, /const capabilityAccepted=\[2,3\]\.includes\(previousRatchetVersion\)&&ratchetVersion>=previousRatchetVersion/);
-  assert.match(app, /previousFingerprint===fingerprint&&capabilityAccepted/);
+  assert.match(app, /const capabilityAccepted\s*=\s*\[2,\s*3\]\.includes\(previousRatchetVersion\)\s*&&\s*ratchetVersion\s*>=\s*previousRatchetVersion/);
+  assert.match(app, /previousFingerprint\s*===\s*fingerprint\s*&&\s*capabilityAccepted/);
   assert.match(app, /recipient device key changed or its ratchet capability was downgraded\. Sending remains blocked by the local pin/);
   assert.match(app, /Recipient devices changed again while preparing the encrypted upload\. No transfer was created/);
   assert.match(backend, /SELECT d\.id,d\.user_id FROM devices d WHERE d\.user_id IN \(\$1,\$2\) AND d\.revoked_at IS NULL AND EXISTS\(SELECT 1 FROM auth_sessions s WHERE s\.device_id=d\.id AND s\.user_id=d\.user_id AND s\.expires_at>now\(\)\)\s+ORDER BY d\.id FOR SHARE/);

@@ -136,26 +136,35 @@ final class SereinCallConnectionController {
         pollTask = Task.detached(priority: .userInitiated) { [weak self] in
             while !Task.isCancelled {
                 do {
-                    let events = try connected.poll(timeoutMilliseconds: 250)
+                    // Poll owns the native handle lock: a short wait leaves time
+                    // for setup controls and real-time media writes on other tasks.
+                    let events = try connected.poll(timeoutMilliseconds: 10)
                     guard !events.isEmpty else { continue }
                     let encoded = try JSONSerialization.data(withJSONObject: events, options: [.sortedKeys])
-                    await self?.deliver(encoded)
+                    await self?.deliver(encoded, from: connected)
                 } catch {
                     guard !Task.isCancelled else { return }
-                    await self?.pollFailed(error.localizedDescription)
+                    await self?.pollFailed(error.localizedDescription, from: connected)
                     return
                 }
             }
         }
     }
 
-    private func deliver(_ boundedEventBatch: Data) {
-        guard boundedEventBatch.count <= 128 * 1024, state == .transportReady else { return }
+    private func deliver(_ boundedEventBatch: Data, from source: SereinCallNativeTransport) {
+        guard transport === source, state == .transportReady else { return }
+        guard boundedEventBatch.count <= 128 * 1024 else {
+            // Silently dropping a control or track response could leave the UI
+            // indefinitely waiting while the peer believes the call advanced.
+            pollFailed("The call event batch exceeded the safe limit.", from: source)
+            return
+        }
         onEvents(boundedEventBatch)
     }
 
-    private func pollFailed(_ message: String) {
-        guard state == .transportReady else { return }
+    private func pollFailed(_ message: String, from source: SereinCallNativeTransport) {
+        // A late callback from an old socket must not tear down its replacement.
+        guard transport === source, state == .transportReady else { return }
         pollTask = nil
         transport?.close()
         transport = nil

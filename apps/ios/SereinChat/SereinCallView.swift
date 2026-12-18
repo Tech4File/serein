@@ -6,11 +6,12 @@ import SwiftUI
 /// The surface only ever renders the coordinator's real phase: the timer runs
 /// only while the phase is `Connected`, and `Connected` itself appears only
 /// after both endpoint key layers are confirmed and encrypted audio has been
-/// proven in both directions. Video and group answering are disabled rather
-/// than drawn as reachable states.
+/// proven in both directions. Group answering stays disabled; video appears only
+/// after a real decoded peer frame.
 struct SereinCallOverlay: View {
     @ObservedObject var calls: SereinCallCoordinator
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     private var initials: String {
         let parts = calls.peerName.split(separator: " ").prefix(2)
@@ -48,7 +49,70 @@ struct SereinCallOverlay: View {
     }
 
     var body: some View {
+        if calls.phase == .idle, let mode = calls.outgoingPreview {
+            outgoingPreview(mode)
+        } else {
+            callSurface
+        }
+    }
+
+    /// Explicit pre-call step: the OS permission prompt appears only after Start call.
+    @ViewBuilder
+    private func outgoingPreview(_ mode: UInt8) -> some View {
+        VStack(spacing: 20) {
+            Spacer(minLength: 12)
+            Image(systemName: mode == 2 ? "video.fill" : "phone.fill")
+                .font(.system(size: 34, weight: .semibold)).foregroundStyle(SereinPalette.green)
+            Text(mode == 2 ? "Start video call" : "Start audio call")
+                .font(.system(size: 22, weight: .semibold, design: .rounded))
+            Text(mode == 2
+                 ? "Microphone and camera access are requested only after you tap Start call. Video is sent only after endpoint keys and both media tracks are authorized."
+                 : "Microphone access is requested only after you tap Start call. No media is captured before that.")
+                .font(.system(size: 12, relativeTo: .body)).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center).padding(.horizontal, 28)
+            if mode == 2 && !SereinCallCoordinator.nativeVideoAvailable {
+                Text("This device or build has no verified H.264 camera path, so video is unavailable.")
+                    .font(.system(size: 11, relativeTo: .body)).foregroundStyle(.orange)
+                    .multilineTextAlignment(.center).padding(.horizontal, 28)
+            }
+            Spacer(minLength: 12)
+            HStack(spacing: 22) {
+                Button { calls.cancelOutgoingPreview() } label: {
+                    callButtonLabel(title: "Cancel", systemImage: "xmark", color: .secondary)
+                }.buttonStyle(.plain)
+                Button { Task { await calls.startCall(mediaMode: mode) } } label: {
+                    callButtonLabel(title: "Start call", systemImage: mode == 2 ? "video.fill" : "phone.fill",
+                                    color: SereinPalette.green)
+                }.buttonStyle(.plain)
+                .disabled(mode == 2 && !SereinCallCoordinator.nativeVideoAvailable)
+            }
+            .padding(.bottom, 24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .systemBackground))
+    }
+
+    private var callSurface: some View {
         VStack(spacing: 22) {
+            if let video = calls.video {
+                SereinCallVideoSurface(media: video)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 220)
+                    .background(Color.black, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(alignment: .bottomLeading) {
+                        if !calls.remoteVideoVisible {
+                            Text("Waiting for a decoded video frame")
+                                .font(.system(size: 10, relativeTo: .body))
+                                .padding(6).background(.black.opacity(0.55), in: Capsule())
+                                .foregroundStyle(.white).padding(8)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                if calls.remoteVideoVisible {
+                    Button("Picture in Picture") { calls.startPictureInPicture() }
+                        .font(.system(size: 12, relativeTo: .body))
+                }
+            }
             Spacer(minLength: 8)
             ZStack {
                 Circle().fill(Color.primary.opacity(0.08)).frame(width: 108, height: 108)
@@ -56,7 +120,7 @@ struct SereinCallOverlay: View {
             }
             VStack(spacing: 6) {
                 Text(calls.peerName).font(.system(size: 24, weight: .semibold, design: .rounded)).lineLimit(1)
-                Text(calls.mediaMode == 2 ? "Video call · audio media not implemented" : "Audio call · QUIC/MOQT")
+                Text(calls.mediaMode == 2 ? "Video call · encrypted H.264 + audio" : "Audio call · QUIC/MOQT")
                     .font(.system(size: 12, weight: .medium, relativeTo: .body)).foregroundStyle(.secondary)
                 if let elapsed = calls.connectedElapsed {
                     Text(Self.clock(elapsed))
@@ -85,6 +149,10 @@ struct SereinCallOverlay: View {
         .padding(.vertical, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))
+        .onChange(of: scenePhase) { phase in
+            // Pause hidden video work unless active PiP still needs the decoded frames.
+            calls.setVideoRenderingAllowed(phase == .active)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(calls.peerName) call, \(phaseLabel)")
     }
@@ -99,6 +167,13 @@ struct SereinCallOverlay: View {
                   systemImage: calls.mediaConnected ? "waveform.circle.fill" : "waveform")
             Label("Raw PCM16 16 kHz audio, encrypted twice before QUIC/MOQT relay",
                   systemImage: "lock.shield")
+            if calls.mediaMode == 2 {
+                Label(calls.remoteVideoVisible ? "Remote video decoded and rendering" : "Remote video not yet decoded",
+                      systemImage: calls.remoteVideoVisible ? "video.fill" : "video.slash")
+                if !calls.videoStatus.isEmpty {
+                    Text(calls.videoStatus).font(.system(size: 11, relativeTo: .body)).foregroundStyle(.secondary)
+                }
+            }
         }
         .font(.system(size: 11, relativeTo: .body))
         .foregroundStyle(.secondary)
@@ -117,8 +192,15 @@ struct SereinCallOverlay: View {
                 } label: {
                     callButtonLabel(title: "Decline", systemImage: "phone.down.fill", color: .red)
                 }.buttonStyle(.plain)
+                if calls.mediaMode == 2 {
+                    Button {
+                        calls.requestIncomingAnswer(withVideo: false)
+                    } label: {
+                        callButtonLabel(title: "Audio only", systemImage: "mic.fill", color: .secondary)
+                    }.buttonStyle(.plain)
+                }
                 Button {
-                    Task { await calls.acceptIncoming() }
+                    calls.requestIncomingAnswer(withVideo: true)
                 } label: {
                     // A group invitation cannot be joined: the control stays visible but
                     // inert with the reason, instead of faking an answer.
@@ -143,6 +225,13 @@ struct SereinCallOverlay: View {
                         callButtonLabel(title: calls.speakerEnabled ? "Earpiece" : "Speaker",
                                         systemImage: calls.speakerEnabled ? "speaker.wave.3.fill" : "speaker.fill",
                                         color: calls.speakerEnabled ? SereinPalette.green : .secondary)
+                    }.buttonStyle(.plain)
+                }
+                if calls.mediaMode == 2, calls.video != nil, calls.phase == .connected {
+                    Button { calls.toggleCamera() } label: {
+                        callButtonLabel(title: calls.cameraEnabled ? "Camera off" : "Camera on",
+                                        systemImage: calls.cameraEnabled ? "video.fill" : "video.slash.fill",
+                                        color: calls.cameraEnabled ? SereinPalette.green : .secondary)
                     }.buttonStyle(.plain)
                 }
                 Button {

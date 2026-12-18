@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { appFunction } = require('./helpers/formatted-source.cjs');
 const root = path.resolve(__dirname, '../../..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const backend = read('backend/src/main.rs');
@@ -40,11 +41,10 @@ test('device, contact-key, and message directories expose only devices with a li
 });
 
 test('clients remain signed in locally if server-side device revocation cannot be confirmed', () => {
-  const disconnect = web.slice(web.indexOf('async function disconnect('), web.indexOf('\n  function setSessionRestoreNotice('));
-  assert.match(web, /disconnect\(\{requireServerRevocation:true\}\)/);
-  assert.match(disconnect, /result\?\.ok===true&&result\?\.device_revoked===true/);
-  assert.match(disconnect, /if\(requireServerRevocation&&!serverRevoked\)\{state\.signingOut=false;return false;\}/);
-  assert.ok(disconnect.indexOf('if(requireServerRevocation&&!serverRevoked)') < disconnect.indexOf('clearInterval(state.resendTimer)'), 'failed revocation must return before clearing sign-in timers');
+  const disconnect = appFunction(web, 'disconnect');
+  assert.match(web, /disconnect\(\{\s*requireServerRevocation:\s*true\s*\}\)/);
+  assert.match(disconnect, /result\?\.ok\s*===\s*true\s*&&\s*result\?\.device_revoked\s*===\s*true/);
+  assert.match(disconnect, /if\s*\(requireServerRevocation\s*&&\s*!serverRevoked\)\s*\{\s*state\.signingOut\s*=\s*false;\s*return false;\s*\}[\s\S]*?clearInterval\(state\.resendTimer\)/, 'failed revocation must return before clearing sign-in timers');
   assert.match(androidApi, /logout\(Callback cb\).*if\(error==null\)sessionVault\.clear\(\)/);
   assert.match(androidMain, /if\(e!=null\)\{signout\.setEnabled\(true\)/);
   const signOut = iosApi.slice(iosApi.indexOf('func signOut()'), iosApi.indexOf('\n    private func request('));

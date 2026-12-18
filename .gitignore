@@ -30,11 +30,13 @@ local.properties
 *.pem
 *.key
 
-# Project notes are retained in the source archive but not pushed by default.
+# Project notes and private designs are excluded from Git and source bundles.
 /docs/
+/plans/
 *.md
 !/README.md
 !/CODESPACES.md
+/callsystem.txt
 
 # Archive verification stamp is a local companion to serein-source.zip.
 /ARCHIVE_STAMP.txt

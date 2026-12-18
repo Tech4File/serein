@@ -35,6 +35,12 @@ done
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+if ! valid_port "$RELAY_PORT" || ! valid_port "$PUBLIC_PORT"; then
+  echo "Invalid UDP port; choose a number from 1 to 65535." >&2
+  exit 2
+fi
+
 report() {
   echo "Serein UDP tunnel helper"
   echo "  relay listens on UDP ${RELAY_PORT} (SEREIN_QUIC_LISTEN_ADDR)"
@@ -43,26 +49,28 @@ report() {
   echo "  socat           : $(have socat && echo installed || echo 'not installed  (apt-get install socat)')"
   echo
   echo "A Codespace forwards TCP only, so without one of these the relay is reachable from"
-  echo "inside the container but not from your desk. See CODESPACES.md for the runbook."
+  echo "inside the container but not from your desk. A tunnel may provide UDP reachability,"
+  echo "but it does not implement WebTransport or prove that a call can connect."
+  echo "See CODESPACES.md for the runbook."
 }
 
 if [[ "$MODE" == "check" ]]; then
   report
   echo
   if [[ -n "${SEREIN_QUIC_PUBLIC_ENDPOINT:-}" ]]; then
-    echo "Advertising to clients: ${SEREIN_QUIC_PUBLIC_ENDPOINT}"
+    echo "Configured in THIS shell: ${SEREIN_QUIC_PUBLIC_ENDPOINT} (not a reachability test)"
   elif [[ -n "${SEREIN_QUIC_PUBLIC_HOST:-}" ]]; then
-    echo "Advertising to clients: ${SEREIN_QUIC_PUBLIC_HOST}:${RELAY_PORT}"
+    echo "Configured in THIS shell: ${SEREIN_QUIC_PUBLIC_HOST}:${RELAY_PORT} (not a reachability test)"
   else
-    echo "Advertising to clients: nothing - tickets name the origin host, so only in-container"
-    echo "calls will connect. Set SEREIN_QUIC_PUBLIC_ENDPOINT once a tunnel is up."
+    echo "No public endpoint configured in this shell. Set SEREIN_QUIC_PUBLIC_ENDPOINT"
+    echo "in the same shell that starts the API after you establish a UDP tunnel."
   fi
   exit 0
 fi
 
 case "$PROVIDER" in
   none)
-    echo "No tunnel. Calls work between endpoints inside this container only."
+    echo "No tunnel. Only local UDP reachability is possible; an actual call is not verified."
     exit 0
     ;;
   playit)
@@ -72,22 +80,24 @@ Starting the playit agent. In the playit dashboard create a tunnel:
   type          : plain UDP
   local address : 127.0.0.1
   local port    : ${RELAY_PORT}
-The dashboard then shows something like quiet-lake.playit.gg:41234. Export that exactly:
-
-  export SEREIN_QUIC_PUBLIC_ENDPOINT=quiet-lake.playit.gg:41234
-
-and start the stack with ./start.sh. On the caller's machine, point the companion at the
-development CA so it trusts the relay:
-
-  export SSL_CERT_FILE=/path/to/serein/.devcontainer/tls/ca-cert.pem
+When the dashboard shows the public host and port, keep this terminal running.
+In the separate terminal where you launch the server, set SEREIN_QUIC_PUBLIC_ENDPOINT
+using that exact host:port, then run ./start.sh. Environment variables are not shared
+between terminal shells. A configured address is not proof of external reachability.
+The server currently lacks browser WebTransport; the tunnel will not make Web calls work.
+Browser certificate trust must be checked in the browser, not via SSL_CERT_FILE.
 
 EOF
     exec playit
     ;;
   socat)
     have socat || { echo "socat is not installed; apt-get install socat" >&2; exit 1; }
+    if [[ "$PUBLIC_PORT" == "$RELAY_PORT" ]]; then
+      echo "Forwarder port must differ from the local relay port; refusing a port collision." >&2; exit 2
+    fi
     echo "Forwarding UDP ${PUBLIC_PORT} -> 127.0.0.1:${RELAY_PORT}"
-    echo "Advertise this machine: export SEREIN_QUIC_PUBLIC_ENDPOINT=<its public name>:${PUBLIC_PORT}"
+    echo "This is only a local listener; in Codespaces it is NOT a public UDP endpoint."
+    echo "It is externally reachable only if this host has a real public UDP route and firewall access."
     exec socat -d -d "UDP4-LISTEN:${PUBLIC_PORT},fork,reuseaddr" "UDP4:127.0.0.1:${RELAY_PORT}"
     ;;
   tailscale)
@@ -99,7 +109,7 @@ EOF
     fi
     echo "Tailnet address: ${address}"
     echo "Advertise it: export SEREIN_QUIC_PUBLIC_ENDPOINT=${address}:${RELAY_PORT}"
-    echo "The caller's machine must be on the same tailnet and must trust the relay's CA."
+    echo "Both endpoints must be on the same tailnet; browser WebTransport is still unimplemented."
     ;;
   "")
     report

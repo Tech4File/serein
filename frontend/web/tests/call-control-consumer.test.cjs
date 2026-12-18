@@ -2,8 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const path = require('node:path');
 
-const source = fs.readFileSync(new URL('../call-control-consumer.js', `file://${__filename}`), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../call-control-consumer.js'), 'utf8');
 const sandbox = { atob: value => Buffer.from(value, 'base64').toString('binary'), btoa: value => Buffer.from(value, 'binary').toString('base64'), Uint8Array, Map, Object, String, Number, TypeError, RangeError, Error, globalThis: null };
 sandbox.globalThis = sandbox;
 vm.runInNewContext(source, sandbox, { filename: 'call-control-consumer.js' });
@@ -15,7 +16,11 @@ const peerDevice = '123e4567-e89b-42d3-a456-426614174002';
 const peerUser = '123e4567-e89b-42d3-a456-426614174003';
 const controlPayload = Buffer.from([1, 2, 3, 4]).toString('base64url');
 
-function fixture({ pinned = true, verifiedOverride = {}, body = controlPayload } = {}) {
+function phaseOneShare() {
+  return Uint8Array.from({ length: 64 }, (_, i) => (i < 32 ? 0x31 : 0x72));
+}
+
+function fixture({ pinned = true, verifiedOverride = {}, body = controlPayload, payload = phaseOneShare() } = {}) {
   const calls = { guard: [], decoded: [], delivered: [], closed: 0 };
   const verified = {
     kind: 'key_share',
@@ -39,7 +44,7 @@ function fixture({ pinned = true, verifiedOverride = {}, body = controlPayload }
     },
     async decodeCallSetupBody(input) {
       calls.decoded.push(input);
-      return { phase: 1, payload: Uint8Array.from([1, 2]) };
+      return { phase: 1, payload };
     },
   };
   const consumer = create({
@@ -99,6 +104,25 @@ test('consumer rejects routed-context mismatch and malformed payloads before cal
   malformed.consumer.close();
 });
 
+test('phase-one key shares allow the legacy lengths and only known nonzero capability bits', async () => {
+  const shares = phaseOneShare();
+  for (const mask of [1, 2, 3]) {
+    const { calls, consumer, event } = fixture({ payload: Uint8Array.of(...shares, mask) });
+    try {
+      assert.equal(await consumer.consume(event), true);
+      assert.equal(calls.delivered.length, 1);
+    } finally { consumer.close(); }
+  }
+  for (const payload of [shares.subarray(0, 63), Uint8Array.of(...shares, 0),
+    Uint8Array.of(...shares, 4), Uint8Array.of(...shares, 3, 0)]) {
+    const { calls, consumer, event } = fixture({ payload });
+    try {
+      await assert.rejects(consumer.consume(event), /Unsupported call video capability record/);
+      assert.equal(calls.delivered.length, 0);
+    } finally { consumer.close(); }
+  }
+});
+
 test('concurrent messages share one replay guard for a call direction', async () => {
   const calls = { created: 0, delivered: 0, accepted: false };
   const core = {
@@ -110,12 +134,13 @@ test('concurrent messages share one replay guard for a call direction', async ()
           if (calls.accepted) throw new Error('Call-control nonce replay rejected.');
           calls.accepted = true;
           return { kind: 'key_share', callId: uuid(callId), membershipEpoch: 1,
-            senderDeviceId: uuid(peerDevice), recipientDeviceId: uuid(localDevice), body: Uint8Array.of(1) };
+            senderDeviceId: uuid(peerDevice), recipientDeviceId: uuid(localDevice),
+            body: phaseOneShare() };
         },
         close() {},
       };
     },
-    async decodeCallSetupBody() { return { phase: 1, payload: Uint8Array.of(1) }; },
+    async decodeCallSetupBody({ body }) { return { phase: 1, payload: body }; },
   };
   const consumer = create({ core, localDeviceId: localDevice,
     resolvePinnedDevice: async () => ({ userId: peerUser, deviceId: peerDevice,

@@ -74,6 +74,7 @@ final class SereinCallNativeTransport: @unchecked Sendable {
         defer { serein_call_client_string_free(raw) }
         let data = Data(String(cString: raw).utf8)
         guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              value["quic_moq_session_ready"] as? Bool == true,
               value["call_connected"] as? Bool == false, value["media_ready"] as? Bool == false,
               let events = value["events"] as? [[String: Any]] else { throw SereinCoreBridge.RatchetError.operationFailed }
         return events

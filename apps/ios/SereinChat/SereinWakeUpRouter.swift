@@ -1,3 +1,4 @@
+import CallKit
 import Foundation
 import UIKit
 
@@ -23,31 +24,25 @@ import UIKit
 final class SereinWakeUpRouter {
     static let shared = SereinWakeUpRouter()
 
-    private let ringer = SereinCallKitRinger()
+    private let ringer = SereinCallKitRinger.shared
     private let voip = SereinVoipPush()
     private weak var conversation: SereinCallCoordinator?
     private weak var api: SereinAPI?
     /// An invitation waiting for a conversation that can answer it.
     private var heldInvitation: SereinCallHubEvent?
-    /// The CallKit call currently reported for a wake-up, if any.
+    /// Volatile link from the generic local notification to the device-bound claim.
     private var reportedCallID: UUID?
+    private var claimedCallID: UUID?
 
     private init() { }
 
     /// Called once at launch. Safe to call again: PushKit registration is idempotent.
     func start(api: SereinAPI) {
         self.api = api
-        // CallKit needs its configuration before any call can be reported.
-        ringer.start()
-        voip.onClaim = { [weak self] invitation in
-            Task { @MainActor in self?.resolved(invitation) }
-        }
-        voip.onUnclaimed = { [weak self] in
-            Task { @MainActor in self?.resolved(nil) }
-        }
-        voip.onWakeUpReport = { [weak self] in
-            Task { @MainActor in self?.reportWakeUp() }
-        }
+        voip.onClaim = { [weak self] invitation in self?.resolved(invitation) }
+        voip.onUnclaimed = { [weak self] in self?.resolved(nil) }
+        voip.onWakeUpReport = { [weak self] in self?.reportWakeUp() ?? false }
+        voip.onOverlappingWakeUp = { [weak self] in self?.ringer.reportUnavailableWakeUp(callID: UUID()) }
         voip.start(api: api)
     }
 
@@ -79,30 +74,26 @@ final class SereinWakeUpRouter {
     }
 
     /// A VoIP push arrived with a valid nonce: report now, refine when the claim answers.
-    func reportWakeUp() {
+    func reportWakeUp() -> Bool {
         let callID = UUID()
+        guard SereinCallKitRinger.activeCoordinator == nil, reportedCallID == nil else {
+            ringer.reportUnavailableWakeUp(callID: callID)
+            return false
+        }
         reportedCallID = callID
         ringer.reportIncoming(callID: callID, callerName: "Serein contact", onAnswer: { [weak self] in
             Task { @MainActor in
                 // Answering from CallKit is only meaningful once the coordinator holds the
                 // invitation; if it does not, the call is ended rather than left pretending.
-                guard let self, let coordinator = self.conversation else {
-                    self?.ringer.stop(reason: .unanswered)
-                    return
-                }
-                await coordinator.acceptIncoming()
+                self?.finishReportedCall(reason: .unanswered)
             }
         }, onDecline: { [weak self] in
             Task { @MainActor in
-                guard let self else { return }
-                self.heldInvitation = nil
-                if let coordinator = self.conversation {
-                    await coordinator.declineIncoming()
-                }
-                self.ringer.stop(reason: .declinedElsewhere)
-                self.reportedCallID = nil
+                guard let self, self.reportedCallID == callID else { return }
+                self.finishReportedCall(reason: .declinedElsewhere)
             }
         })
+        return true
     }
 
     /// The claim finished. `nil` means the invitation is gone.
@@ -110,11 +101,11 @@ final class SereinWakeUpRouter {
         guard let invitation else {
             // The call ended, was answered on another device, or was withdrawn while this phone
             // was waking. Nothing is shown and the reported call is ended.
-            heldInvitation = nil
-            if reportedCallID != nil { ringer.stop(reason: .remoteEnded) }
-            reportedCallID = nil
+            finishReportedCall()
             return
         }
+        guard reportedCallID != nil else { return }
+        claimedCallID = invitation.callID
         updateHandle(for: invitation)
         if let coordinator = conversation {
             coordinator.offerWokenInvitation(invitation)
@@ -131,10 +122,18 @@ final class SereinWakeUpRouter {
         ringer.updateCallerName(callID: callID, callerName: (name?.isEmpty == false ? name! : "Serein contact"))
     }
 
+    func takeReportedCallID(for callID: UUID) -> UUID? {
+        guard claimedCallID == callID, let reportedCallID else { return nil }
+        self.reportedCallID = nil
+        claimedCallID = nil
+        return reportedCallID
+    }
+
     /// The call is over, whichever way it ended.
     func finishReportedCall(reason: CXCallEndedReason = .remoteEnded) {
         heldInvitation = nil
-        if reportedCallID != nil { ringer.stop(reason: reason) }
+        if let reportedCallID { ringer.stopWakeUp(callID: reportedCallID, reason: reason) }
         reportedCallID = nil
+        claimedCallID = nil
     }
 }

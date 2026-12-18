@@ -28,6 +28,8 @@ final class SereinAndroidCallController implements AutoCloseable {
         void onTransportFailure(String message);
         default void onMediaStatus(String message) { }
         default void onMediaFailure(String message) { }
+        default void onRemoteVideo(boolean visible) { }
+        default void onVideoStatus(String status) { }
     }
 
     private final Context context;
@@ -49,6 +51,9 @@ final class SereinAndroidCallController implements AutoCloseable {
     private int activeMediaMode;
     private boolean activeIsCaller;
     private long activeMembershipEpoch = 1;
+    // A hub join may race ahead of the local endpoint confirmations. It is
+    // retained only for this active call and validated against the setup epoch.
+    private long pendingJoinedEpoch;
     private boolean hubMemberJoined;
     private boolean endpointKeysConfirmed;
     private boolean endpointReadyNotified;
@@ -59,6 +64,10 @@ final class SereinAndroidCallController implements AutoCloseable {
     private boolean readinessPeerDeclared, readinessLocalEvidence, readinessProofSent, readinessCompleted;
     private boolean rejoinPeerVerified;
     private volatile SereinAndroidCallMediaController mediaController;
+    private volatile SereinAndroidCallVideoSession videoSession;
+    private android.view.Surface videoSurface;
+    private boolean cameraWanted;
+    private final boolean nativeVideoAvailable;
     /** Negotiated call audio profile bound into the handshake transcript. */
     private volatile int activeMediaProfile = SereinCallAudioProfile.OPUS;
     /** Confirmed media handles survive a reconnect; only the transport is replaced. */
@@ -72,6 +81,8 @@ final class SereinAndroidCallController implements AutoCloseable {
     SereinAndroidCallController(Context context, SereinApi api, SereinChatEngine engine, Listener listener) {
         if (context == null || api == null || engine == null || listener == null) throw new IllegalArgumentException("Android call controller dependencies are required.");
         this.context = context.getApplicationContext(); this.api = api; this.engine = engine; this.listener = listener;
+        // Keep release advertisement off until the native bitstream paths are validated on devices.
+        nativeVideoAvailable = BuildConfig.DEBUG && SereinAndroidVideoCodec.isSupported(this.context);
     }
 
     CompletableFuture<Void> start() {
@@ -103,10 +114,36 @@ final class SereinAndroidCallController implements AutoCloseable {
         return result;
     }
 
+    boolean nativeVideoAvailable() { return nativeVideoAvailable; }
+    private boolean cameraGranted() {
+        return context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+    private void requireMicrophonePermission() {
+        if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            throw new SecurityException("Microphone permission is required before placing or answering the call.");
+    }
+
+    void setVideoSurface(android.view.Surface surface) {
+        synchronized (callLock) {
+            videoSurface = surface;
+            if (videoSession != null) videoSession.setRenderSurface(surface);
+        }
+    }
+
+    void setCameraEnabled(boolean enabled) {
+        synchronized (callLock) {
+            if (activeCallId == null || activeMediaMode != 2) return;
+            cameraWanted = enabled && cameraGranted();
+            if (videoSession != null) videoSession.setCameraEnabled(cameraWanted);
+        }
+    }
+
     CompletableFuture<UUID> createOneToOne(int mediaMode) {
         return submit(() -> {
             requireReady();
-            if (mediaMode != 1 && mediaMode != 2) throw new IllegalArgumentException("Call mode must be audio or video.");
+            requireMicrophonePermission();
+            if (mediaMode != 1 && (mediaMode != 2 || !nativeVideoAvailable || !cameraGranted()))
+                throw new IllegalArgumentException("The native video profile and camera permission are required for this video call.");
             List<String> eligible = new ArrayList<>();
             for (SereinChatEngine.Peer peer : engine.peers()) {
                 if (peer == null || !engine.contactId().equals(peer.userId) || !peer.trusted) continue;
@@ -116,8 +153,8 @@ final class SereinAndroidCallController implements AutoCloseable {
             UUID callId = UUID.randomUUID();
             synchronized (callLock) {
                 requireNoActiveCall();
-                activeCallId = callId; activeMediaMode = mediaMode; activeIsCaller = true;
-                hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false;
+                activeCallId = callId; activeMediaMode = mediaMode; activeIsCaller = true; cameraWanted = mediaMode == 2;
+                pendingJoinedEpoch = 0; hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false;
             }
             try {
                 UUID created = control.createOneToOne(callId, engine.contactId(), eligible, mediaMode);
@@ -127,15 +164,17 @@ final class SereinAndroidCallController implements AutoCloseable {
         });
     }
 
-    CompletableFuture<Void> answerInvite(JSONObject event) {
+    CompletableFuture<Void> answerInvite(JSONObject event, boolean withVideo) {
         return submit(() -> {
             requireReady();
             if (event == null) throw new IllegalArgumentException("Incoming call event is missing.");
             UUID callId = UUID.fromString(event.getString("call_id"));
             UUID callerDevice = UUID.fromString(event.getString("caller_device_id"));
-            int mode = "video".equals(event.optString("media_mode")) ? 2 : 1;
-            synchronized (callLock) { requireNoActiveCall(); activeCallId = callId; activePeerDeviceId = callerDevice; activeMediaMode = mode; activeIsCaller = false; activeMembershipEpoch = event.getLong("membership_epoch"); hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false; }
-            try { control.answerInvite(event); return null; }
+            requireMicrophonePermission();
+            boolean video = withVideo && "video".equals(event.optString("media_mode"));
+            if (video && (!nativeVideoAvailable || !cameraGranted())) throw new SecurityException("Camera permission is required to answer with video.");
+            synchronized (callLock) { requireNoActiveCall(); activeCallId = callId; activePeerDeviceId = callerDevice; activeMediaMode = video ? 2 : 1; cameraWanted = video; activeIsCaller = false; activeMembershipEpoch = event.getLong("membership_epoch"); pendingJoinedEpoch = 0; hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false; }
+            try { control.answerInvite(event, video); return null; }
             catch (Exception failure) { clearCallState(callId); throw failure; }
         });
     }
@@ -155,7 +194,7 @@ final class SereinAndroidCallController implements AutoCloseable {
     void startConfirmedAudio() {
         synchronized (callLock) {
             if (closed.get() || handshake == null || !handshake.isReady() || callLifecycle == null
-                    || activeMediaMode != 1 || activeCallId == null || mediaController != null)
+                    || !hubMemberJoined || activeCallId == null || mediaController != null)
                 throw new IllegalStateException("Authenticated audio media is not ready for this call.");
             SereinCallNativeTransport currentTransport = requireTransport();
             UUID localDevice = UUID.fromString(engine.localDeviceId());
@@ -242,6 +281,7 @@ final class SereinAndroidCallController implements AutoCloseable {
             resetMediaReadinessLocked();
             SereinAndroidCallMediaController audio = mediaController;
             mediaController = null;
+            closeVideoLocked();
             // Capture stops immediately; the confirmed keys and media handles survive.
             if (audio != null) audio.closeWithoutEndingCall();
             return fresh;
@@ -331,7 +371,7 @@ final class SereinAndroidCallController implements AutoCloseable {
         SereinCallReconnectWindow window = reconnectWindow;
         if (window == null) return;
         if (!window.completeResume()) return;
-        synchronized (callLock) { reconnectWindow = null; }
+        synchronized (callLock) { reconnectWindow = null; startVideoLocked(); }
         main.post(() -> listener.onMediaStatus("RECONNECTED · ENCRYPTED AUDIO BOTH WAYS: both endpoints proved the same "
                 + "call key layers and encrypted audio is flowing again over the re-established QUIC/MOQT session."));
     }
@@ -363,15 +403,20 @@ final class SereinAndroidCallController implements AutoCloseable {
 
     private void pollLoop() {
         while (!closed.get()) {
+            SereinCallNativeTransport current = transport;
+            if (current == null) return;
             try {
-                SereinCallNativeTransport current = transport;
-                if (current == null) return;
-                JSONObject batch = current.poll(mediaController == null ? 250 : 10);
+                // Poll holds the native handle monitor. Keep the wait short even
+                // before audio starts so signed setup and track requests can send.
+                JSONObject batch = current.poll(10);
+                if (current != transport) return; // a replacement owns the event pump
                 JSONArray events = batch.optJSONArray("events");
                 if (!batch.optBoolean("quic_moq_session_ready", false) || events == null || batch.optBoolean("call_connected", true) || batch.optBoolean("media_ready", true))
                     throw new IllegalStateException("QUIC/MOQT returned malformed call readiness metadata.");
                 for (int i = 0; i < events.length() && !closed.get(); i++) {
                     JSONObject raw = events.optJSONObject(i);
+                    SereinAndroidCallVideoSession video = videoSession;
+                    if (video != null && video.handle(raw)) continue;
                     SereinAndroidCallMediaController audio = mediaController;
                     if (audio != null && audio.handleTransportEvent(raw)) continue;
                     JSONObject event = SereinCallSessionControl.decodeHubEvent(raw);
@@ -381,10 +426,16 @@ final class SereinAndroidCallController implements AutoCloseable {
                     main.post(() -> { if (!closed.get()) listener.onHubEvent(event); });
                 }
             } catch (Exception failure) {
-                // The reconnect window owns recovery: the poll loop stops and a fresh
-                // loop starts once the replacement transport is authenticated.
-                if (reconnectWindow != null) return;
-                if (!closed.get()) reportFailure(unwrap(failure));
+                // Native I/O failures often arrive as poll errors, not a synthetic
+                // closed event. Give an established call the same verified rejoin
+                // path instead of ending it immediately. A replacement gets its
+                // own poll loop and must not be closed by this old one.
+                if (current != transport || reconnectWindow != null) return;
+                if (!closed.get()) {
+                    handleCallTransportLoss(safeMessage(failure));
+                    if (reconnectWindow != null) return;
+                    reportFailure(unwrap(failure));
+                }
                 close();
                 return;
             }
@@ -414,20 +465,27 @@ final class SereinAndroidCallController implements AutoCloseable {
             synchronized (callLock) {
                 if (activeCallId == null || !activeCallId.equals(eventCallId) || handshake != null) return;
                 startHandshakeLocked(event);
+                if (pendingJoinedEpoch != 0) {
+                    applyJoinedEpochLocked(pendingJoinedEpoch);
+                    pendingJoinedEpoch = 0;
+                }
             }
             drainSetupControls();
+            notifyEndpointReadyIfPossible();
             return;
         }
         if ("participant_joined".equals(kind)) {
             synchronized (callLock) {
-                if (activeCallId == null || !activeCallId.equals(eventCallId) || callLifecycle == null || handshake == null || !handshake.isReady())
-                    throw new IllegalStateException("Hub membership became active before endpoint setup was confirmed.");
+                if (activeCallId == null || !activeCallId.equals(eventCallId)) return;
                 long joinedEpoch = event.getLong("membership_epoch");
-                if (joinedEpoch <= 0 || joinedEpoch <= activeMembershipEpoch)
-                    throw new SecurityException("Hub membership epoch did not advance after authenticated setup.");
-                activeMembershipEpoch = joinedEpoch;
-                callLifecycle.verifyMembershipEpoch(joinedEpoch, joinedEpoch);
-                hubMemberJoined = true;
+                if (joinedEpoch <= 0 || hubMemberJoined || pendingJoinedEpoch != 0)
+                    throw new SecurityException("Duplicate or invalid hub membership epoch.");
+                if (handshake == null || callLifecycle == null) {
+                    // Do not infer readiness or change the handshake transcript epoch.
+                    pendingJoinedEpoch = joinedEpoch;
+                } else {
+                    applyJoinedEpochLocked(joinedEpoch);
+                }
             }
             notifyEndpointReadyIfPossible();
             return;
@@ -437,6 +495,16 @@ final class SereinAndroidCallController implements AutoCloseable {
             if (currentConsumer == null) return;
             SereinCallControlConsumer.VerifiedControl verified = currentConsumer.consume(event);
             if (verified == null) return;
+            if (verified.kind == 12) {
+                try { synchronized (callLock) {
+                    if (videoSession != null && verified.callId.equals(activeCallId)
+                            && verified.membershipEpoch == activeMembershipEpoch && verified.senderDeviceId.equals(activePeerDeviceId)
+                            && verified.senderUserId.toString().equals(engine.contactId()) && verified.recipientDeviceId.toString().equals(engine.localDeviceId())
+                            && verified.payload.length == 2 && verified.payload[0] == SereinCoreNative.VIDEO_PROFILE_H264_AVCC)
+                        videoSession.refreshEncoder();
+                }} finally { Arrays.fill(verified.payload, (byte) 0); }
+                return;
+            }
             if (verified.kind == 11) {
                 try { synchronized (callLock) { acceptMediaReadinessLocked(verified); } }
                 finally { Arrays.fill(verified.payload, (byte) 0); }
@@ -471,7 +539,17 @@ final class SereinAndroidCallController implements AutoCloseable {
             if (!queued) acceptSetupControl(verified);
             return;
         }
-        if ("setup_failed".equals(kind) || "declined".equals(kind) || "ended".equals(kind) || "expired".equals(kind)) clearCallState(eventCallId);
+        if ("setup_failed".equals(kind) || "declined".equals(kind) || "ended".equals(kind)
+                || "expired".equals(kind) || "participant_left".equals(kind)) clearCallState(eventCallId);
+    }
+
+    /** Called only with the call lock and an initialized, pinned setup transcript. */
+    private void applyJoinedEpochLocked(long joinedEpoch) {
+        if (callLifecycle == null || handshake == null || joinedEpoch <= activeMembershipEpoch)
+            throw new SecurityException("Hub membership epoch did not advance after authenticated setup.");
+        callLifecycle.verifyMembershipEpoch(joinedEpoch, joinedEpoch);
+        activeMembershipEpoch = joinedEpoch;
+        hubMemberJoined = true;
     }
 
     // The Rust state machine validates the two nonce-bound messages. Native code only
@@ -532,8 +610,40 @@ final class SereinAndroidCallController implements AutoCloseable {
         callLifecycle.mediaReady();
         if (callLifecycle.phase() != SereinCallReconnectWindow.PHASE_CONNECTED)
             throw new IllegalStateException("Shared lifecycle refused Connected.");
+        startVideoLocked();
         main.post(() -> listener.onMediaStatus("Connected: encrypted " + SereinCallAudioProfile.describe(activeMediaProfile)
                 + " is flowing in both directions through QUIC/MOQT."));
+    }
+
+    private void startVideoLocked() {
+        if (!hubMemberJoined || handshake == null || handshake.videoProfile() != SereinCoreNative.VIDEO_PROFILE_H264_AVCC
+                || videoSession != null || activeCallId == null || control == null) return;
+        UUID call = activeCallId;
+        try {
+            videoSession = new SereinAndroidCallVideoSession(context, requireTransport(), control,
+                    handshake.localOutboundMediaSession(2), handshake.localInboundMediaSession(2),
+                    call, UUID.fromString(engine.localDeviceId()), activePeerDeviceId, activeMembershipEpoch,
+                    new SereinAndroidCallVideoSession.Listener() {
+                        @Override public void onRemoteVideo(boolean visible) {
+                            main.post(() -> { if (call.equals(currentCallId())) listener.onRemoteVideo(visible); });
+                        }
+                        @Override public void onVideoStatus(String status) {
+                            main.post(() -> { if (call.equals(currentCallId())) listener.onVideoStatus(status); });
+                        }
+                    });
+            videoSession.setRenderSurface(videoSurface);
+            videoSession.setCameraEnabled(cameraWanted);
+            videoSession.start();
+        } catch (RuntimeException unavailable) {
+            closeVideoLocked();
+            main.post(() -> { if (call.equals(currentCallId())) listener.onVideoStatus("Encrypted video is unavailable. Audio can continue."); });
+        }
+    }
+
+    private void closeVideoLocked() {
+        SereinAndroidCallVideoSession oldVideo = videoSession;
+        videoSession = null;
+        if (oldVideo != null) oldVideo.close();
     }
 
     private void resetMediaReadinessLocked() {
@@ -581,12 +691,18 @@ final class SereinAndroidCallController implements AutoCloseable {
         byte[] localPublic = SereinDeviceCrypto.signingPublicSec1(engine.callSigningKeyPair());
         byte[] peerPublic = SereinDeviceCrypto.signingPublicSec1(pinned.signingPublicJwk);
         try {
-            activeMediaProfile = SereinCallAudioProfile.negotiate(
-                    engine.localPlatform(), engine.peerPlatform(peerDevice.toString()));
+            activeMediaMode = "video".equals(event.optString("media_mode")) ? 2 : 1;
+            int localPlatform = SereinCallAudioProfile.platformCode(engine.localPlatform());
+            int peerPlatform = SereinCallAudioProfile.platformCode(engine.peerPlatform(peerDevice.toString()));
+            int videoCapabilities = activeMediaMode == 2 && nativeVideoAvailable && cameraWanted && (peerPlatform == 2 || peerPlatform == 3)
+                    ? SereinCoreNative.VIDEO_CAP_H264_AVCC : 0;
+            int packedProfile = SereinCoreNative.callMediaProfiles(localPlatform, peerPlatform, 0, 0);
+            activeMediaProfile = SereinCoreNative.callMediaAudioProfile(packedProfile);
             handshake = new SereinCallHandshakeCoordinator(activeCallId, localDevice, peerDevice,
-                    event.getLong("membership_epoch"), activeMediaMode, activeMediaProfile,
+                    event.getLong("membership_epoch"), activeMediaMode, packedProfile,
                     callerDevice.equals(localDevice),
-                    relayNonce, localPublic, engine.callSigningKeyPair().getPrivate(), peerPublic);
+                    relayNonce, localPublic, engine.callSigningKeyPair().getPrivate(), peerPublic,
+                    localPlatform, peerPlatform, videoCapabilities);
             byte[] firstShare = handshake.start();
             try { requireTransport().sendCallControl(firstShare); }
             finally { Arrays.fill(firstShare, (byte) 0); }
@@ -631,6 +747,7 @@ final class SereinAndroidCallController implements AutoCloseable {
                 callLifecycle.confirmLayer1();
                 callLifecycle.confirmLayer2();
                 endpointKeysConfirmed = true;
+                if (activeMediaMode == 2 && current.videoProfile() == 0) { activeMediaMode = 1; cameraWanted = false; }
             }
             notifyEndpointReadyIfPossible();
         }
@@ -692,12 +809,14 @@ final class SereinAndroidCallController implements AutoCloseable {
         synchronized (callLock) {
             if (callId != null && activeCallId != null && !activeCallId.equals(callId)) return;
             resetMediaReadinessLocked();
+            closeVideoLocked();
+            cameraWanted = false;
             old = handshake; handshake = null;
             oldMedia = mediaController; mediaController = null;
             oldLifecycle = callLifecycle; callLifecycle = null;
             if (activeCallId != null && currentConsumer != null) currentConsumer.forgetCall(activeCallId);
             activeCallId = null; activePeerDeviceId = null; activeMediaMode = 0; activeIsCaller = false; activeMembershipEpoch = 1;
-            hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false;
+            pendingJoinedEpoch = 0; hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false;
             for (SereinCallControlConsumer.VerifiedControl pending : deferredSetupControls) Arrays.fill(pending.payload, (byte) 0);
             deferredSetupControls.clear();
         }

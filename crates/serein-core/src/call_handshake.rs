@@ -30,6 +30,8 @@ use crate::call_key_schedule::{derive_call_layer_secrets, CallKeyScheduleError, 
 type HmacSha256 = Hmac<Sha256>;
 
 const TRANSCRIPT_DOMAIN: &[u8] = b"Serein/call-handshake/two-party/v1\0";
+const VIDEO_TRANSCRIPT_DOMAIN: &[u8] = b"Serein/call-handshake/two-party/v2\0";
+const ROOM_TRANSCRIPT_DOMAIN: &[u8] = b"Serein/call-handshake/room-pair/v1\0";
 const CONFIRM_DOMAIN: &[u8] = b"Serein/call-handshake/key-confirmation/v1\0";
 const CONFIRM_INITIATOR: &[u8] = b"Serein/call-handshake/confirm/initiator/v1\0";
 const CONFIRM_RESPONDER: &[u8] = b"Serein/call-handshake/confirm/responder/v1\0";
@@ -119,6 +121,7 @@ pub struct CallHandshakeTranscript {
     responder_layer2_public: [u8; 32],
     initiator_signing_fingerprint: [u8; 32],
     responder_signing_fingerprint: [u8; 32],
+    room_commitment: Option<[u8; 32]>,
 }
 
 impl CallHandshakeTranscript {
@@ -152,9 +155,19 @@ impl CallHandshakeTranscript {
             responder_layer2_public,
             initiator_signing_fingerprint: Sha256::digest(initiator_signing_public_sec1).into(),
             responder_signing_fingerprint: Sha256::digest(responder_signing_public_sec1).into(),
+            room_commitment: None,
         };
         transcript.validate()?;
         Ok(transcript)
+    }
+
+    /// Bind the endpoint-verified candidate epoch commitment before signing.
+    pub fn for_room(mut self, commitment: [u8; 32]) -> Result<Self, CallHandshakeError> {
+        if is_zero(&commitment) || self.room_commitment.is_some() {
+            return Err(CallHandshakeError::InvalidInput);
+        }
+        self.room_commitment = Some(commitment);
+        Ok(self)
     }
 
     fn validate(&self) -> Result<(), CallHandshakeError> {
@@ -162,6 +175,7 @@ impl CallHandshakeTranscript {
             || self.membership_epoch == 0
             || is_zero(&self.relay_nonce)
             || self.media_profile == 0
+            || !crate::call_profile::call_media_profiles_supported(self.media_profile)
             || is_zero(&self.initiator_device_id)
             || is_zero(&self.responder_device_id)
             || self.initiator_device_id == self.responder_device_id
@@ -188,10 +202,18 @@ impl CallHandshakeTranscript {
     /// Fixed, unambiguous binary encoding. No JSON/map ordering participates in
     /// signatures or key derivation.
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut bytes =
-            Vec::with_capacity(TRANSCRIPT_DOMAIN.len() + 8 + 2 + 16 + 32 + 16 * 2 + 32 * 6);
-        bytes.extend_from_slice(TRANSCRIPT_DOMAIN);
-        bytes.extend_from_slice(&1_u16.to_be_bytes());
+        // Keep legacy audio-only transcripts byte-compatible. Separate video-bound
+        // transcripts by both their signing domain and embedded version.
+        let (domain, version): (&[u8], u16) = if self.room_commitment.is_some() {
+            (ROOM_TRANSCRIPT_DOMAIN, 1)
+        } else if self.video_profile() == 0 {
+            (TRANSCRIPT_DOMAIN, 1)
+        } else {
+            (VIDEO_TRANSCRIPT_DOMAIN, 2)
+        };
+        let mut bytes = Vec::with_capacity(domain.len() + 2 + 16 + 8 + 32 + 2 + 16 * 2 + 32 * 6);
+        bytes.extend_from_slice(domain);
+        bytes.extend_from_slice(&version.to_be_bytes());
         bytes.extend_from_slice(&self.call_id);
         bytes.extend_from_slice(&self.membership_epoch.to_be_bytes());
         bytes.extend_from_slice(&self.relay_nonce);
@@ -204,6 +226,9 @@ impl CallHandshakeTranscript {
         bytes.extend_from_slice(&self.initiator_layer2_public);
         bytes.extend_from_slice(&self.responder_layer1_public);
         bytes.extend_from_slice(&self.responder_layer2_public);
+        if let Some(commitment) = self.room_commitment {
+            bytes.extend_from_slice(&commitment);
+        }
         bytes
     }
 
@@ -223,8 +248,19 @@ impl CallHandshakeTranscript {
         &self.relay_nonce
     }
 
+    /// The packed transcript profile: low byte audio, high byte video (0 = audio only).
     pub fn media_profile(&self) -> u16 {
         self.media_profile
+    }
+
+    /// The audio profile this pair actually derives media keys for.
+    pub fn audio_profile(&self) -> u16 {
+        crate::call_profile::call_audio_profile_from_transcript(self.media_profile)
+    }
+
+    /// The video profile this pair negotiates, or 0 for an audio-only pair.
+    pub fn video_profile(&self) -> u16 {
+        crate::call_profile::call_video_profile_from_transcript(self.media_profile)
     }
 
     pub fn initiator_device_id(&self) -> &[u8; 16] {
@@ -385,12 +421,15 @@ impl CallEphemeralKeys {
             confirmation_layer2,
             transcript_hash,
             call_id: transcript.call_id,
+            membership_epoch: transcript.membership_epoch,
+            room_commitment: transcript.room_commitment,
             initiator_device_id: transcript.initiator_device_id,
             responder_device_id: transcript.responder_device_id,
             media_profile: transcript.media_profile,
             local_role: role,
             peer_confirmed: false,
             media_claims: std::sync::Mutex::new(0),
+            room_key_claims: std::sync::Mutex::new(0),
         })
     }
 }
@@ -404,15 +443,75 @@ pub struct EstablishedCallHandshake {
     confirmation_layer2: Zeroizing<[u8; 32]>,
     transcript_hash: [u8; 32],
     call_id: [u8; 16],
+    membership_epoch: u64,
+    room_commitment: Option<[u8; 32]>,
     initiator_device_id: [u8; 16],
     responder_device_id: [u8; 16],
     media_profile: u16,
     local_role: CallHandshakeRole,
     peer_confirmed: bool,
     media_claims: std::sync::Mutex<u8>,
+    room_key_claims: std::sync::Mutex<u8>,
 }
 
 impl EstablishedCallHandshake {
+    fn room_pair(&self, epoch: u64, commitment: &[u8; 32]) -> Result<([u8; 16], [u8; 16]), CallHandshakeError> {
+        if !self.peer_confirmed {
+            return Err(CallHandshakeError::KeyConfirmationRequired);
+        }
+        if epoch != self.membership_epoch || self.room_commitment.as_ref() != Some(commitment) {
+            return Err(CallHandshakeError::InvalidInput);
+        }
+        Ok(match self.local_role {
+            CallHandshakeRole::Initiator => (self.initiator_device_id, self.responder_device_id),
+            CallHandshakeRole::Responder => (self.responder_device_id, self.initiator_device_id),
+        })
+    }
+
+    /// Wrap local sender secrets using a confirmed pair for this exact epoch.
+    /// The room coordinator must authorize both devices against the agreed roster,
+    /// supply fresh CSPRNG nonces and sign the enclosing control before relaying it.
+    pub fn seal_room_sender_keys(
+        &self,
+        keys: &crate::call_room_keys::RoomSenderKeys,
+        epoch: u64,
+        roster_digest: &[u8; 32],
+        nonce1: [u8; 12],
+        nonce2: [u8; 12],
+    ) -> Result<Vec<u8>, CallHandshakeError> {
+        let (local, peer) = self.room_pair(epoch, roster_digest)?;
+        let mut claims = self.room_key_claims.lock().map_err(|_| CallHandshakeError::MediaSessionFailed)?;
+        if *claims & 1 != 0 {
+            return Err(CallHandshakeError::MediaSessionAlreadyCreated);
+        }
+        let envelope = crate::call_room_keys::seal_sender_keys(
+            keys, &self.call_id, epoch, roster_digest, &local, &peer,
+            self.media_keys.layer1(), self.media_keys.layer2(), nonce1, nonce2,
+        ).map_err(|_| CallHandshakeError::MediaSessionFailed)?;
+        *claims |= 1;
+        Ok(envelope)
+    }
+
+    /// Open an authenticated peer's envelope only after the enclosing control,
+    /// its roster and its current epoch have been verified by the coordinator.
+    pub fn open_room_sender_keys(
+        &self,
+        envelope: &[u8],
+        epoch: u64,
+        roster_digest: &[u8; 32],
+    ) -> Result<crate::call_room_keys::RoomSenderKeys, CallHandshakeError> {
+        let (local, peer) = self.room_pair(epoch, roster_digest)?;
+        let mut claims = self.room_key_claims.lock().map_err(|_| CallHandshakeError::MediaSessionFailed)?;
+        if *claims & 2 != 0 {
+            return Err(CallHandshakeError::MediaSessionAlreadyCreated);
+        }
+        let keys = crate::call_room_keys::open_sender_keys(
+            envelope, &self.call_id, epoch, roster_digest, &peer, &local,
+            self.media_keys.layer1(), self.media_keys.layer2(),
+        ).map_err(|_| CallHandshakeError::MediaSessionFailed)?;
+        *claims |= 2;
+        Ok(keys)
+    }
     /// Construct media state inside the shared core only after both independent
     /// peer key-confirmation layers verify. Raw media keys never cross FFI.
     pub fn create_media_session(
@@ -424,6 +523,9 @@ impl EstablishedCallHandshake {
     ) -> Result<crate::call_media::CallMediaSession, CallHandshakeError> {
         if !self.peer_confirmed {
             return Err(CallHandshakeError::KeyConfirmationRequired);
+        }
+        if self.room_commitment.is_some() {
+            return Err(CallHandshakeError::InvalidInput);
         }
         let expected_pair = match direction {
             0 => (self.initiator_device_id, self.responder_device_id),
@@ -443,6 +545,16 @@ impl EstablishedCallHandshake {
         if *claims & claim_bit != 0 {
             return Err(CallHandshakeError::MediaSessionAlreadyCreated);
         }
+        // Audio and video are separate codec domains in one packed transcript profile.
+        // A pair with no negotiated video profile refuses to create a video session rather
+        // than deriving one under an audio codec label.
+        let codec_profile = match media_kind {
+            crate::call_media::MediaKind::Audio => crate::call_profile::call_audio_profile_from_transcript(self.media_profile),
+            crate::call_media::MediaKind::Video => crate::call_profile::call_video_profile_from_transcript(self.media_profile),
+        };
+        if codec_profile == 0 {
+            return Err(CallHandshakeError::InvalidInput);
+        }
         let session = crate::call_media::CallMediaSession::new(
             self.media_keys.layer1(),
             self.media_keys.layer2(),
@@ -452,7 +564,7 @@ impl EstablishedCallHandshake {
                 recipient_device_id,
                 direction,
                 media_kind,
-                codec_profile: self.media_profile,
+                codec_profile,
             },
         )
         .map_err(|_| CallHandshakeError::MediaSessionFailed)?;
@@ -986,6 +1098,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_profile(1)
+    }
+
+    fn fixture_with_profile(media_profile: u16) -> Fixture {
         let initiator_signing = signing_key(0x31);
         let responder_signing = signing_key(0x52);
         let initiator_public: [u8; 65] = initiator_signing
@@ -1008,7 +1124,7 @@ mod tests {
             [0x01; 16],
             1,
             [0x02; 32],
-            1,
+            media_profile,
             [0x03; 16],
             *i1,
             *i2,
@@ -1099,6 +1215,105 @@ mod tests {
             b"authenticated setup gates media"
         );
         assert_ne!(initiator.media_keys.layer1(), initiator.media_keys.layer2());
+    }
+
+    #[test]
+    fn sender_key_envelopes_require_confirmed_room_pair_and_exact_commitment() {
+        use crate::call_room_keys::RoomSenderKeys;
+        let keys = RoomSenderKeys::from_bytes([0x81; 32], [0x82; 32]).unwrap();
+        let commitment = [0x91; 32];
+        let (_, legacy, _) = confirmed(1);
+        assert_eq!(legacy.seal_room_sender_keys(&keys, 1, &commitment, [1; 12], [2; 12]).err(),
+            Some(CallHandshakeError::InvalidInput));
+        let mut f = fixture();
+        f.transcript = f.transcript.for_room(commitment).unwrap();
+        let canonical = f.transcript.canonical_bytes();
+        assert!(canonical.starts_with(ROOM_TRANSCRIPT_DOMAIN));
+        assert!(canonical.ends_with(&commitment));
+        let a: Signature = signing_key(0x31).sign(&canonical);
+        let b: Signature = signing_key(0x52).sign(&canonical);
+        f.initiator_signature = a.to_der().as_bytes().to_vec();
+        f.responder_signature = b.to_der().as_bytes().to_vec();
+        let (mut initiator, mut responder) = establish_both(&f);
+        let seal = |handshake: &EstablishedCallHandshake, epoch, digest: &[u8; 32]| {
+            handshake.seal_room_sender_keys(&keys, epoch, digest, [1; 12], [2; 12])
+        };
+        assert_eq!(seal(&initiator, 1, &commitment).err(), Some(CallHandshakeError::KeyConfirmationRequired));
+        let first = initiator.make_key_confirmation();
+        let second = responder.make_key_confirmation();
+        assert!(initiator.verify_peer_key_confirmation(&second));
+        let envelope = seal(&initiator, 1, &commitment).unwrap();
+        assert_eq!(responder.open_room_sender_keys(&envelope, 1, &commitment).err(),
+            Some(CallHandshakeError::KeyConfirmationRequired));
+        assert!(responder.verify_peer_key_confirmation(&first));
+        assert!(responder.open_room_sender_keys(&envelope, 1, &commitment).unwrap().same_as(&keys));
+        assert!(initiator.open_room_sender_keys(&envelope, 1, &commitment).is_err());
+        assert!(responder.open_room_sender_keys(&envelope, 2, &commitment).is_err());
+        assert!(responder.open_room_sender_keys(&envelope, 1, &[0x92; 32]).is_err());
+        assert_eq!(seal(&initiator, 1, &commitment).err(), Some(CallHandshakeError::MediaSessionAlreadyCreated));
+        assert_eq!(responder.open_room_sender_keys(&envelope, 1, &commitment).err(),
+            Some(CallHandshakeError::MediaSessionAlreadyCreated));
+        assert!(seal(&initiator, 2, &commitment).is_err());
+        assert!(initiator.create_media_session([0x03; 16], [0x04; 16], 0, 1).is_err());
+    }
+
+    fn confirmed(profile: u16) -> (Fixture, EstablishedCallHandshake, EstablishedCallHandshake) {
+        let f = fixture_with_profile(profile);
+        let (mut initiator, mut responder) = establish_both(&f);
+        let a = initiator.make_key_confirmation();
+        let b = responder.make_key_confirmation();
+        assert!(initiator.verify_peer_key_confirmation(&b));
+        assert!(responder.verify_peer_key_confirmation(&a));
+        (f, initiator, responder)
+    }
+
+    #[test]
+    fn packed_video_profile_versions_the_transcript_and_gates_video_sessions() {
+        let version_at = TRANSCRIPT_DOMAIN.len();
+        let (audio_only, initiator, _) = confirmed(1);
+        assert_eq!(&audio_only.transcript.canonical_bytes()[version_at..version_at + 2], &[0, 1]);
+        assert_eq!(audio_only.transcript.video_profile(), 0);
+        assert_eq!(
+            initiator.create_media_session([0x03; 16], [0x04; 16], 0, 2).err(),
+            Some(CallHandshakeError::InvalidInput)
+        );
+
+        let packed = crate::call_profile::pack_call_media_profiles(2, 2).unwrap();
+        let (video, initiator, responder) = confirmed(packed);
+        let canonical = video.transcript.canonical_bytes();
+        assert!(canonical.starts_with(VIDEO_TRANSCRIPT_DOMAIN));
+        assert_eq!(&canonical[VIDEO_TRANSCRIPT_DOMAIN.len()..][..2], &[0, 2]);
+        assert_eq!((video.transcript.audio_profile(), video.transcript.video_profile()), (2, 2));
+        assert_ne!(video.transcript.hash(), fixture_with_profile(2).transcript.hash());
+        let mut sender = initiator.create_media_session([0x03; 16], [0x04; 16], 0, 2).unwrap();
+        let mut receiver = responder.create_media_session([0x03; 16], [0x04; 16], 0, 2).unwrap();
+        assert_eq!(sender.context().codec_profile, 2);
+        assert_eq!(receiver.context().codec_profile, 2);
+        let wire = sender.encrypt(b"opaque video payload").unwrap();
+        assert_eq!(receiver.decrypt(&wire).unwrap(), b"opaque video payload");
+
+        let vp8_pcm = crate::call_profile::pack_call_media_profiles(2, 1).unwrap();
+        let (vp8, initiator, _) = confirmed(vp8_pcm);
+        let audio = initiator.create_media_session([0x03; 16], [0x04; 16], 0, 1).unwrap();
+        let video_session = initiator.create_media_session([0x03; 16], [0x04; 16], 0, 2).unwrap();
+        assert_eq!(audio.context().codec_profile, 2);
+        assert_eq!(video_session.context().codec_profile, 1);
+        assert_ne!(vp8.transcript.hash(), video.transcript.hash());
+        assert_eq!(vp8.transcript.verify_signatures(
+            &video.initiator_public, &video.initiator_signature,
+            &video.responder_public, &video.responder_signature,
+        ), Err(CallHandshakeError::InvalidSignature));
+
+        // Non-canonical packed values are rejected before any signature is made.
+        let k = CallEphemeralKeys::from_private_bytes([0x11; 32], [0x22; 32]).unwrap();
+        let r = CallEphemeralKeys::from_private_bytes([0x33; 32], [0x44; 32]).unwrap();
+        for bad in [0, 3, 0x0300, 0x0301, 0x0100] {
+            assert!(CallHandshakeTranscript::new(
+                [0x01; 16], 1, [0x02; 32], bad, [0x03; 16], *k.public_keys().0, *k.public_keys().1,
+                &video.initiator_public, [0x04; 16], *r.public_keys().0, *r.public_keys().1,
+                &video.responder_public,
+            ).is_err(), "profile {bad:#06x}");
+        }
     }
 
     #[test]

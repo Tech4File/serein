@@ -850,6 +850,10 @@ user = nil; currentDevice = nil; contacts = []; contactRequests = []; blocks = [
         try await verifyServerIdentity(normalizedServerOrigin(apiBase))
         var request = URLRequest(url: url); request.httpMethod = method
         request.timeoutInterval = 20; request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if method == "POST", path == "/api/v1/quic/session-ticket" {
+            request.setValue("ios-v1", forHTTPHeaderField: "X-Serein-Native-Client")
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         if let values { request.setValue("application/json", forHTTPHeaderField: "Content-Type"); request.httpBody = try JSONSerialization.data(withJSONObject: values) }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }

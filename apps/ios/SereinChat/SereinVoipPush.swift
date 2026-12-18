@@ -35,8 +35,10 @@ final class SereinVoipPush: NSObject, PKPushRegistryDelegate {
     var onClaim: ((SereinCallHubEvent?) -> Void)?
     /// Called when the push is a wake-up but the session cannot claim it (signed out, expired).
     var onUnclaimed: (() -> Void)?
-    /// Called synchronously, inside the PushKit handler, so a call is reported before it returns.
-    var onWakeUpReport: (() -> Void)?
+    /// Report synchronously. A busy router reports and ends the extra presentation without claiming it.
+    var onWakeUpReport: (() -> Bool)?
+    var onOverlappingWakeUp: (() -> Void)?
+    private var claiming = false
 
     private var registry: PKPushRegistry?
     private weak var api: SereinAPI?
@@ -103,9 +105,15 @@ final class SereinVoipPush: NSObject, PKPushRegistryDelegate {
         // Report before this handler returns: iOS 13+ stops trusting an app whose VoIP pushes
         // do not produce a CallKit call. The report is generic because the envelope carries no
         // caller; the claim refines it a moment later.
-        onWakeUpReport?()
+        if claiming {
+            onOverlappingWakeUp?()
+            completion()
+            return
+        }
+        let shouldClaim = onWakeUpReport?() == true
+        if shouldClaim { claiming = true }
         completion()
-        Task { await claim(nonce: nonce) }
+        if shouldClaim { Task { await claim(nonce: nonce) } }
     }
 
     // MARK: - The network half
@@ -137,6 +145,7 @@ final class SereinVoipPush: NSObject, PKPushRegistryDelegate {
     /// Redeem the nonce. The claim is what turns an envelope into a caller name, and it is the
     /// only place this device learns whether the invitation is still live.
     private func claim(nonce: String) async {
+        defer { claiming = false }
         guard let api else { onUnclaimed?(); return }
         pendingNonce = nonce
         do {
@@ -161,7 +170,9 @@ final class SereinVoipPush: NSObject, PKPushRegistryDelegate {
     /// Retry the last unclaimed nonce after a sign-in. Returns true when there was one.
     @discardableResult
     func retryPendingClaim() -> Bool {
-        guard let nonce = pendingNonce else { return false }
+        guard !claiming, let nonce = pendingNonce else { return false }
+        guard onWakeUpReport?() == true else { return false }
+        claiming = true
         pendingNonce = nil
         Task { await claim(nonce: nonce) }
         return true

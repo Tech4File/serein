@@ -173,11 +173,9 @@ if [[ ! -s frontend/web/serein_core.wasm ]]; then
   exit 1
 fi
 
-# --- the call relay ---------------------------------------------------------------
-# The Web client owns no transport: calls are carried by the separately installed native
-# companion, which speaks QUIC/MOQT to the API's relay listener. If that listener is not
-# configured the API still starts, ringtones still play, and *nothing* can connect -- so
-# the relay is configured here by default and its state is printed loudly at startup.
+# --- the native QUIC/MOQT call relay ----------------------------------------------
+# Browser WebTransport/HTTP3 is not implemented. Native listener startup is not
+# proof that a browser call, an external UDP tunnel, or E2EE media works.
 export SEREIN_QUIC_LISTEN_ADDR="${SEREIN_QUIC_LISTEN_ADDR:-0.0.0.0:9443}"
 QUIC_PORT="${SEREIN_QUIC_LISTEN_ADDR##*:}"
 QUIC_TLS_DIR="${SEREIN_QUIC_TLS_DIR:-$ROOT/.devcontainer/tls}"
@@ -187,9 +185,8 @@ if [[ -z "${SEREIN_QUIC_TLS_CERT_PEM:-}" || -z "${SEREIN_QUIC_TLS_KEY_PEM:-}" ]]
     export SEREIN_QUIC_TLS_CERT_PEM="$QUIC_TLS_DIR/cert.pem"
     export SEREIN_QUIC_TLS_KEY_PEM="$QUIC_TLS_DIR/key.pem"
     CALL_RELAY_STATE="enabled on UDP $QUIC_PORT (dev CA-signed certificate in $QUIC_TLS_DIR)"
-    # The companion verifies the relay through the platform trust store, so the dev CA has to be
-    # trusted by the process that will run it. SSL_CERT_FILE does that without root and is
-    # inherited by start.sh's children; without it every call dies in the QUIC handshake.
+    # Trust for native command-line clients only; browser trust is separate and
+    # must not be inferred from this process environment.
     export SSL_CERT_FILE="${SSL_CERT_FILE:-$QUIC_TLS_DIR/ca-cert.pem}"
     export SSL_CERT_DIR="${SSL_CERT_DIR:-/etc/ssl/certs}"
   else
@@ -220,7 +217,11 @@ printf 'Starting Serein %s: Web on %s:%s; API on %s; PostgreSQL %s.\n' \
   "$(cat VERSION)" "$SEREIN_WEB_LISTEN_HOST" "$SEREIN_WEB_PORT" "$LISTEN_ADDR" \
   "$(if [[ "$LOCAL_DATABASE" == true ]]; then printf 'local persistent volume'; else printf 'explicit external dev DB'; fi)"
 printf 'Call relay: %s\n' "$SEREIN_CALL_RELAY_STATE"
-printf 'Calls need the Serein native companion installed on this machine; the browser alone has no transport.\n'
+printf 'Web calls: NOT READY - browser WebTransport/HTTP3 server is not implemented; audio and video cannot start yet.\n'
+printf 'Native calls: relay status above is a local prerequisite, not proof of reachability or a live call.\n'
+printf 'UDP tunnel: in another terminal run bash scripts/udp-tunnel.sh --check; configure an available provider there.\n'
+printf 'Set SEREIN_QUIC_PUBLIC_ENDPOINT in THIS shell before ./start.sh; a value is configuration, not a verified tunnel.\n'
+printf 'Check after startup: bash scripts/codespaces-call-check.sh (does not modify the database).\n'
 printf 'Open forwarded Web port %s; API port %s serves API status only. Stop with Ctrl-C; local DB persists. Do not use docker compose down -v unless intentionally erasing test data.\n' "$SEREIN_WEB_PORT" "$API_PORT"
 
 API_PID=""
@@ -282,6 +283,13 @@ for _ in range(30):
             raise SystemExit(1)
         time.sleep(1)
 PY
+# Re-check the running process after API/Web health, not merely the configured
+# environment. Failure blocks calling but must not stop unrelated messaging.
+printf '\nChecking call prerequisites (informational; messaging stays available):\n'
+if ! bash "$ROOT/scripts/codespaces-call-check.sh" "$API_PORT" "$SEREIN_WEB_PORT" "$QUIC_PORT"; then
+  printf 'Call prerequisites are incomplete; see the reasons above. No browser call is ready.\n'
+fi
+
 set +e
 wait -n "$API_PID" "$WEB_PID"
 status=$?

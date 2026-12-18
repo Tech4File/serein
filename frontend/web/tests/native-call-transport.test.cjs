@@ -333,12 +333,12 @@ test('call actions use QUIC control and never expose a transport-only test or pr
   assert.match(webHtml, /id="callIncomingDialog"/);
   assert.match(webHtml, /id="callAnswerIncoming"/);
   assert.match(webHtml, /id="callDeclineIncoming"/);
-  assert.match(webApp, /createOneToOne\(\{callId,recipientUserId:contact\.id/);
-  assert.match(webApp, /apiRequest:api,identityProvider:window\.SereinServerIdentity/);
+  assert.match(webApp, /createOneToOne\(\{\s*callId,\s*recipientUserId:\s*contact\.id/);
+  assert.match(webApp, /apiRequest:\s*api,\s*identityProvider:\s*window\.SereinServerIdentity/);
   assert.match(webApp, /participant_connecting/);
   assert.match(webHtml, /id="callPreviewMute"[^>]*disabled/);
-  assert.match(webHtml, /Browser audio is opt-in and gated by the shared call lifecycle/);
-  assert.match(webHtml, /“Enable encrypted audio” requests microphone permission and starts real media/);
+  assert.match(webHtml, /Calls use authenticated WebTransport over QUIC\/MOQT/);
+  assert.match(webHtml, /Web↔Web video uses VP8/);
   assert.match(webApp, /Enable encrypted audio/);
 });
 

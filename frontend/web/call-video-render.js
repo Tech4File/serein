@@ -147,7 +147,7 @@
       // throws would leave a canvas holding the last frame of a finished call.
       wipe();
       closed = true;
-      try { canvas.remove?.(); } catch { /* not attached */ }
+      if (!providedCanvas) try { canvas.remove?.(); } catch { /* not attached */ }
     }
 
     function snapshot() {

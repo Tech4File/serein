@@ -86,6 +86,7 @@ pub struct QuicTlsEndpoint {
     read_level: Option<EncryptionLevel>,
     crypto_streams: [CryptoReassembler; 3],
     failed: bool,
+    expected_alpn: &'static [u8],
 }
 
 impl QuicTlsEndpoint {
@@ -94,7 +95,30 @@ impl QuicTlsEndpoint {
         server_name: ServerName<'static>,
         encoded_transport_parameters: Vec<u8>,
     ) -> Result<Self, rustls::Error> {
-        validate_alpn(&config.alpn_protocols)?;
+        Self::client_for_alpn(
+            config,
+            server_name,
+            encoded_transport_parameters,
+            DRAFT_22_ALPN,
+        )
+    }
+
+    /// Separate exact-h3 handshake for an HTTP/3 implementation. Never use this
+    /// to bypass the MOQT ALPN gate or to claim WebTransport/session readiness.
+    pub fn client_h3(
+        config: Arc<ClientConfig>,
+        server_name: ServerName<'static>,
+        encoded_transport_parameters: Vec<u8>,
+    ) -> Result<Self, rustls::Error> {
+        Self::client_for_alpn(config, server_name, encoded_transport_parameters, b"h3")
+    }
+    fn client_for_alpn(
+        config: Arc<ClientConfig>,
+        server_name: ServerName<'static>,
+        encoded_transport_parameters: Vec<u8>,
+        expected_alpn: &'static [u8],
+    ) -> Result<Self, rustls::Error> {
+        validate_exact_alpn(&config.alpn_protocols, expected_alpn)?;
         validate_transport_parameters(&encoded_transport_parameters, EndpointRole::Client)?;
         let endpoint = quic::ClientConnection::new(
             config,
@@ -108,6 +132,7 @@ impl QuicTlsEndpoint {
             read_level: None,
             crypto_streams: std::array::from_fn(|_| CryptoReassembler::new()),
             failed: false,
+            expected_alpn,
         })
     }
 
@@ -115,7 +140,21 @@ impl QuicTlsEndpoint {
         config: Arc<ServerConfig>,
         encoded_transport_parameters: Vec<u8>,
     ) -> Result<Self, rustls::Error> {
-        validate_alpn(&config.alpn_protocols)?;
+        Self::server_for_alpn(config, encoded_transport_parameters, DRAFT_22_ALPN)
+    }
+
+    pub fn server_h3(
+        config: Arc<ServerConfig>,
+        encoded_transport_parameters: Vec<u8>,
+    ) -> Result<Self, rustls::Error> {
+        Self::server_for_alpn(config, encoded_transport_parameters, b"h3")
+    }
+    fn server_for_alpn(
+        config: Arc<ServerConfig>,
+        encoded_transport_parameters: Vec<u8>,
+        expected_alpn: &'static [u8],
+    ) -> Result<Self, rustls::Error> {
+        validate_exact_alpn(&config.alpn_protocols, expected_alpn)?;
         validate_transport_parameters(&encoded_transport_parameters, EndpointRole::Server)?;
         let endpoint =
             quic::ServerConnection::new(config, Version::V1, encoded_transport_parameters)?;
@@ -125,6 +164,7 @@ impl QuicTlsEndpoint {
             read_level: None,
             crypto_streams: std::array::from_fn(|_| CryptoReassembler::new()),
             failed: false,
+            expected_alpn,
         })
     }
 
@@ -258,10 +298,19 @@ impl QuicTlsEndpoint {
     /// True only after TLS completes, the exact call/MOQT ALPN is negotiated,
     /// and role-valid peer transport parameters are available.
     pub fn is_moqt_ready(&self) -> bool {
+        self.expected_alpn == DRAFT_22_ALPN && self.is_transport_ready()
+    }
+
+    /// Negotiated TLS/QUIC only; neither application session is authenticated.
+    pub fn is_transport_ready(&self) -> bool {
         !self.failed
             && !self.is_handshaking()
-            && self.negotiated_alpn() == Some(DRAFT_22_ALPN)
+            && self.negotiated_alpn() == Some(self.expected_alpn)
             && matches!(self.validated_peer_transport_parameters(), Ok(Some(_)))
+    }
+
+    pub fn expects_moqt(&self) -> bool {
+        self.expected_alpn == DRAFT_22_ALPN
     }
 
     pub fn is_failed(&self) -> bool {
@@ -269,10 +318,15 @@ impl QuicTlsEndpoint {
     }
 }
 
+#[cfg(test)]
 fn validate_alpn(protocols: &[Vec<u8>]) -> Result<(), rustls::Error> {
-    if protocols.len() != 1 || protocols[0].as_slice() != DRAFT_22_ALPN {
+    validate_exact_alpn(protocols, DRAFT_22_ALPN)
+}
+
+fn validate_exact_alpn(protocols: &[Vec<u8>], expected: &[u8]) -> Result<(), rustls::Error> {
+    if protocols.len() != 1 || protocols[0].as_slice() != expected {
         return Err(rustls::Error::General(
-            "QUIC TLS requires the exact Serein MOQT draft-22 ALPN".into(),
+            "QUIC TLS requires exactly the configured application ALPN".into(),
         ));
     }
     Ok(())

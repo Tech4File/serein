@@ -219,13 +219,13 @@ fn aad(label: &[u8], header: &[u8; CALL_MEDIA_HEADER_LEN]) -> Vec<u8> {
 }
 
 #[derive(Default)]
-struct ReplayWindow {
+pub(crate) struct ReplayWindow {
     highest: Option<u64>,
     bitmap: u64,
 }
 
 impl ReplayWindow {
-    fn preflight(&self, sequence: u64) -> Result<(), CallMediaError> {
+    pub(crate) fn preflight(&self, sequence: u64) -> Result<(), CallMediaError> {
         let Some(highest) = self.highest else {
             return Ok(());
         };
@@ -239,7 +239,7 @@ impl ReplayWindow {
         Ok(())
     }
 
-    fn commit(&mut self, sequence: u64) {
+    pub(crate) fn commit(&mut self, sequence: u64) {
         match self.highest {
             None => {
                 self.highest = Some(sequence);

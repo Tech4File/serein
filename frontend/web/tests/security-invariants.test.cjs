@@ -87,7 +87,7 @@ test('the "add person" path cannot claim a group call works', () => {
   assert.match(addPerson, /VERIFIED-DEVICE KEY HAND-OFF NOT WIRED/);
   assert.match(addPerson, /Nobody has been invited/);
   const app = readWeb('app.js');
-  assert.match(app, /groupCallsAvailable:false/, 'the page must not hand the picker an enabled flow');
+  assert.match(app, /groupCallsAvailable:\s*false/, 'the page must not hand the picker an enabled flow');
 });
 
 test('peer-supplied buffers stay bounded', () => {

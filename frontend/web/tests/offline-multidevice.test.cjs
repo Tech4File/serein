@@ -19,12 +19,12 @@ test('first main selection prefers the oldest active mobile, and all clients ide
   assert.ok(backend.includes('an active iOS or Android device has main-device priority'));
   assert.match(mobileMainMigration, /main_device_designated/);
   assert.ok(mobileMainMigration.includes("ORDER BY CASE WHEN d.platform IN ('android','ios') THEN 0 ELSE 1 END"));
-  assert.match(web, /device_platform:'web'/);
+  assert.match(web, /device_platform:\s*'web'/);
   assert.match(androidApi, /device_platform", "android"/);
   assert.match(iosApi, /device_platform": "ios"/);
-  assert.match(web, /mainPlatform=directory\.main_device_platform/);
+  assert.match(web, /mainPlatform\s*=\s*directory\.main_device_platform/);
   assert.match(ios, /mainDevicePlatform=directory\["main_device_platform"\]/);
-  assert.match(web, /historySyncRequest'\)\.hidden=!mainId/);
+  assert.match(web, /historySyncRequest'\)\.hidden\s*=\s*!mainId/);
   assert.match(androidActivity, /if\(!mainId\.isEmpty\(\)\)\{labels\.add\("Request ‘Sync everything’ from main"\)/);
   assert.match(iosProductView, /if engine\.mainDeviceID != nil \{ Button\("Request/);
 });
@@ -95,7 +95,7 @@ test('each frontend has explicit main request/approval/import controls and does 
 
 test('history sync validates every local record and supports durable expiry notices across clients', () => {
   assert.match(web, /loadAccountLocalMessagesStrict/);
-  assert.match(web, /validHistoryMessageId\(item\.id,item\.payload\)/);
+  assert.match(web, /validHistoryMessageId\(item\.id,\s*item\.payload\)/);
   assert.match(android, /local message record failed history-sync validation/);
   assert.match(ios, /validHistoryTimestamp\(created\)/);
   assert.match(backend, /to_char\(r\.expired_at AT TIME ZONE 'UTC'/);

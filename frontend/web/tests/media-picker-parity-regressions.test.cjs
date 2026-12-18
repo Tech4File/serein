@@ -11,10 +11,10 @@ const android = read('apps/android/app/src/main/java/io/serein/chat/SereinConver
 const ios = read('apps/ios/SereinChat/SereinProductView.swift');
 
 test('Web GIF chat item omits redundant attachment metadata card, plays twice, and opens browser-managed viewer details', () => {
-  assert.match(web, /const attachment=item\.attachment,kind=attachmentKind\(attachment\),gif=kind==='image'&&isGifAttachment\(attachment\)/);
-  assert.match(web, /if\(!gif\)\{const card=document\.createElement\('div'\);card\.className='attachment-card'/);
-  assert.match(web, /if\(gif\)\{preview\.addEventListener\('click',\(\)=>openAttachmentItem\(item\)\)/);
-  assert.match(web, /attachTwoPassPlayback\(\{image:media,canvas,sourceUrl:cached\.url,durationMs,onComplete:\(\)=>state\.completedGifAutoplay\.add\(item\.id\)\}\)/);
+  assert.match(web, /const attachment\s*=\s*item\.attachment,\s*kind\s*=\s*attachmentKind\(attachment\),\s*gif\s*=\s*kind\s*===\s*'image'\s*&&\s*isGifAttachment\(attachment\)/);
+  assert.match(web, /if\s*\(!gif\)\s*\{\s*const card\s*=\s*document\.createElement\('div'\);\s*card\.className\s*=\s*'attachment-card'/);
+  assert.match(web, /if\s*\(gif\)\s*\{\s*preview\.addEventListener\('click',\s*\(\)\s*=>\s*openAttachmentItem\(item\)\)/);
+  assert.match(web, /attachTwoPassPlayback\(\{\s*image:\s*media,\s*canvas,\s*sourceUrl:\s*cached\.url,\s*durationMs,\s*onComplete:\s*\(\)\s*=>\s*state\.completedGifAutoplay\.add\(item\.id\)\s*\}\)/);
   assert.match(web, /Stored in browser-managed data; filesystem path unavailable/);
   assert.match(html, /id="attachmentPreviewDetails"/);
 });

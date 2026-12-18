@@ -13,12 +13,13 @@ const iosView = read('apps/ios/SereinChat/SereinCallView.swift');
 
 test('a group invitation can never be accepted on any client', () => {
   // Web: detect the group by participant count and disable Answer with the reason.
-  assert.match(webApp, /const groupInvite=Array\.isArray\(event\.participants\)&&event\.participants\.length>2;/);
-  assert.match(webApp, /\$\('callAnswerIncoming'\)\.disabled=groupInvite;/);
+  assert.match(webApp, /const groupInvite\s*=\s*Array\.isArray\(event\.participants\)\s*&&\s*event\.participants\.length\s*>\s*2;/);
+  assert.match(webApp, /\$\('callAnswerIncoming'\)\.disabled\s*=\s*groupInvite;/);
   assert.match(webApp, /Group calls need the group key protocol, which this build does not implement\./);
   // Android: the positive button is not offered at all for a group invite.
   assert.match(androidActivity, /boolean groupInvite=invitedMembers!=null&&invitedMembers\.length\(\)>2;/);
-  assert.match(androidActivity, /\.setPositiveButton\(groupInvite\?null:"Accept",groupInvite\?null:\(dialog,which\)->acceptAndroidInvite\(\)\)/);
+  assert.match(androidActivity, /\.setPositiveButton\(groupInvite\?null:canAnswerVideo\?"Answer with video":"Answer",groupInvite\?null:/);
+  assert.match(androidActivity, /\.setNeutralButton\(canAnswerVideo\?"Audio only":null,canAnswerVideo\?/);
   // iOS: accepting a group invite declines it with the reason instead of joining.
   assert.match(iosCoordinator, /guard !incomingIsGroup else \{[\s\S]{0,200}declineIncoming\(message: "Group calling is not implemented in this iOS build\."\)/);
   assert.match(iosView, /\.disabled\(calls\.incomingIsGroup\)/);
@@ -36,11 +37,11 @@ test('a group invitation still rings and can be declined honestly', () => {
 });
 
 test('the Web answer control is restored after any incoming dialog dismissal', () => {
-  assert.match(webApp, /function resetIncomingAnswerControl\(\)\{/);
-  assert.match(webApp, /button\.disabled=false;/);
-  // every dismissal path calls it
-  assert.match(webApp, /stopIncomingRingtone\('ring_deadline'\);incomingCallState=null;resetIncomingAnswerControl\(\);/);
-  assert.match(webApp, /stopIncomingRingtone\('call_teardown'\);incomingCallState=null;resetIncomingAnswerControl\(\);/);
+  assert.match(webApp, /function resetIncomingAnswerControl\(\)\s*\{/);
+  assert.match(webApp, /button\.disabled\s*=\s*false;/);
+  // both the ring deadline and session teardown restore the control
+  assert.match(webApp, /stopIncomingRingtone\('ring_deadline'\);\s*incomingCallState\s*=\s*null;\s*resetIncomingAnswerControl\(\);/);
+  assert.match(webApp, /stopIncomingRingtone\('call_teardown'\);\s*incomingCallState\s*=\s*null;\s*resetIncomingAnswerControl\(\);/);
 });
 
 test('no client offers to place a group call it cannot complete', () => {

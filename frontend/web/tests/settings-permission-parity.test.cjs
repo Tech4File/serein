@@ -26,7 +26,7 @@ test('backend and each client represent every shared account setting', () => {
   assert.ok(backend.includes('.route("/api/v1/settings", get(get_settings).put(put_settings))'));
   assert.ok(androidApi.includes('request("PUT", "/api/v1/settings", patch, cb)'));
   assert.ok(ios.includes('request("/api/v1/settings", method: "PUT"'));
-  assert.ok(web.includes("api('/api/v1/settings',{method:'PUT',body:JSON.stringify(patch)})"));
+  assert.match(web, /api\('\/api\/v1\/settings',\s*\{\s*method:\s*'PUT',\s*body:\s*JSON\.stringify\(patch\)\s*\}\)/);
   assert.match(android, /private void syncAccountPreferences\(\)/);
   assert.match(android, /putString\("theme",theme\).*putString\("font_scale",scale\).*putBoolean\("reduce_motion",reduced\)/s);
   assert.match(android, /syncAccountPreferences\(\)/);
@@ -41,8 +41,8 @@ test('notification sound default is consistent and remains device-local', () => 
   const web = read('frontend/web/app.js');
   const android = read('apps/android/app/src/main/java/io/serein/chat/MainActivity.java');
   const ios = read('apps/ios/SereinChat/SereinProductView.swift');
-  assert.match(web, /notification_sound:true/);
-  assert.match(web, /let sound=true/);
+  assert.match(web, /notification_sound:\s*true/);
+  assert.match(web, /let sound\s*=\s*true/);
   assert.match(android, /getBoolean\("notification_sound",true\)/);
   assert.match(ios, /@AppStorage\("serein\.notifications\.sound"\) private var notificationSound = true/);
   assert.doesNotMatch(read('backend/src/main.rs'), /notification_sound/);
@@ -52,12 +52,12 @@ test('notification permission status refreshes after returning from system setti
   const web = read('frontend/web/app.js');
   const android = read('apps/android/app/src/main/java/io/serein/chat/MainActivity.java');
   const ios = read('apps/ios/SereinChat/SereinProductView.swift');
-  assert.match(web, /window\.addEventListener\('focus',\(\)=>\{syncNotificationControls\(\);markSelectedConversationViewed\(\);if\(state\.user\)refreshContacts\(\)\.catch\(\(\)=>\{\}\);\}\)/);
+  assert.match(web, /window\.addEventListener\('focus',\s*\(\)\s*=>\s*\{\s*syncNotificationControls\(\);\s*markSelectedConversationViewed\(\);\s*if\s*\(state\.user\)\s*refreshContacts\(\)\.catch\(\(\)\s*=>\s*\{\s*\}\);\s*\}\)/);
   assert.match(android, /onResume\(\).*renderMain\("Settings"\)/);
   assert.match(ios, /onChange\(of: scenePhase\).*refreshNotificationStatus/s);
 });
 
-test('Android requests microphone permission only after endpoint key confirmation; the camera is declared for video only', () => {
+test('Android requests media permission at explicit start or answer; capture remains gated on endpoint setup', () => {
   const manifest = read('apps/android/app/src/main/AndroidManifest.xml');
   const iosProjectSources = () => read('apps/ios/SereinChat.xcodeproj/project.pbxproj');
   const iosSources = [
@@ -73,7 +73,9 @@ test('Android requests microphone permission only after endpoint key confirmatio
   assert.match(manifest, /android\.permission\.CAMERA/);
   assert.doesNotMatch(manifest, /READ_MEDIA|READ_EXTERNAL_STORAGE/);
   assert.doesNotMatch(androidActivity, /requestPermissions\(new String\[\]\{android\.Manifest\.permission\.CAMERA\},REQUEST_CALL_AUDIO_PERMISSION\)/);
-  assert.match(androidActivity, /onEndpointKeysConfirmed\(UUID callId,int mediaMode\)/);
+  assert.match(androidActivity, /setPositiveButton\("Start call",\(dialog,which\)->continueAndroidStart\(mode\)\)/);
+  assert.match(androidActivity, /onEndpointKeysConfirmed\(UUID callId,int mediaMode\)[\s\S]*?startConfirmedAndroidAudio\(callId\)/);
+  assert.doesNotMatch(androidActivity.split('onEndpointKeysConfirmed(UUID callId,int mediaMode)')[1].split('@Override')[0], /requestPermissions/);
   assert.match(androidActivity, /requestPermissions\(new String\[\]\{android\.Manifest\.permission\.RECORD_AUDIO\}/);
   assert.match(androidMedia, /checkSelfPermission\(android\.Manifest\.permission\.RECORD_AUDIO\)/);
   // iOS declares what it uses: the microphone purpose, the camera purpose for video, and the

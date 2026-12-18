@@ -77,16 +77,15 @@ test('the Web client carries the negotiated profile into the handshake and the a
   const app = read('frontend/web/app.js');
   const handshake = read('frontend/web/call-handshake-coordinator.js');
   const html = read('frontend/web/index.html');
-  assert.match(app, /function callAudioProfileFor\(contact\)/);
-  assert.match(app, /window\.SereinCallProfile\?\.negotiateAudioProfile/);
-  // The profile is resolved through the shared WASM bundle first, with the
-  // documented JS rule only as a fallback.
-  assert.match(app, /mediaProfile:await resolveCallAudioProfile\(/);
-  assert.match(app, /const audioProfile=await resolveCallAudioProfile\([\s\S]{0,700}audioProfile[,}]/);
-  assert.match(app, /async function resolveCallAudioProfile\(contact\)\{[\s\S]*?await core\.callAudioProfile\(/);
-  assert.match(app, /peerCallPlatforms\.set\(String\(device\.id\),devicePlatform\)/);
+  assert.match(app, /peer\s*=\s*await resolvePinnedCallDevice\(peerUserId,\s*peerDeviceId\)/);
+  assert.match(app, /peerPlatform\s*=\s*platformCodeFor\(peer\.platform\)/);
+  assert.match(app, /await window\.SereinCore\.callMediaProfiles\(\{\s*localPlatform,\s*peerPlatform,/);
+  assert.match(app, /mediaProfile:\s*profiles\.packed,\s*localVideoCapabilities:\s*vp8,\s*localPlatform,\s*peerPlatform/);
+  assert.match(app, /call\.audioProfile\s*=\s*handshake\.audioProfile;\s*call\.videoProfile\s*=\s*handshake\.videoProfile;/);
+  assert.equal((app.match(/const audioProfile\s*=\s*callHandshakeCoordinator\.audioProfile;/g) || []).length, 2);
+  assert.match(app, /peerCallPlatforms\.set\(String\(device\.id\),\s*devicePlatform\)/);
   assert.doesNotMatch(handshake, /mediaProfile: 1/);
-  assert.match(handshake, /mediaProfile,\n/);
+  assert.match(handshake, /relayNonce:\s*nonce,\s*mediaProfile,/);
   assert.match(handshake, /A negotiated call media profile is required\./);
   const profileIndex = html.indexOf('call-profile.js');
   assert.ok(profileIndex > 0, 'call-profile.js must be served');
@@ -106,7 +105,8 @@ test('Android and iOS bind the same negotiated profile into the handshake transc
   assert.match(androidHandshake, /int mediaProfile, boolean initiator/);
   assert.match(androidHandshake, /relayNonce, mediaProfile,/);
   assert.doesNotMatch(androidHandshake, /relayNonce, 1,/);
-  assert.match(androidController, /SereinCallAudioProfile\.negotiate\(/);
+  assert.match(androidController, /int packedProfile = SereinCoreNative\.callMediaProfiles\(/);
+  assert.match(androidController, /activeMediaProfile = SereinCoreNative\.callMediaAudioProfile\(packedProfile\)/);
   assert.match(androidController, /activeMembershipEpoch, activeMediaProfile,\s*callLifecycle/);
   assert.match(androidMedia, /if \(audioProfile == SereinCallAudioProfile\.PCM16\) \{ runPcmMedia\(\); return; \}/);
   assert.match(androidMedia, /private void runPcmMedia\(\)/);
@@ -120,7 +120,9 @@ test('Android and iOS bind the same negotiated profile into the handshake transc
   assert.match(iosMedia, /static let audioProfile: UInt16 = 2/);
   assert.match(iosMedia, /static let frameBytes: Int = 640/);
   assert.match(iosMedia, /AVAudioEngine/);
-  assert.match(iosMedia, /guard await Self\.requestMicrophonePermission\(\) else/);
+  assert.match(iosMedia, /guard session\.recordPermission\s*==\s*\.granted else/);
+  const coordinator = read('apps/ios/SereinChat/SereinCallCoordinator.swift');
+  assert.match(coordinator, /AVAudioSession\.sharedInstance\(\)\.requestRecordPermission/);
 });
 
 test('iOS decodes the peer device platform from the authenticated key directory', () => {

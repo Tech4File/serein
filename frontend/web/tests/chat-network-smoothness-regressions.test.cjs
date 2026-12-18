@@ -9,29 +9,29 @@ const app = read('frontend/web/app.js');
 const backend = read('backend/src/main.rs');
 
 test('parallel contact and request refresh triggers share one in-flight API call', () => {
-  assert.match(app, /contactsRefreshPromise:null/);
-  assert.match(app, /contactRequestsRefreshPromise:null/);
-  assert.match(app, /async function refreshContacts\(\)\{\s*if\(state\.contactsRefreshPromise\)return state\.contactsRefreshPromise;/);
-  assert.match(app, /async function refreshContactRequests\(\)\{\s*if\(state\.contactRequestsRefreshPromise\)return state\.contactRequestsRefreshPromise;/);
-  assert.match(app, /refreshContacts\(\)\.catch\(\(\)=>\{\}\);\},20000\)/);
-  assert.match(app, /refreshContactRequests\(\)\.catch\(\(\)=>\{\}\);[\s\S]{0,300}resendPendingMessages\(\)\.catch\(\(\)=>\{\}\);\}\},60000\)/);
+  assert.match(app, /contactsRefreshPromise:\s*null/);
+  assert.match(app, /contactRequestsRefreshPromise:\s*null/);
+  assert.match(app, /async function refreshContacts\(\)\s*\{\s*if\s*\(state\.contactsRefreshPromise\)\s*return state\.contactsRefreshPromise;/);
+  assert.match(app, /async function refreshContactRequests\(\)\s*\{\s*if\s*\(state\.contactRequestsRefreshPromise\)\s*return state\.contactRequestsRefreshPromise;/);
+  assert.match(app, /refreshContacts\(\)\.catch\(\(\)\s*=>\s*\{\s*\}\);\s*\},\s*20000\)/);
+  assert.match(app, /refreshContactRequests\(\)\.catch\(\(\)\s*=>\s*\{\s*\}\);[\s\S]{0,360}resendPendingMessages\(\)\.catch\(\(\)\s*=>\s*\{\s*\}\);\s*\}\s*\},\s*60000\)/);
 });
 
 test('deletion sync has one dedicated cadence, avoids the 15-second history poll and backs off after server/network failure', () => {
   const history = app.slice(app.indexOf('async function syncServerHistory()'), app.indexOf('async function syncExpiredNotices('));
   const deletions = app.slice(app.indexOf('async function syncMessageDeletions()'), app.indexOf('async function deleteSelectedMessages('));
   assert.doesNotMatch(history, /syncMessageDeletions\(\)/);
-  assert.match(app, /setInterval\(\(\)=>\{if\(document\.visibilityState==='visible'\)syncMessageDeletions\(\)\.catch\(error=>console\.warn\('Deletion sync will retry',error\)\);\},60000\)/);
-  assert.match(deletions, /Date\.now\(\)<state\.deletionSyncRetryAt/);
-  assert.match(deletions, /state\.deletionSyncFailures=Math\.min\(8,state\.deletionSyncFailures\+1\)/);
-  assert.match(deletions, /Math\.min\(300000,15000\*2\*\*\(state\.deletionSyncFailures-1\)\)/);
+  assert.match(app, /setInterval\(\(\)\s*=>\s*\{\s*if\s*\(document\.visibilityState\s*===\s*'visible'\)\s*syncMessageDeletions\(\)\.catch\(error\s*=>\s*console\.warn\('Deletion sync will retry',\s*error\)\);\s*\},\s*60000\)/);
+  assert.match(deletions, /Date\.now\(\)\s*<\s*state\.deletionSyncRetryAt/);
+  assert.match(deletions, /state\.deletionSyncFailures\s*=\s*Math\.min\(8,\s*state\.deletionSyncFailures\s*\+\s*1\)/);
+  assert.match(deletions, /Math\.min\(300000,\s*15000\s*\*\s*2\s*\*\*\s*\(state\.deletionSyncFailures\s*-\s*1\)\)/);
   assert.match(deletions, /error\.retryAfterSeconds/);
 });
 
 test('durable history HTTP polling is fallback-only while WebSocket is down; expiry notices poll once a minute', () => {
-  assert.match(app, /if\(state\.socket\?\.readyState!==WebSocket\.OPEN\)syncServerHistory\(\)\.catch\(\(\)=>\{\}\)/);
-  assert.match(app, /syncExpiredNotices\(state\.selected\?\.id\)\.catch\(\(\)=>\{\}\);\},60000\)/);
-  assert.doesNotMatch(app, /state\.socket\?\.readyState===WebSocket\.OPEN\)syncServerHistory/);
+  assert.match(app, /if\s*\(state\.socket\?\.readyState\s*!==\s*WebSocket\.OPEN\)\s*syncServerHistory\(\)\.catch\(\(\)\s*=>\s*\{\s*\}\)/);
+  assert.match(app, /syncExpiredNotices\(state\.selected\?\.id\)\.catch\(\(\)\s*=>\s*\{\s*\}\);\s*\},\s*60000\)/);
+  assert.doesNotMatch(app, /state\.socket\?\.readyState\s*===\s*WebSocket\.OPEN\)\s*syncServerHistory/);
 });
 
 test('receipt-only changes update the visible status label without rebuilding GIF/media message rows', () => {
@@ -40,15 +40,15 @@ test('receipt-only changes update the visible status label without rebuilding GI
   assert.match(refresh, /updateOutgoingReceiptMeta\(item\)/);
   assert.doesNotMatch(refresh, /renderSelectedConversation\(/);
   assert.match(updater, /querySelector\('\.bubble-meta'\)/);
-  assert.match(updater, /meta\.textContent=`\$\{item\.time\} · \$\{stateText\}`/);
+  assert.match(updater, /meta\.textContent\s*=\s*`\$\{item\.time\} · \$\{stateText\}`/);
 });
 
 test('full timeline rerenders preserve the first visible message anchor instead of applying total scroll-height growth', () => {
   const render = app.slice(app.indexOf('function renderSelectedConversation('), app.indexOf('async function handleBackupDialogSubmit('));
-  assert.match(render, /anchor=\[\.\.\.list\.querySelectorAll\('\.message-row\[data-message-id\]'\)\]\.find\(row=>row\.getBoundingClientRect\(\)\.bottom>listRect\.top\)/);
-  assert.match(render, /anchorOffset=anchor\?anchor\.getBoundingClientRect\(\)\.top-listRect\.top:0/);
-  assert.match(render, /replacement\.getBoundingClientRect\(\)\.top-list\.getBoundingClientRect\(\)\.top-anchorOffset/);
-  assert.doesNotMatch(render, /oldHeight|Math\.max\(0,list\.scrollHeight-oldHeight\)/);
+  assert.match(render, /anchor\s*=\s*\[\.\.\.list\.querySelectorAll\('\.message-row\[data-message-id\]'\)\]\.find\(row\s*=>\s*row\.getBoundingClientRect\(\)\.bottom\s*>\s*listRect\.top\)/);
+  assert.match(render, /anchorOffset\s*=\s*anchor\s*\?\s*anchor\.getBoundingClientRect\(\)\.top\s*-\s*listRect\.top\s*:\s*0/);
+  assert.match(render, /replacement\.getBoundingClientRect\(\)\.top\s*-\s*list\.getBoundingClientRect\(\)\.top\s*-\s*anchorOffset/);
+  assert.doesNotMatch(render, /oldHeight|Math\.max\(0,\s*list\.scrollHeight\s*-\s*oldHeight\)/);
 });
 
 test('deletion-sync 503 logs useful SQL diagnostics server-side and preserves a generic client response', () => {

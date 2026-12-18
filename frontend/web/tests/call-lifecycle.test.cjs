@@ -28,11 +28,11 @@ test('C ABI, Android/JNI, and iOS wrappers expose the same volatile lifecycle co
 });
 
 test('minimized Web call survives chat switches and can return to its original conversation', () => {
-  assert.match(appSource, /async function openContact\(contact\)\{if\(callPreviewState&&callPreviewState\.contactId!==contact\.id\)\{if\(activeCallState&&callPreviewState\.callId===activeCallState\.callId\)minimizeCallReadiness\(\)/);
-  assert.match(appSource, /const active=!!callPreviewState\?\.minimized && !!activeCallState/);
+  assert.match(appSource, /async function openContact\(contact\)\s*\{\s*if\s*\(callPreviewState\s*&&\s*callPreviewState\.contactId\s*!==\s*contact\.id\)\s*\{\s*if\s*\(activeCallState\s*&&\s*callPreviewState\.callId\s*===\s*activeCallState\.callId\)\s*minimizeCallReadiness\(\)/);
+  assert.match(appSource, /const active\s*=\s*!!callPreviewState\?\.minimized\s*&&\s*!!activeCallState/);
   assert.match(appSource, /async function resumeCallReadiness\(\)[\s\S]*?await openContact\(contact\)/);
-  assert.match(appSource, /function leaveConversation\(\)\{if\(activeCallState&&callPreviewState\?\.callId===activeCallState\.callId\)\{toast\(/);
-  assert.match(appSource, /function dismissMinimizedCall\(\)[\s\S]*?if\(activeCallState&&callPreviewState\?\.callId===activeCallState\.callId\)\{void endCallControl\(\)/);
+  assert.match(appSource, /function leaveConversation\(\)\s*\{\s*if\s*\(activeCallState\s*&&\s*callPreviewState\?\.callId\s*===\s*activeCallState\.callId\)\s*\{\s*toast\(/);
+  assert.match(appSource, /function dismissMinimizedCall\(\)\s*\{\s*if\s*\(activeCallState\s*&&\s*callPreviewState\?\.callId\s*===\s*activeCallState\.callId\)\s*\{\s*void endCallControl\(\)/);
   assert.ok(appSource.includes('Local audio has been stopped; retry hub teardown.'),
     'failed signed teardown must stop local browser audio before allowing the user to retry');
   assert.ok(htmlSource.indexOf('id="callPreviewMinimized"') < htmlSource.indexOf('id="conversation"'),

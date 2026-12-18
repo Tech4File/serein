@@ -22,7 +22,7 @@ test('keyboard, paste, and drag-in images route through encrypted attachment tra
   const web = read('frontend/web/app.js');
   const android = read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java');
   const ios = read('apps/ios/SereinChat/SereinProductView.swift');
-  assert.match(web, /addEventListener\('paste',handleComposerPaste\)/);
+  assert.match(web, /addEventListener\('paste',\s*handleComposerPaste\)/);
   assert.match(web, /encryptAndUploadAttachment\(file\)/);
   assert.match(android, /attrs\.contentMimeTypes=new String\[\]\{"image\/gif","image\/\*"\}/);
   assert.match(android, /commitContent\(InputContentInfo content,int flags,Bundle opts\)/);

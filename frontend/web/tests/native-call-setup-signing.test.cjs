@@ -27,6 +27,6 @@ test('native Android ticket bootstrap is explicit and does not bypass session au
   const androidApi = fs.readFileSync(path.join(root, 'apps/android/app/src/main/java/io/serein/chat/SereinApi.java'), 'utf8');
   const backend = fs.readFileSync(path.join(root, 'backend/src/main.rs'), 'utf8');
   assert.match(androidApi, /X-Serein-Native-Client.*android-v1/);
-  assert.match(backend, /native_android && headers\.get\(header::ORIGIN\)\.is_none\(\)/);
+  assert.match(backend, /native_client\s*&&\s*headers\.get\(header::ORIGIN\)\.is_none\(\)/);
   assert.match(backend, /session_is_active\(&state\.db, &context\)/);
 });

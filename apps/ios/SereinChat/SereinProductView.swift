@@ -947,11 +947,14 @@ private struct SereinNativeConversation: View {
                 }.accessibilityElement(children: .combine)
             }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button { Task { await calls.startCall(mediaMode: 1) } } label: { Image(systemName: "phone.fill") }
+                Button { calls.openOutgoingPreview(mediaMode: 1) } label: { Image(systemName: "phone.fill") }
                     .buttonStyle(SereinIconButtonStyle())
                     .accessibilityLabel("Start an audio call over the authenticated QUIC/MOQT session")
                     .disabled(!engine.ready || contact.isReadOnly || engine.archived || calls.phase.isBusy || engine.callEligiblePeerDeviceIDs.isEmpty)
-                Button {} label: { Image(systemName: "video.fill") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Video calling unavailable · no camera media pipeline exists on iOS yet").disabled(true)
+                Button { calls.openOutgoingPreview(mediaMode: 2) } label: { Image(systemName: "video.fill") }
+                    .buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Open video call setup")
+                    .disabled(!SereinCallCoordinator.nativeVideoAvailable || !engine.ready || contact.isReadOnly
+                              || engine.archived || calls.phase.isBusy || engine.callEligiblePeerDeviceIDs.isEmpty)
                 Button { Task { await engine.refreshHistorySync();showHistorySync = true } } label: { Image(systemName: "arrow.triangle.2.circlepath") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Main-device history sync")
                 Button { showProfile = true } label: { Image(systemName: "info.circle") }.buttonStyle(SereinIconButtonStyle()).accessibilityLabel("Contact profile and shared media")
             }
@@ -996,7 +999,8 @@ private struct SereinNativeConversation: View {
         .onDisappear { SereinWakeUpRouter.shared.detach(conversation: calls) }
         .fullScreenCover(isPresented: $showProfile) { SereinContactProfile(api: api, engine: engine, contact: contact, messages: engine.messages) }
         .sheet(isPresented: $showGIFPicker) { SereinNativeGIFPicker { url in Task { defer { try? FileManager.default.removeItem(at: url) }; await engine.sendFile(url: url, filename: url.lastPathComponent, contentType: "image/gif") } } }
-        .sheet(isPresented: Binding(get: { calls.phase != .idle }, set: { shown in if !shown && !calls.phase.isBusy { calls.dismissTerminal() } })) {
+        .sheet(isPresented: Binding(get: { calls.phase != .idle || calls.outgoingPreview != nil },
+                                    set: { shown in if !shown && !calls.phase.isBusy { calls.cancelOutgoingPreview(); calls.dismissTerminal() } })) {
             SereinCallOverlay(calls: calls).interactiveDismissDisabled(calls.phase.isBusy)
         }
         .task {

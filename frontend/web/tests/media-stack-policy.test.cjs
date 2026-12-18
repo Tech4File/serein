@@ -5,21 +5,19 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '../../..');
 const read = relative => fs.readFileSync(path.join(root, relative), 'utf8');
 
-test('calls use the project Rust QUIC/MOQT stack and Web pages route through the approved native companion', () => {
+test('browser call direction is WebTransport without the native bridge, and remains unavailable', () => {
   const readme = read('README.md');
-  const archPath = path.join(root, 'docs/MEDIA_STACK_EVALUATION.md');
-  const architecture = fs.existsSync(archPath) ? fs.readFileSync(archPath, 'utf8') : '';
-  const native = read('frontend/web/native-call-transport.js');
+  const plan = read('docs/WEB_CALL_TRANSPORT_PLAN.md');
+  const html = read('frontend/web/index.html');
+  const webTransport = read('frontend/web/web-call-transport.js');
   const backend = read('backend/src/quic_client.rs') + read('backend/src/quic_server.rs') + read('backend/src/quic_moq.rs');
-  assert.match(readme, /first-party QUIC\/TLS listener, MOQT control\/data handling/);
+  assert.match(readme, /WebTransport over QUIC\/HTTP\/3/);
   assert.match(readme, /no new third-party calling dependency/);
   assert.match(readme, /WebRTC and alternate call relays are prohibited and absent/);
-  assert.match(readme, /not complete/);
-  if (architecture) {
-    assert.match(architecture, /Do not use WebTransport, HTTP, WebSocket, WebRTC, P2P/);
-    assert.match(architecture, /first-party Rust QUIC\/MOQT protocol and transport implementation/);
-  }
-  assert.match(read('apps/web-call-companion/background.js'), /connectNative\(NATIVE_HOST\)/);
+  assert.match(plan, /not working yet/);
+  assert.match(html, /web-call-transport\.js/);
+  assert.doesNotMatch(html, /native-call-transport\.js/);
+  assert.match(webTransport, /ready: false/);
   assert.match(backend, /QuicMoqClient|QuicMoqServer|Moqt/);
 });
 

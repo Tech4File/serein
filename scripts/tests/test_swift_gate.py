@@ -56,6 +56,20 @@ class SwiftStructureGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("SereinWakeUpRouter.shared.noSuchEntryPoint is not declared", result.stderr)
 
+    def test_ownership_modifiers_do_not_hide_members(self):
+        (self.tree / "Ownership.swift").write_text(
+            "final class SereinOwnershipFixture {\n"
+            "    static weak var current: SereinOwnershipFixture?\n"
+            "    unowned var owner: SereinOwnershipFixture\n"
+            "    lazy var ready = true\n"
+            "    init(owner: SereinOwnershipFixture) { self.owner = owner }\n"
+            "    func check() { _ = SereinOwnershipFixture.current }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_redeclared_top_level_type_is_caught(self):
         (self.tree / "Duplicate.swift").write_text(
             "import Foundation\nfinal class SereinWakeUpRouter { }\n", encoding="utf-8"

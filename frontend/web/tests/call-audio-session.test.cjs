@@ -24,7 +24,11 @@ function loadAudioSession() {
       createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
       createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
       createBuffer(channels, frames, rate) { return { duration: frames / rate, copyToChannel(samples) { context.playedSamples = samples.length; } }; }
-      createBufferSource() { return { connect() {}, start() {}, disconnect() {} }; }
+      createBufferSource() {
+        const node = { stopped: false, connect() {}, start() {}, stop() { this.stopped = true; }, disconnect() {} };
+        (context.playbackNodes ||= []).push(node);
+        return node;
+      }
     },
     AudioWorkletNode: class {
       constructor() { this.port = { close() {} }; context.workletNode = this; }
@@ -222,6 +226,11 @@ test('confirmed Web audio negotiates MOQT tracks, encrypts Opus frames, and play
   assert.equal(context.decoder.config.codec, 'opus');
   assert.equal(context.lastEncodedChunk.timestamp, 0);
   assert.equal(context.playedSamples, 960);
+  // Simulate a burst against a stationary audio clock: re-anchoring must actually
+  // cancel queued sources, rather than overlap old and new audio indefinitely.
+  for (let i = 0; i < 10; i += 1) context.decoder.output({ numberOfFrames: 960, sampleRate: 48000,
+    copyTo(samples) { samples.fill(0.1); }, close() {} });
+  assert.ok(context.playbackNodes.some(node => node.stopped), 'backlog reset cancels scheduled audio');
   assert.equal(audio.hasSentAudio, true);
   assert.equal(audio.hasReceivedAudio, true);
   // Speaker levels are measured from frames that are already in hand, in both directions, and
@@ -232,6 +241,35 @@ test('confirmed Web audio negotiates MOQT tracks, encrypts Opus frames, and play
   assert.ok(Math.abs(local[0].rms - 0.25) < 1e-6, 'the microphone frame level is its RMS');
   assert.ok(Math.abs(remote[0].rms - 0.1) < 1e-6, 'the decoded peer frame level is its RMS');
   assert.ok(levels.every(sample => Number.isFinite(sample.atMs)));
+  // Hold a transport write while capture keeps firing: the number of retained
+  // plaintext frames must stay bounded rather than accumulating indefinitely.
+  let releaseWrite, writes = 0, blocked = true;
+  transport.sendMediaPacket = async () => {
+    writes += 1;
+    if (blocked) { blocked = false; await new Promise(resolve => { releaseWrite = resolve; }); }
+    return { sent_to_quic_session: true, media_ready: false };
+  };
+  for (let i = 0; i < 30; i += 1) context.workletNode.port.onmessage({ data: new Float32Array(128).fill(0.25) });
+  for (let tick = 0; tick < 100 && !releaseWrite; tick += 1) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(releaseWrite);
+  releaseWrite();
+  for (let tick = 0; tick < 50; tick += 1) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(writes <= 8, `capture backlog must be bounded; sent ${writes}`);
+  // Mute invalidates already queued pre-mute frames, even if a write is stalled.
+  releaseWrite = null; writes = 0; blocked = true;
+  for (let i = 0; i < 8; i += 1) context.workletNode.port.onmessage({ data: new Float32Array(128).fill(0.25) });
+  for (let tick = 0; tick < 100 && !releaseWrite; tick += 1) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(releaseWrite);
+  assert.equal(audio.setMuted(true), true);
+  releaseWrite();
+  for (let tick = 0; tick < 50; tick += 1) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writes, 1, 'pre-mute queued frames are discarded after the in-flight write');
+  let lateEncoderFrameClosed = false;
+  context.encoder.output({ byteLength: 20, timestamp: 0, duration: 20000,
+    copyTo(bytes) { bytes.fill(0x44); }, close() { lateEncoderFrameClosed = true; } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writes, 1, 'late output from pre-mute encoder input is discarded');
+  assert.equal(lateEncoderFrameClosed, true);
   assert.equal(audio.setMuted(true), true);
   context.workletNode.port.onmessage({ data: new Float32Array(128).fill(0.25) });
   await new Promise(resolve => setImmediate(resolve));
@@ -270,7 +308,7 @@ test('audio module refuses unapproved network fallbacks and reports verified rea
   assert.doesNotMatch(source, /RTCPeerConnection|WebTransport|WebSocket|fetch\s*\(/);
   assert.match(app, /callAudioSession\?\.receiveObject\(raw\)/);
   assert.match(app, /callAudioSession\?\.handleTrackEvent\(raw\)/);
-  assert.match(app, /endpointSetupVerified=true/);
+  assert.match(app, /endpointSetupVerified\s*=\s*true/);
   // A level is a layout hint; it must never be logged, sent or persisted.
   assert.doesNotMatch(source, /console\.(log|info|debug|warn|error)\([^)]*rms/);
   assert.match(source, /onLevel\(\{ source: source, rms: rms, atMs:/);
@@ -321,6 +359,39 @@ test('a track answer that beats its request home is kept, and a duplicate subscr
   }
   await starting;
   assert.ok(request >= 2, 'the publish answer arriving early did not stall start()');
+});
+
+test('audio retries a temporary publish authorization refusal before capture', async () => {
+  const context = loadAudioSession();
+  let attempts = 0, captures = 0;
+  context.navigator.mediaDevices.getUserMedia = async () => { captures += 1; return { getTracks: () => [{ stop() {} }] }; };
+  const transport = {
+    async requestTrack(params) {
+      attempts += 1;
+      const stream = attempts;
+      queueMicrotask(() => audio.handleTrackEvent(stream === 1
+        ? { kind: 'request_error', stream_id: stream, error_code: 1, reason: 'request is not authorized' }
+        : params.operation === 'publish'
+          ? { kind: 'publish_ok', stream_id: stream }
+          : { kind: 'subscribe_ok', stream_id: stream, track_alias: 9 }));
+      return { request_stream_id: stream };
+    },
+    async sendMediaPacket() {},
+  };
+  const handshake = { mediaReady: true, mediaSession() { return {}; } };
+  const audio = context.SereinCallAudioSession.create({
+    core: { createCallPacketReassembler: async () => ({ close() {} }) }, transport, handshake,
+    callId: '123e4567-e89b-42d3-a456-426614174000', membershipEpoch: 1,
+    localDeviceId: '123e4567-e89b-42d3-a456-426614174001', peerDeviceId: '123e4567-e89b-42d3-a456-426614174002',
+    initiator: true, audioProfile: 2,
+  });
+  const starting = audio.start();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(captures, 0, 'no microphone before authorization');
+  await starting;
+  assert.equal(attempts, 3);
+  assert.equal(captures, 1);
+  await audio.stop();
 });
 
 // ---------------------------------------------------------------------------------------------

@@ -25,6 +25,7 @@
 //! reset once the new path is adopted. Key update is still missing; do not expose
 //! this as a production calling service.
 use crate::{
+    h3_call_connection::{H3CallConnection, H3CallOutput},
     quic_client::{SEREIN_AUTHENTICATED_CONTROL_TYPE, SEREIN_AUTH_ACCEPTED_MAGIC},
     quic_endpoint::{QuicHandshakeEndpoint, QuicMoqSession},
     quic_moq::MoqtAdapterEvent,
@@ -91,7 +92,7 @@ const PATH_AMPLIFICATION_FACTOR: u64 = 3;
 /// Build the stateless Retry cookie for one address. Nothing is stored: the token
 /// carries everything the server needs to validate the next Initial, bound to the
 /// source address so an off-path attacker cannot replay it.
-fn issue_retry_token(
+pub(crate) fn issue_retry_token(
     secret: &[u8; 32],
     peer: SocketAddr,
     assigned_cid: &[u8],
@@ -118,7 +119,7 @@ fn issue_retry_token(
 
 /// Validate a Retry cookie: address binding, expiry and the CID we assigned.
 /// Returns the original destination connection ID the connection keys derive from.
-fn verify_retry_token(
+pub(crate) fn verify_retry_token(
     secret: &[u8; 32],
     peer: SocketAddr,
     token: &[u8],
@@ -174,6 +175,12 @@ const MIN_CLIENT_INITIAL_DATAGRAM_BYTES: usize = 1200;
 const MEDIA_DATAGRAM_OVERHEAD_BYTES: usize = 96;
 const SERVER_ADDRESS_AMPLIFICATION: u64 = 3;
 const MAX_EVENT_LOOP_SLEEP: Duration = Duration::from_secs(1);
+/// Authenticated sessions idle this long receive a 1-RTT PING. The peer's QUIC
+/// stack acknowledges it, which refreshes `last_activity` well inside
+/// `QUIC_SERVER_IDLE_TIMEOUT`, so a foreground session waiting for an invite is
+/// not reaped. Works identically for native QUIC and browser WebTransport
+/// because PING/ACK is handled below HTTP/3 and MOQT.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Build the first-party QUIC TLS 1.3 server config from an operator-provisioned
 /// PEM certificate chain and PKCS#8 private key. Neither is embedded in apps or
@@ -182,6 +189,19 @@ pub fn server_config_from_pem(
     certificate_pem: &[u8],
     private_key_pem: &[u8],
 ) -> Result<Arc<ServerConfig>, String> {
+    server_config_from_pem_with_alpn(certificate_pem, private_key_pem, moqt::DRAFT_22_ALPN)
+}
+
+/// Same operator-provisioned material loader, for an explicitly selected ALPN.
+/// Only the native MOQT ALPN and `h3` (browser WebTransport) are permitted.
+pub fn server_config_from_pem_with_alpn(
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+    alpn: &[u8],
+) -> Result<Arc<ServerConfig>, String> {
+    if alpn != moqt::DRAFT_22_ALPN && alpn != b"h3" {
+        return Err("unsupported QUIC listener ALPN".into());
+    }
     if certificate_pem.len() > MAX_TLS_PEM_BYTES || private_key_pem.len() > MAX_TLS_PEM_BYTES {
         return Err("QUIC TLS PEM input exceeds the configured file-size limit".into());
     }
@@ -208,8 +228,18 @@ pub fn server_config_from_pem(
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .map_err(|error| format!("QUIC TLS certificate/key configuration failed: {error}"))?;
-    config.alpn_protocols = vec![moqt::DRAFT_22_ALPN.to_vec()];
+    config.alpn_protocols = vec![alpn.to_vec()];
     Ok(Arc::new(config))
+}
+
+/// SHA-256 of the DER leaf certificate the WebTransport listener presents. The
+/// browser compares exactly this value via `serverCertificateHashes`, and the
+/// pinned Serein identity signs it, so the two are bound before any ticket.
+pub fn leaf_certificate_sha256(certificate_pem: &[u8]) -> Result<[u8; 32], String> {
+    use sha2::Digest as _;
+    let blocks = parse_pem_blocks(certificate_pem, "CERTIFICATE")?;
+    let leaf = blocks.first().ok_or_else(|| "QUIC TLS certificate chain is empty".to_owned())?;
+    Ok(sha2::Sha256::digest(leaf.as_slice()).into())
 }
 
 fn parse_pem_blocks(input: &[u8], label: &str) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
@@ -273,6 +303,9 @@ pub struct QuicServerEvent {
     pub peer: SocketAddr,
     pub transport_ready: bool,
     pub moqt_established: bool,
+    /// Set by a trusted transport owner, never from peer-controlled bytes.
+    /// Browser WebTransport must use an expiring one-use ticket, not a login token.
+    pub ticket_only: bool,
     pub authenticated_user_id: Option<uuid::Uuid>,
     pub authenticated_device_id: Option<uuid::Uuid>,
     pub moqt_events: Vec<MoqtAdapterEvent>,
@@ -326,8 +359,91 @@ pub enum QuicServerCommand {
     },
 }
 
+#[derive(Clone)]
+pub struct WebTransportRoute {
+    pub authority: String,
+    pub path: String,
+    pub origin: String,
+}
+
+/// Dispatcher IDs are scoped separately from routing CIDs, which are always
+/// eight bytes on both sockets. Native IDs keep their existing shape.
+pub(crate) fn webtransport_dispatch_id(cid: &[u8]) -> Vec<u8> {
+    let mut id = vec![0x57];
+    id.extend_from_slice(cid);
+    id
+}
+
+pub(crate) fn is_webtransport_dispatch_id(id: &[u8]) -> bool {
+    id.len() == SERVER_LOCAL_CID_BYTES + 1 && id.first() == Some(&0x57)
+}
+
+enum WireSession {
+    Native(QuicMoqSession),
+    Browser {
+        endpoint: QuicHandshakeEndpoint,
+        h3: Option<H3CallConnection>,
+    },
+}
+
+macro_rules! wire_delegate {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty);* $(;)?) => {$(
+        fn $name(&mut self, $($arg: $ty),*) -> $ret {
+            match self {
+                Self::Native(s) => s.$name($($arg),*).map_err(|_| ()),
+                Self::Browser { endpoint, .. } => endpoint.$name($($arg),*).map_err(|_| ()),
+            }
+        }
+    )*};
+}
+
+impl WireSession {
+    wire_delegate! {
+        poll_recovery() -> Result<Vec<Vec<u8>>, ()>;
+        challenge_path(data: [u8; 8]) -> Result<Vec<Vec<u8>>, ()>;
+    }
+    /// One ack-eliciting 1-RTT PING on either wire flavour.
+    fn send_ping(&mut self) -> Result<Vec<Vec<u8>>, ()> {
+        match self {
+            Self::Native(s) => s.send_ping().map_err(|_| ()),
+            Self::Browser { endpoint, .. } => {
+                endpoint.send_application_frames(&[Frame::Ping]).map_err(|_| ())
+            }
+        }
+    }
+    fn is_transport_ready(&self) -> bool {
+        match self { Self::Native(s) => s.is_transport_ready(), Self::Browser { endpoint, .. } => endpoint.is_ready() }
+    }
+    fn retained_retransmission_bytes(&self) -> usize {
+        match self { Self::Native(s) => s.retained_retransmission_bytes(), Self::Browser { endpoint, .. } => endpoint.retained_retransmission_bytes() }
+    }
+    fn congestion_window_bytes(&self) -> usize {
+        match self { Self::Native(s) => s.congestion_window_bytes(), Self::Browser { endpoint, .. } => endpoint.congestion_window_bytes() }
+    }
+    fn pacing_interval_micros(&self, bytes: usize) -> u64 {
+        match self { Self::Native(s) => s.pacing_interval_micros(bytes), Self::Browser { endpoint, .. } => endpoint.pacing_interval_micros(bytes) }
+    }
+    fn recovery_timeout(&self) -> Option<Duration> {
+        match self { Self::Native(s) => s.recovery_timeout(), Self::Browser { endpoint, .. } => endpoint.recovery_timeout() }
+    }
+    fn key_updates(&self) -> u32 {
+        match self { Self::Native(s) => s.key_updates(), Self::Browser { endpoint, .. } => endpoint.key_updates() }
+    }
+    fn take_validated_paths(&mut self) -> Vec<[u8; 8]> {
+        match self { Self::Native(s) => s.take_validated_paths(), Self::Browser { endpoint, .. } => endpoint.take_validated_paths() }
+    }
+    fn reset_path_state(&mut self) {
+        match self { Self::Native(s) => s.reset_path_state(), Self::Browser { endpoint, .. } => endpoint.reset_path_state() }
+    }
+    fn native(&mut self) -> &mut QuicMoqSession {
+        match self { Self::Native(s) => s, _ => unreachable!("native command routed to h3") }
+    }
+}
+
 struct Connection {
-    session: QuicMoqSession,
+    session: WireSession,
+    admitted_at: Instant,
+    admission_ip: std::net::IpAddr,
     peer: SocketAddr,
     route_cids: Vec<Vec<u8>>,
     received_bytes: u64,
@@ -355,6 +471,69 @@ struct Connection {
     /// Key updates this connection's transport has performed so far.
     key_updates_seen: u32,
     last_activity: Instant,
+    /// When this server last sent a keepalive PING on the connection.
+    last_keepalive: Instant,
+}
+
+impl Connection {
+    fn receive_webtransport(
+        &mut self, cid: &[u8], datagram: &[u8], route: &WebTransportRoute,
+        events: &mpsc::Sender<QuicServerEvent>,
+    ) -> Result<Vec<Vec<u8>>, ()> {
+        let WireSession::Browser { endpoint, h3 } = &mut self.session else { return Err(()); };
+        let mut result = endpoint.receive_datagram(datagram).map_err(|_| ())?;
+        if !endpoint.is_ready() { return Ok(result.outbound); }
+        if h3.is_none() {
+            // Require room for the maximum supported live object and the H3
+            // association prefix; a reliable-only session is not a call carrier.
+            let mut driver = H3CallConnection::new(
+                webtransport_dispatch_id(cid), self.peer, route.authority.clone(),
+                route.path.clone(), route.origin.clone(), endpoint.peer_max_datagram_frame_size() >= 1011,
+            ).map_err(|_| ())?;
+            for frame in driver.start().map_err(|_| ())? {
+                result.outbound.extend(encode_webtransport_frame(endpoint, frame)?);
+            }
+            *h3 = Some(driver);
+        }
+        let driver = h3.as_mut().ok_or(())?;
+        for frame in result.application_frames {
+            let output = driver.receive(frame).map_err(|_| ())?;
+            if driver.is_closed() { return Err(()); } // owner emits a single close event
+            for action in output {
+                match action {
+                    H3CallOutput::Send(frame) => result.outbound.extend(encode_webtransport_frame(endpoint, frame)?),
+                    H3CallOutput::Event(event) => {
+                        let lossy = !event.object_datagrams.is_empty();
+                        match events.try_send(event) {
+                            Ok(()) => {},
+                            Err(mpsc::error::TrySendError::Full(_)) if lossy => {},
+                            Err(_) => return Err(()),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(result.outbound)
+    }
+}
+
+/// Split reliable STREAM data below the QUIC minimum path MTU. FIN belongs to
+/// the final piece only; original offsets are preserved for loss recovery.
+fn encode_webtransport_frame(endpoint: &mut QuicHandshakeEndpoint, frame: Frame) -> Result<Vec<Vec<u8>>, ()> {
+    if let Frame::Stream { stream_id, offset, fin, data } = &frame {
+        if data.len() > 1024 {
+            let mut packets = Vec::new();
+            for (i, chunk) in data.chunks(1024).enumerate() {
+                let at = i * 1024;
+                packets.extend(endpoint.send_application_frames(&[Frame::Stream {
+                    stream_id: *stream_id, offset: *offset + at as u64,
+                    fin: *fin && at + chunk.len() == data.len(), data: chunk.to_vec(),
+                }]).map_err(|_| ())?);
+            }
+            return Ok(packets);
+        }
+    }
+    endpoint.send_application_frames(&[frame]).map_err(|_| ())
 }
 
 /// One in-flight path validation. Volatile only: it holds an eight-byte challenge
@@ -426,11 +605,13 @@ impl SourceBudget {
 pub struct QuicUdpServer {
     socket: UdpSocket,
     tls_config: Arc<ServerConfig>,
+    webtransport: Option<WebTransportRoute>,
     connections: HashMap<Vec<u8>, Connection>,
     routes: HashMap<Vec<u8>, Vec<u8>>,
-    /// Close notices waiting to be handed to the event consumer. Bounded by the
-    /// number of live connections, because each close removes one connection.
-    pending_closed: Vec<QuicServerEvent>,
+    /// FIFO close notices retained until the dispatcher has channel capacity.
+    /// Admission counts these together with live connections, so a slow
+    /// dispatcher cannot cause unbounded notices or silently lose a disconnect.
+    pending_closed: VecDeque<QuicServerEvent>,
     /// Volatile per-process secret for stateless-reset tokens (RFC 9000 §10.3).
     /// It is generated at bind time, never written anywhere, and dies with the
     /// process, so tokens cannot be forged or replayed after a restart.
@@ -466,9 +647,10 @@ impl QuicUdpServer {
         Ok(Self {
             socket: UdpSocket::bind(address).await?,
             tls_config,
+            webtransport: None,
             connections: HashMap::new(),
             routes: HashMap::new(),
-            pending_closed: Vec::new(),
+            pending_closed: VecDeque::new(),
             reset_secret,
             pending_raw: Vec::new(),
             reset_window_started: Instant::now(),
@@ -483,6 +665,15 @@ impl QuicUdpServer {
             path_validation_failures: 0,
             key_updates: 0,
         })
+    }
+
+    pub async fn bind_webtransport(address: SocketAddr, tls_config: Arc<ServerConfig>, route: WebTransportRoute) -> io::Result<Self> {
+        if tls_config.alpn_protocols.as_slice() != [b"h3".to_vec()] {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "WebTransport requires exact h3 ALPN"));
+        }
+        let mut server = Self::bind(address, tls_config).await?;
+        server.webtransport = Some(route);
+        Ok(server)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -530,16 +721,19 @@ impl QuicUdpServer {
             return Ok(());
         }
         loop {
-            // Hand any close notices to the consumer before waiting again. These
-            // are liveness hints, never call data: the bounded channel may refuse
-            // them and the hub's own grace reaper remains authoritative.
-            while let Some(notice) = self.pending_closed.pop() {
-                if events.try_send(notice).is_err() {
-                    break;
-                }
-            }
             let timer = self.next_timer();
             tokio::select! {
+                // Reserving first is essential: try_send used to discard the
+                // notice when the channel was full, leaving a departed device
+                // indefinitely represented as connected in the dispatcher.
+                permit = events.reserve(), if !self.pending_closed.is_empty() => {
+                    match permit {
+                        Ok(permit) => {
+                            if let Some(notice) = self.pending_closed.pop_front() { permit.send(notice); }
+                        }
+                        Err(_) => break, // the dispatcher is gone; do not keep an orphan listener
+                    }
+                }
                 result = self.socket.recv_from(&mut receive_buffer) => {
                     let (length, peer) = result?;
                     let outbound = self.receive_datagram(peer, &receive_buffer[..length], &events);
@@ -558,6 +752,9 @@ impl QuicUdpServer {
                     for (connection_id, packet, peer) in due {
                         self.send_packet(&connection_id, packet, peer, true).await?;
                     }
+                    while let Some((target, packet)) = self.pending_raw.pop() {
+                        let _ = self.socket.send_to(&packet, target).await;
+                    }
                     // Paced backlog whose slot has now opened.
                     self.flush_all_deferred().await?;
                 }
@@ -567,6 +764,7 @@ impl QuicUdpServer {
                         None => commands_open = false,
                     }
                 }
+                _ = events.closed() => break, // never serve authenticated traffic without its dispatcher
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() { break; }
                 }
@@ -604,6 +802,20 @@ impl QuicUdpServer {
             return Vec::new();
         }
         let now = Instant::now();
+        if let Some(route) = &self.webtransport {
+            // Experimental profile has one fixed UDP path. Do not allow a
+            // packet from a different address to mutate session state.
+            if connection.peer != peer { return Vec::new(); }
+            let outbound = connection.receive_webtransport(&connection_id, datagram, route, events);
+            if let Ok(packets) = outbound {
+                connection.last_activity = now;
+                if self.total_retransmission_bytes() <= MAX_TOTAL_RETRANSMISSION_BYTES {
+                    return packets.into_iter().map(|packet| (connection_id.clone(), packet)).collect();
+                }
+            }
+            self.remove_connection(&connection_id);
+            return Vec::new();
+        }
         let on_known_path = connection.peer == peer;
         let on_candidate_path = connection
             .pending_path
@@ -631,7 +843,7 @@ impl QuicUdpServer {
             .received_bytes
             .saturating_add(datagram.len() as u64);
         connection.last_activity = now;
-        let mut result = match connection.session.receive_datagram(datagram) {
+        let mut result = match connection.session.native().receive_datagram(datagram) {
             Ok(result) => result,
             Err(_) => {
                 self.remove_connection(&connection_id);
@@ -659,7 +871,7 @@ impl QuicUdpServer {
                     return Vec::new();
                 }
             };
-            match connection.session.send_setup(&server_setup) {
+            match connection.session.native().send_setup(&server_setup) {
                 Ok(packets) => result.outbound.extend(packets),
                 Err(_) => {
                     self.remove_connection(&connection_id);
@@ -757,7 +969,7 @@ impl QuicUdpServer {
             return Vec::new();
         }
         let authenticated_identity = connection.authenticated_identity;
-        let moqt_established = connection.session.moqt_phase() == moqt::SessionPhase::Established;
+        let moqt_established = connection.session.native().moqt_phase() == moqt::SessionPhase::Established;
         if self.total_retransmission_bytes() > MAX_TOTAL_RETRANSMISSION_BYTES {
             // Evict the connection whose latest authenticated input exceeded
             // the process-wide recovery budget; never retain unbounded sender
@@ -774,6 +986,7 @@ impl QuicUdpServer {
                 peer,
                 transport_ready: ready,
                 moqt_established,
+                ticket_only: false,
                 authenticated_user_id: authenticated_identity.map(|(user_id, _)| user_id),
                 authenticated_device_id: authenticated_identity.map(|(_, device_id)| device_id),
                 moqt_events: result.moqt_events,
@@ -799,7 +1012,7 @@ impl QuicUdpServer {
         destination_cid: &[u8],
     ) -> Option<Vec<u8>> {
         if datagram.len() < MIN_CLIENT_INITIAL_DATAGRAM_BYTES
-            || self.connections.len() >= MAX_QUIC_SERVER_CONNECTIONS
+            || self.connections.len().saturating_add(self.pending_closed.len()) >= MAX_QUIC_SERVER_CONNECTIONS
         {
             return None;
         }
@@ -911,15 +1124,19 @@ impl QuicUdpServer {
         let original_dcid =
             verify_retry_token(&self.reset_secret, peer, token, destination_cid, now_micros)?;
         let local_cid = destination_cid.to_vec();
-        let endpoint = QuicHandshakeEndpoint::server_after_retry(
-            self.tls_config.clone(),
-            original_dcid,
-            destination_cid.to_vec(),
-            source_connection_id.to_vec(),
-            local_cid.clone(),
-        )
-        .ok()?;
-        let session = QuicMoqSession::new(endpoint, moqt::EndpointRole::Server).ok()?;
+        let session = if self.webtransport.is_some() {
+            let endpoint = QuicHandshakeEndpoint::server_h3_after_retry(
+                self.tls_config.clone(), original_dcid, local_cid.clone(),
+                source_connection_id.to_vec(), local_cid.clone(),
+            ).ok()?;
+            WireSession::Browser { endpoint, h3: None }
+        } else {
+            let endpoint = QuicHandshakeEndpoint::server_after_retry(
+                self.tls_config.clone(), original_dcid, local_cid.clone(),
+                source_connection_id.to_vec(), local_cid.clone(),
+            ).ok()?;
+            WireSession::Native(QuicMoqSession::new(endpoint, moqt::EndpointRole::Server).ok()?)
+        };
         self.routes.insert(local_cid.clone(), local_cid.clone());
         if let Some(budget) = self.source_budgets.get_mut(&source) {
             budget.note_opened();
@@ -928,11 +1145,13 @@ impl QuicUdpServer {
             local_cid.clone(),
             Connection {
                 session,
+                admitted_at: now,
+                admission_ip: source,
                 peer,
                 route_cids: vec![destination_cid.to_vec(), local_cid.clone()],
                 received_bytes: 0,
                 sent_bytes: 0,
-                address_validated: false,
+                address_validated: self.webtransport.is_some(), // fresh Retry cookie was verified
                 readiness_reported: false,
                 peer_setup_received: false,
                 congestion_dropped: 0,
@@ -946,6 +1165,7 @@ impl QuicUdpServer {
                 key_updates_seen: 0,
                 authenticated_identity: None,
                 last_activity: Instant::now(),
+                last_keepalive: Instant::now(),
             },
         );
         Some(local_cid)
@@ -1080,6 +1300,7 @@ impl QuicUdpServer {
     }
 
     async fn handle_command(&mut self, command: QuicServerCommand) -> io::Result<()> {
+        if self.webtransport.is_some() { return self.handle_webtransport_command(command).await; }
         match command {
             QuicServerCommand::Authenticate {
                 connection_id,
@@ -1094,7 +1315,7 @@ impl QuicUdpServer {
                         || device_id.is_nil()
                         || !connection.peer_setup_received
                         || connection.authenticated_identity.is_some()
-                        || connection.session.moqt_phase() != moqt::SessionPhase::Established
+                        || connection.session.native().moqt_phase() != moqt::SessionPhase::Established
                     {
                         self.remove_connection(&connection_id);
                         return Ok(());
@@ -1105,7 +1326,7 @@ impl QuicUdpServer {
                     body.extend_from_slice(SEREIN_AUTH_ACCEPTED_MAGIC);
                     body.extend_from_slice(device_id.as_bytes());
                     match connection
-                        .session
+                        .session.native()
                         .send_control(SEREIN_AUTHENTICATED_CONTROL_TYPE, &body)
                     {
                         Ok(packets) => (connection.peer, packets),
@@ -1115,8 +1336,9 @@ impl QuicUdpServer {
                         }
                     }
                 };
+                // The authentication acknowledgement is reliable control, not media.
                 for packet in output.1 {
-                    self.send_packet(&connection_id, packet, output.0, false).await?;
+                    self.send_packet(&connection_id, packet, output.0, true).await?;
                 }
             }
             QuicServerCommand::Close { connection_id } => {
@@ -1168,7 +1390,7 @@ impl QuicUdpServer {
                         self.remove_connection(&connection_id);
                         return Ok(());
                     }
-                    match connection.session.send_control(message_type, &body) {
+                    match connection.session.native().send_control(message_type, &body) {
                         Ok(packets) => (connection.peer, packets),
                         Err(_) => {
                             self.remove_connection(&connection_id);
@@ -1194,7 +1416,7 @@ impl QuicUdpServer {
                         return Ok(());
                     }
                     match connection
-                        .session
+                        .session.native()
                         .send_request_response(stream_id, response, true)
                     {
                         Ok(packets) => (connection.peer, packets),
@@ -1223,12 +1445,12 @@ impl QuicUdpServer {
                     // RFC 9002 §7: a live media datagram is dropped, never queued,
                     // when the congestion window is full. Old audio must not be
                     // delivered late, and the peer's ACKs reopen the window.
-                    if !media_datagram_fits_window(&connection.session, object.payload.len()) {
+                    if !media_datagram_fits_window(connection.session.native(), object.payload.len()) {
                         connection.congestion_dropped =
                             connection.congestion_dropped.saturating_add(1);
                         return Ok(());
                     }
-                    match connection.session.send_object_datagram(&object) {
+                    match connection.session.native().send_object_datagram(&object) {
                         Ok(packets) => (connection.peer, packets),
                         Err(_) => {
                             self.remove_connection(&connection_id);
@@ -1244,12 +1466,88 @@ impl QuicUdpServer {
         Ok(())
     }
 
+    async fn handle_webtransport_command(&mut self, command: QuicServerCommand) -> io::Result<()> {
+        use QuicServerCommand::*;
+        let cid = match &command {
+            RevokeDevice { device_id } => {
+                let ids: Vec<_> = self.connections.iter().filter_map(|(cid, conn)| {
+                    conn.authenticated_identity.is_some_and(|(_, id)| id == *device_id).then(|| cid.clone())
+                }).collect();
+                for id in ids { self.remove_connection(&id); }
+                return Ok(());
+            }
+            RevokeAll => {
+                let ids: Vec<_> = self.connections.keys().cloned().collect();
+                for id in ids { self.remove_connection(&id); }
+                return Ok(());
+            }
+            Authenticate { connection_id, .. } | Close { connection_id }
+            | ConnectionIdentity { connection_id, .. } | SendControl { connection_id, .. }
+            | SendObjectDatagram { connection_id, .. } | SendRequestResponse { connection_id, .. } => {
+                if !is_webtransport_dispatch_id(connection_id) { return Ok(()); }
+                connection_id[1..].to_vec()
+            }
+        };
+        let command = match command {
+            ConnectionIdentity { response, .. } => {
+                let _ = response.send(self.connections.get(&cid).and_then(|conn| conn.authenticated_identity));
+                return Ok(());
+            }
+            Close { .. } => { self.remove_connection(&cid); return Ok(()); }
+            command => command,
+        };
+        let Some(conn) = self.connections.get_mut(&cid) else { return Ok(()); };
+        let WireSession::Browser { endpoint, h3 } = &mut conn.session else { return Ok(()); };
+        let identity = match &command { Authenticate { user_id, device_id, .. } => Some((*user_id, *device_id)), _ => None };
+        let lossy = matches!(&command, SendObjectDatagram { .. });
+        // A media datagram is dropped, never queued without bound, when the congestion window is
+        // full or the paced backlog is already at its cap. Inside those bounds it may wait for
+        // its pacing slot: a video keyframe is dozens of fragments, and dropping every fragment
+        // that arrives before its slot would make a complete keyframe nearly impossible.
+        if lossy && (!endpoint.congestion_can_send(1100)
+            || conn.deferred.len() >= MAX_DEFERRED_DATAGRAMS
+            || conn.deferred_bytes.saturating_add(1100) > MAX_DEFERRED_BYTES) {
+            conn.congestion_dropped = conn.congestion_dropped.saturating_add(1);
+            return Ok(());
+        }
+        let encoded = (|| {
+            let driver = h3.as_mut().ok_or(())?;
+            let mut packets = Vec::new();
+            for action in driver.command(command).map_err(|_| ())? {
+                let H3CallOutput::Send(frame) = action else { return Err(()); };
+                let retire = match &frame {
+                    Frame::Stream { stream_id, fin: true, .. } if driver.request_complete(*stream_id) => Some(*stream_id),
+                    _ => None,
+                };
+                packets.extend(encode_webtransport_frame(endpoint, frame)?);
+                if let Some(id) = retire { endpoint.retire_peer_bidi(id).map_err(|_| ())?; }
+            }
+            Ok::<_, ()>(packets)
+        })();
+        let Ok(packets) = encoded else { self.remove_connection(&cid); return Ok(()); };
+        if let Some(identity) = identity { conn.authenticated_identity = Some(identity); }
+        let peer = conn.peer;
+        if self.total_retransmission_bytes() > MAX_TOTAL_RETRANSMISSION_BYTES {
+            self.remove_connection(&cid);
+            return Ok(());
+        }
+        for packet in packets { self.send_packet(&cid, packet, peer, true).await?; }
+        Ok(())
+    }
+
     fn next_timer(&self) -> Option<Duration> {
         self.connections
             .values()
             .map(|connection| {
-                let idle =
+                let mut idle =
                     QUIC_SERVER_IDLE_TIMEOUT.saturating_sub(connection.last_activity.elapsed());
+                if self.webtransport.is_some() && connection.authenticated_identity.is_none() {
+                    idle = idle.min(Duration::from_secs(15).saturating_sub(connection.admitted_at.elapsed()));
+                }
+                if connection.authenticated_identity.is_some() {
+                    let quiet = connection.last_activity.max(connection.last_keepalive);
+                    idle = idle.min(KEEPALIVE_INTERVAL.saturating_sub(quiet.elapsed()).max(Duration::from_millis(1)));
+                }
                 let pacer_due = if connection.deferred.is_empty() {
                     idle
                 } else {
@@ -1286,6 +1584,8 @@ impl QuicUdpServer {
             .iter()
             .filter(|(_, connection)| {
                 now.saturating_duration_since(connection.last_activity) >= QUIC_SERVER_IDLE_TIMEOUT
+                    || self.webtransport.is_some() && connection.authenticated_identity.is_none()
+                        && connection.admitted_at.elapsed() >= Duration::from_secs(15)
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
@@ -1352,6 +1652,27 @@ impl QuicUdpServer {
             let Some(connection) = self.connections.get_mut(&connection_id) else {
                 continue;
             };
+            // Keepalive: only for authenticated, transport-ready sessions that have
+            // been quiet in both directions for the interval. The peer's ACK of
+            // this PING refreshes `last_activity` on receipt.
+            if connection.authenticated_identity.is_some()
+                && connection.session.is_transport_ready()
+                && now.saturating_duration_since(connection.last_activity) >= KEEPALIVE_INTERVAL
+                && now.saturating_duration_since(connection.last_keepalive) >= KEEPALIVE_INTERVAL
+            {
+                connection.last_keepalive = now;
+                match connection.session.send_ping() {
+                    Ok(packets) => output.extend(
+                        packets
+                            .into_iter()
+                            .map(|packet| (connection_id.clone(), packet, connection.peer)),
+                    ),
+                    Err(_) => {
+                        self.remove_connection(&connection_id);
+                        continue;
+                    }
+                }
+            }
             match connection.session.poll_recovery() {
                 Ok(packets) => output.extend(
                     packets
@@ -1453,30 +1774,30 @@ impl QuicUdpServer {
         for cid in connection.route_cids {
             self.routes.remove(&cid);
         }
-        if let Some(budget) = self.source_budgets.get_mut(&connection.peer.ip()) {
+        if let Some(budget) = self.source_budgets.get_mut(&connection.admission_ip) {
             budget.note_closed();
             if budget.can_be_forgotten() {
-                self.source_budgets.remove(&connection.peer.ip());
+                self.source_budgets.remove(&connection.admission_ip);
             }
         }
         // An authenticated endpoint that vanishes is exactly the case the call
         // dispatcher must hear about: peers show "Reconnecting…" and the bounded
         // grace decides whether the member returns or is officially removed.
         if let Some((user_id, device_id)) = connection.authenticated_identity {
-            if self.pending_closed.len() < MAX_QUIC_SERVER_CONNECTIONS {
-                self.pending_closed.push(QuicServerEvent {
-                    connection_id: connection_id.to_vec(),
-                    peer: connection.peer,
-                    transport_ready: false,
-                    moqt_established: false,
-                    authenticated_user_id: Some(user_id),
-                    authenticated_device_id: Some(device_id),
-                    moqt_events: Vec::new(),
-                    object_datagrams: Vec::new(),
-                    application_frames: Vec::new(),
-                    connection_closed: true,
-                });
-            }
+            debug_assert!(self.pending_closed.len() < MAX_QUIC_SERVER_CONNECTIONS);
+            self.pending_closed.push_back(QuicServerEvent {
+                connection_id: if self.webtransport.is_some() { webtransport_dispatch_id(connection_id) } else { connection_id.to_vec() },
+                peer: connection.peer,
+                transport_ready: false,
+                moqt_established: false,
+                ticket_only: self.webtransport.is_some(),
+                authenticated_user_id: Some(user_id),
+                authenticated_device_id: Some(device_id),
+                moqt_events: Vec::new(),
+                object_datagrams: Vec::new(),
+                application_frames: Vec::new(),
+                connection_closed: true,
+            });
         }
     }
 }
@@ -1502,7 +1823,7 @@ fn within_amplification_budget(received: u64, sent: u64, next_packet: usize) -> 
     sent.saturating_add(next_packet as u64) <= received.saturating_mul(SERVER_ADDRESS_AMPLIFICATION)
 }
 
-fn destination_cid(datagram: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn destination_cid(datagram: &[u8]) -> Option<Vec<u8>> {
     let first = *datagram.first()?;
     if first & 0x80 != 0 {
         match quic::parse_long_header(datagram).ok()? {
@@ -1896,6 +2217,48 @@ mod tests {
         }
         let connection = server.connections.values().next().expect("one connection");
         assert_eq!(connection.peer, peer_b, "migration is not undone without proof");
+    }
+
+    #[tokio::test]
+    async fn close_notices_wait_for_dispatcher_capacity_and_keep_order() {
+        let (_, config) = configs();
+        let mut server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), config).await.unwrap();
+        let notice = |id: u8| QuicServerEvent {
+            connection_id: vec![id], peer: "127.0.0.1:12345".parse().unwrap(),
+            transport_ready: false, moqt_established: false, ticket_only: false,
+            authenticated_user_id: Some(uuid::Uuid::from_u128(1)),
+            authenticated_device_id: Some(uuid::Uuid::from_u128(2)),
+            moqt_events: vec![], object_datagrams: vec![], application_frames: vec![],
+            connection_closed: true,
+        };
+        server.pending_closed.push_back(notice(1));
+        server.pending_closed.push_back(notice(2));
+        let (events_tx, mut events_rx) = mpsc::channel(1);
+        events_tx.send(notice(0)).await.unwrap(); // deliberately fill the channel
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_commands_tx, commands_rx) = mpsc::channel(1);
+        let task = tokio::spawn(server.run(shutdown_rx, events_tx, commands_rx));
+        tokio::task::yield_now().await;
+        assert_eq!(events_rx.recv().await.unwrap().connection_id, vec![0]);
+        for expected in [1, 2] {
+            let event = time::timeout(Duration::from_secs(1), events_rx.recv()).await.unwrap().unwrap();
+            assert!(event.connection_closed);
+            assert_eq!(event.connection_id, vec![expected]);
+        }
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_stops_if_dispatcher_is_gone_even_without_pending_notices() {
+        let (_, config) = configs();
+        let server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), config).await.unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (events_tx, events_rx) = mpsc::channel(1);
+        let (_commands_tx, commands_rx) = mpsc::channel(1);
+        drop(events_rx);
+        let task = tokio::spawn(server.run(shutdown_rx, events_tx, commands_rx));
+        time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -2294,6 +2657,7 @@ mod tests {
             peer: "127.0.0.1:12345".parse().unwrap(),
             transport_ready: false,
             moqt_established: false,
+            ticket_only: false,
             authenticated_user_id: identity.map(|(user_id, _)| user_id),
             authenticated_device_id: identity.map(|(_, device_id)| device_id),
             moqt_events: Vec::new(),

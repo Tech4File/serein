@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { appFunction, assertOrdered } = require('./helpers/formatted-source.cjs');
 
 const root = path.resolve(__dirname, '../../..');
 const backend = fs.readFileSync(path.join(root, 'backend/src/main.rs'), 'utf8');
@@ -39,7 +40,7 @@ test('native clients retry durable pending sends while a conversation is open, w
   assert.match(ios, /private let pendingRetryInterval: TimeInterval = 30/);
   assert.match(ios, /func retryPendingIfNeeded\(force: Bool = false\)[\s\S]*?pendingRetryRunning[\s\S]*?nextPendingRetryAt/);
   assert.match(product, /cycles % 6 == 0 \{ await engine\.retryPendingIfNeeded\(\)/);
-  assert.match(web, /resendPendingMessages\(\)\.catch\(\(\)=>\{\}\)/);
+  assert.match(web, /resendPendingMessages\(\)\.catch\(\(\)\s*=>\s*\{\s*\}\)/);
 });
 
 test('Android waits for the server ACK after local encrypted-store commit', () => {
@@ -61,11 +62,9 @@ test('iOS awaits ACK on both duplicate and newly committed local messages', () =
 });
 
 test('web stores an incoming message locally before awaiting ACK', () => {
-  const start = web.indexOf('async function processPacket(');
-  const end = web.indexOf('\n  async function handlePacket', start);
-  const body = web.slice(start, end);
-  assert.ok(body.indexOf('await storeLocalMessage(') < body.lastIndexOf('await acknowledgeMessage(packet.id)'));
-  assert.match(body, /if\(state\.seenIds\.has\(packet\.id\)\)\{const knownConversation=.*?await acknowledgeMessage\(packet\.id\);.*?return true;\}/);
+  const body = appFunction(web, 'processPacket');
+  assertOrdered(body, 'await decryptAndCommitRatchetPacket(', 'await storeLocalMessage(', 'rememberMessage(', 'await acknowledgeMessage(packet.id)');
+  assert.match(body, /if\s*\(state\.seenIds\.has\(packet\.id\)\)\s*\{\s*const knownConversation\s*=.*?await acknowledgeMessage\(packet\.id\);.*?return true;\s*\}/);
 });
 
 test('expired ciphertext is tombstoned atomically before deletion and surfaced to both parties for 90 days', () => {
@@ -84,8 +83,8 @@ test('web, Android and iOS expose recipient expiry notices and explicit sender r
   const androidUi = fs.readFileSync(path.join(root, 'apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java'), 'utf8');
   const iosUi = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinProductView.swift'), 'utf8');
   assert.match(web, /async function syncExpiredNotices[\s\S]*\/api\/v1\/messages\/expiries/);
-  assert.match(web, /item\.status==='expired'[\s\S]*Retry message/);
-  assert.match(web, /sendMessage\(null,null,contact,null,\{text:item\.text,retryOf:item\.id\}\)/);
+  assert.match(web, /item\.status\s*===\s*'expired'[\s\S]*Retry message/);
+  assert.match(web, /sendMessage\(null,\s*null,\s*contact,\s*null,\s*\{\s*text:\s*item\.text,\s*retryOf:\s*item\.id\s*\}\)/);
   assert.match(android, /refreshExpiredNotices\(\)/);
   assert.match(android, /expired>0\?"expired"/);
   assert.match(androidUi, /expired-notice|row\.optBoolean\("system"\)/);

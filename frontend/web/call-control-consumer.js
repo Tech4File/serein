@@ -99,9 +99,13 @@
       // A keyframe demand is two bytes: a profile the shared video plane defines and a
       // reason the receive gate can actually produce. Anything else is refused here so a
       // peer cannot make this device re-key on demand with an arbitrary payload.
+      if (verified.kind === 'key_share' && setup.phase === 1
+        && (setup.payload.length !== 64 && setup.payload.length !== 65
+          || setup.payload.length === 65 && (!setup.payload[64] || (setup.payload[64] & ~3))))
+        throw new Error('Unsupported call video capability record.');
       if (verified.kind === 'keyframe_request'
         && (setup.phase !== 1 || setup.payload.length !== 2
-          || setup.payload[0] !== 1 || ![1, 2, 3, 4].includes(setup.payload[1])))
+          || ![1, 2].includes(setup.payload[0]) || ![1, 2, 3, 4].includes(setup.payload[1])))
         throw new Error('Unsupported keyframe demand shape.');
       const accepted = Object.freeze({
         callId: event.call_id,

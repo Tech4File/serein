@@ -47,6 +47,24 @@ impl ServerIdentity {
         let signature: Signature = self.signing_key.sign(&bytes);
         Ok(signature.to_der().as_bytes().to_vec())
     }
+    /// Sign the exact browser call endpoint with the pinned identity key. The
+    /// statement is validated first, so the server never signs a malformed or
+    /// over-long binding.
+    pub fn sign_webtransport_binding(
+        &self,
+        binding: &WebTransportBinding,
+        challenge: &[u8],
+        now_unix_seconds: u64,
+    ) -> Result<Vec<u8>, ServerIdentityError> {
+        binding.validate(now_unix_seconds)?;
+        let bytes = binding.signing_bytes(
+            self.certificate.server_id(),
+            self.certificate.generation(),
+            challenge,
+        )?;
+        let signature: Signature = self.signing_key.sign(&bytes);
+        Ok(signature.to_der().as_bytes().to_vec())
+    }
 }
 
 #[cfg(test)]
@@ -54,7 +72,9 @@ mod tests {
     use super::*;
     use p256::ecdsa::SigningKey;
     use rand_core::OsRng;
-    use serein_core::server_identity::{ServerIdentityCertificate, ServerIdentityError};
+    use serein_core::server_identity::{
+        ServerIdentityCertificate, ServerIdentityError, WebTransportBinding,
+    };
     use std::os::unix::fs::PermissionsExt;
     use uuid::Uuid;
 
@@ -93,6 +113,30 @@ mod tests {
         );
         fs::write(directory.join("identity-private.key"), [0x91; 32]).unwrap();
         assert!(ServerIdentity::load(&directory).is_err());
+        let binding = WebTransportBinding {
+            origin: "https://chat.example".into(),
+            authority: "chat.example:4443".into(),
+            path: "/serein/webtransport/v1".into(),
+            protocol: "moqt-22".into(),
+            certificate_sha256: [7; 32],
+            not_before: 1_000,
+            not_after: 1_300,
+        };
+        let wt_challenge = [0x61; 32];
+        let wt_signature = loaded
+            .sign_webtransport_binding(&binding, &wt_challenge, 1_100)
+            .unwrap();
+        assert_eq!(
+            certificate.verify_webtransport_binding(&binding, &wt_challenge, 1_100, &wt_signature),
+            Ok(())
+        );
+        let moved = WebTransportBinding { authority: "evil.example:4443".into(), ..binding.clone() };
+        assert!(certificate
+            .verify_webtransport_binding(&moved, &wt_challenge, 1_100, &wt_signature)
+            .is_err());
+        assert!(certificate
+            .verify_webtransport_binding(&binding, &wt_challenge, 1_300, &wt_signature)
+            .is_err());
         fs::remove_dir_all(directory).unwrap();
 
         assert_eq!(

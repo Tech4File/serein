@@ -107,7 +107,7 @@ test('non-canonical frames are rejected instead of quietly accepted', async () =
 
 test('a closed receiver or a foreign profile is refused up front', async () => {
   const core = await loadCore();
-  await assert.rejects(() => core.createVideoReceiver({ profile: 2 }), /VP8 640x480/i);
+  await assert.rejects(() => core.createVideoReceiver({ profile: 3 }), /unsupported video profile/i);
   const receiver = await core.createVideoReceiver();
   receiver.close();
   assert.throws(() => receiver.accept(frame({ keyframe: true })), /closed/i);
@@ -157,7 +157,7 @@ test('the module states video is unavailable instead of implying a call', async 
   assert.equal(plane.PROFILE.name, 'vp8-640x480-15');
   assert.equal(plane.FRAME.maxDeltaRun, 120);
   // A foreign profile is refused rather than silently substituted.
-  await assert.rejects(() => plane.createReceiver({ core, profile: 2 }), /VP8 640x480/i);
+  await assert.rejects(() => plane.createReceiver({ core, profile: 3 }), /unsupported video profile/i);
   // The module never renders anything on its own.
   assert.equal(Object.keys(plane).includes('render'), false);
 });

@@ -266,15 +266,16 @@ test('the module never claims a browser can be woken once it is closed', () => {
 
 test('the page claims a nonce over its own session and strips it from the URL', () => {
   const app = read('app.js');
-  assert.match(app, /window\.SereinWebPush\.claim\(\{nonce,apiBase:configuredApiBase\(\)\}\)/);
-  assert.match(app, /url\.searchParams\.delete\('ring'\)/);
-  // A redeemed nonce must not survive a reload as a query parameter.
-  assert.match(app, /history\.replaceState\(null,'',url\.toString\(\)\)/);
-  // The page never opens a dialog from a nonce alone: it opens it from the invitation the claim
-  // returned, which is the same event a connected tab receives.
-  assert.match(app, /if\(claimed\.invitation&&!incomingCallState\)\{\s*try\{await handleCallHubEvent\(claimed\.invitation\);/);
-  // When the server has no invitation the call ended while the tab woke; say so, do not ring.
-  assert.match(app, /toast\('That call ended before this tab could show it\. Nothing is ringing\.'\)/);
+  const claim = app.match(/async function claimWebPushRing\(nonce\)\s*\{([\s\S]*?)\n  \}/);
+  const bind = app.match(/function bindWebPushWakeUps\(\)\s*\{([\s\S]*?)\n  \}/);
+  assert.ok(claim && bind, 'the page binds wake-ups and handles claims separately');
+  assert.match(claim[1], /if\s*\(!state\.user\)\s*\{[^}]*\breturn;/);
+  assert.match(claim[1], /window\.SereinWebPush\.claim\(\{\s*nonce,\s*apiBase:\s*configuredApiBase\(\)\s*\}\)/);
+  // Strip the nonce before dispatching the claim, so reload cannot replay it.
+  assert.match(bind[1], /url\.searchParams\.delete\('ring'\);\s*history\.replaceState\(null,\s*'',\s*url\.toString\(\)\);\s*void claimWebPushRing\(ring\);/);
+  // The nonce alone cannot drive presentation. A returned invitation goes through the hub handler.
+  assert.match(claim[1], /if\s*\(claimed\.invitation\s*&&\s*!incomingCallState\)\s*\{\s*try\s*\{\s*await handleCallHubEvent\(claimed\.invitation\);/);
+  assert.match(claim[1], /toast\('That call ended before this tab could show it\. Nothing is ringing\.'\)/);
 });
 
 // ---- parity with the shared core ------------------------------------------------------------

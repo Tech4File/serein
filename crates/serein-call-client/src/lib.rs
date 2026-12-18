@@ -93,6 +93,8 @@ struct ClientConfigWire {
     version: u8,
     origin: String,
     quic_port: u16,
+    #[serde(default)]
+    quic_host: Option<String>,
     device_id: String,
     session_token: String,
     identity_certificate_b64: String,
@@ -226,7 +228,7 @@ fn origin_host(origin: &str) -> Result<String, &'static str> {
     Ok(host.to_owned())
 }
 
-fn verify_identity(config: &ClientConfigWire) -> Result<String, &'static str> {
+fn verify_identity(config: &ClientConfigWire, token: &str) -> Result<String, &'static str> {
     let host = origin_host(&config.origin)?;
     let certificate_wire = decode_b64(&config.identity_certificate_b64, 160, 232)?;
     let pin_wire = decode_b64(&config.identity_pin_b64, 94, 94)?;
@@ -240,10 +242,8 @@ fn verify_identity(config: &ClientConfigWire) -> Result<String, &'static str> {
         .map_err(|_| "server_identity_pin_mismatch_or_rollback")?;
     cert.verify_server_proof(&challenge, &signature)
         .map_err(|_| "invalid_server_identity_proof")?;
-    if config.session_token.len() != 43
-        || !config
-            .session_token
-            .bytes()
+    if token.len() != 43
+        || !token.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return Err("invalid_session_ticket");
@@ -276,11 +276,15 @@ pub unsafe extern "C" fn serein_call_client_connect(
         let bytes = unsafe { std::slice::from_raw_parts(config_ptr, config_len) };
         let mut config: ClientConfigWire =
             serde_json::from_slice(bytes).map_err(|_| "invalid_connect_configuration")?;
-        let host = verify_identity(&config)?;
+        let token = zeroize::Zeroizing::new(std::mem::take(&mut config.session_token));
+        let host = verify_identity(&config, &token)?;
+        let endpoint = serein_core::call_endpoint::CallEndpoint::new(
+            config.quic_host.as_deref().unwrap_or(&host), config.quic_port,
+        ).map_err(|_| "invalid_quic_relay_endpoint")?;
         let device_id = parse_uuid(&config.device_id)?;
         let mut dcid = decode_b64(&config.initial_destination_cid_b64, 8, 20)?;
         let mut scid = decode_b64(&config.local_cid_b64, 8, 20)?;
-        let remote = (host.as_str(), config.quic_port)
+        let remote = (endpoint.host(), endpoint.port())
             .to_socket_addrs()
             .map_err(|_| "quic_dns_failed")?
             .next()
@@ -292,7 +296,6 @@ pub unsafe extern "C" fn serein_call_client_connect(
         })
         .map_err(|_| "quic_socket_bind_failed")?;
         let server_name = ServerName::try_from(host.clone()).map_err(|_| "invalid_server_name")?;
-        let mut token = std::mem::take(&mut config.session_token);
         let client = QuicMoqClient::connect_with_platform_tls(
             socket,
             remote,
@@ -304,7 +307,6 @@ pub unsafe extern "C" fn serein_call_client_connect(
             Duration::from_millis(config.timeout_ms),
         )
         .map_err(|_| "quic_moq_authentication_failed");
-        token.zeroize();
         dcid.zeroize();
         scid.zeroize();
         client.map(|client| {
@@ -701,9 +703,12 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                 // Aliases are local to the subscriber/relay. Attribute by the
                 // core-validated public track, not by the publisher's alias.
                 let Ok((track, _)) = serein_core::call_packet::decode_media_object(&object.payload) else { continue };
-                let Some((&subscription_alias, &binding)) = client_handle.subscribed_aliases.iter().find(|(_, binding)|
-                    binding.call_id == track.call_id && binding.membership_epoch == track.membership_epoch
-                    && binding.sender_device == track.sender_device_id && binding.media_kind == track.media_kind) else { continue };
+                let subscription_alias = object.track_alias;
+                let Some(&binding) = client_handle.subscribed_aliases.get(&subscription_alias) else { continue };
+                if binding.call_id != track.call_id || binding.membership_epoch != track.membership_epoch
+                    || binding.sender_device != track.sender_device_id || binding.media_kind != track.media_kind {
+                    continue; // stale or misrouted; never advance another track's replay window
+                }
                 let Some(object_id) = object.object_id else {
                     set_error("call_media_object_id_missing");
                     return ptr::null_mut();
@@ -739,7 +744,7 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                         return ptr::null_mut();
                     }
                 };
-                serde_json::json!({"kind":"object","track_alias":object.track_alias,"group_id":object.group_id,"object_id":object_id,"payload_b64":URL_SAFE_NO_PAD.encode(&object.payload),"wire_b64":URL_SAFE_NO_PAD.encode(wire)})
+                serde_json::json!({"kind":"object","media_kind":track.media_kind,"track_alias":object.track_alias,"group_id":object.group_id,"object_id":object_id,"payload_b64":URL_SAFE_NO_PAD.encode(&object.payload),"wire_b64":URL_SAFE_NO_PAD.encode(wire)})
             }
             QuicMoqClientEvent::Request { .. } => {
                 set_error("unexpected_server_track_request");
@@ -752,7 +757,7 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                 if let Some(pending) = client_handle.pending_track_requests.remove(&stream_id) {
                     match response {
                         moqt::RequestResponse::Error(error) => {
-                            serde_json::json!({"kind":"request_error","stream_id":stream_id,"operation":pending.operation,"error_code":error.error_code,"retry_interval":error.retry_interval,"reason":error.reason})
+                            serde_json::json!({"kind":"request_error","stream_id":stream_id,"operation":pending.operation,"membership_epoch":pending.binding.membership_epoch,"media_kind":pending.binding.media_kind,"error_code":error.error_code,"retry_interval":error.retry_interval,"reason":error.reason})
                         }
                         moqt::RequestResponse::PublishOk(_) if pending.operation == 1 => {
                             if client_handle
@@ -763,7 +768,7 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                                 set_error("duplicate_published_track_alias");
                                 return ptr::null_mut();
                             }
-                            serde_json::json!({"kind":"publish_ok","stream_id":stream_id,"track_alias":pending.requested_alias,"membership_epoch":pending.binding.membership_epoch})
+                            serde_json::json!({"kind":"publish_ok","stream_id":stream_id,"track_alias":pending.requested_alias,"membership_epoch":pending.binding.membership_epoch,"media_kind":pending.binding.media_kind})
                         }
                         moqt::RequestResponse::SubscribeOk(ok) if pending.operation == 2 => {
                             if ok.track_alias == 0
@@ -781,7 +786,7 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                             client_handle
                                 .received_object_replay
                                 .insert(ok.track_alias, ObjectReplayWindow::default());
-                            serde_json::json!({"kind":"subscribe_ok","stream_id":stream_id,"track_alias":ok.track_alias,"membership_epoch":pending.binding.membership_epoch})
+                            serde_json::json!({"kind":"subscribe_ok","stream_id":stream_id,"track_alias":ok.track_alias,"membership_epoch":pending.binding.membership_epoch,"media_kind":pending.binding.media_kind})
                         }
                         _ => {
                             set_error("call_track_response_kind_mismatch");

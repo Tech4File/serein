@@ -293,6 +293,14 @@ impl MoqtControlAdapter {
         })
     }
 
+    /// A peer-initiated request is complete only when all input through FIN is
+    /// reassembled and our response direction has also ended. A FIN observed
+    /// out of order alone is not sufficient to recycle QUIC stream credit.
+    pub fn incoming_request_complete(&self, stream_id: u64) -> bool {
+        self.incoming_requests.get(&stream_id)
+            .is_some_and(|stream| stream.reassembler.is_finished() && stream.response_fin_sent)
+    }
+
     /// Receive authenticated QUIC STREAM data on either the peer's control
     /// stream or a peer-initiated bidirectional request stream. Validates the
     /// control stream type prefix and reassembles bounded SUBSCRIBE/PUBLISH

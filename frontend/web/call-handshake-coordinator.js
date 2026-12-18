@@ -23,14 +23,22 @@
   function wipe(...values) { for (const value of values) if (value instanceof Uint8Array) value.fill(0); }
 
   function createCallHandshakeCoordinator({ core, deviceCrypto, callId, membershipEpoch, relayNonce,
-    mediaMode, initiator, localDeviceId, peerDeviceId, mediaProfile, localSigningKeyPair,
+    mediaMode, initiator, localDeviceId, peerDeviceId, mediaProfile, localVideoCapabilities = 0,
+    localPlatform = 0, peerPlatform = 0, localSigningKeyPair,
     peerSigningPublicJwk, sendControl }) {
     if (!core || !deviceCrypto || typeof sendControl !== 'function') throw new TypeError('Shared core, device crypto, and QUIC/MOQT control sender are required.');
     if (!Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1 || ![1, 2].includes(mediaMode)) throw new RangeError('Call epoch or media mode is invalid.');
-    if (!Number.isInteger(mediaProfile) || mediaProfile < 1 || mediaProfile > 65535)
+    if (!Number.isInteger(mediaProfile) || mediaProfile < 1 || mediaProfile > 65535
+      || (mediaMode === 1 && (mediaProfile >>> 8) !== 0))
       throw new TypeError('A negotiated call media profile is required.');
     if (typeof initiator !== 'boolean' || !localSigningKeyPair?.privateKey || !localSigningKeyPair?.publicJwk || !peerSigningPublicJwk)
       throw new TypeError('Endpoint role and pinned local/peer signing identities are required.');
+    if (typeof core.callMediaProfiles !== 'function') throw new Error('The shared pair profile selector is required.');
+    if (!Number.isInteger(localVideoCapabilities) || localVideoCapabilities < 0 || localVideoCapabilities > 3
+      || (mediaMode === 1 && localVideoCapabilities !== 0)
+      || !Number.isInteger(localPlatform) || localPlatform < 0 || localPlatform > 3
+      || !Number.isInteger(peerPlatform) || peerPlatform < 0 || peerPlatform > 3)
+      throw new RangeError('Call endpoint capabilities are invalid.');
     const call = uuidBytes(callId, 'Call ID'), local = uuidBytes(localDeviceId, 'Local device ID'), peer = uuidBytes(peerDeviceId, 'Peer device ID');
     if (equal(local, peer)) throw new TypeError('Call endpoints must be distinct devices.');
     const nonce = asBytes(relayNonce, 32, 'Relay nonce');
@@ -39,7 +47,11 @@
     const peerSigner = deviceCrypto.signingPublicKeySec1(peerSigningPublicJwk);
     const sessions = new Map();
     let ephemeral = null, transcript = null, established = null;
+    // The offer's provisional profile is replaced by the pair's signed intersection
+    // before the transcript is constructed. A video offer can therefore become audio-only.
+    // `mediaProfile` is reassigned only after the peer's signed capability mask is read.
     let localLayer1 = null, localLayer2 = null, peerLayer1 = null, peerLayer2 = null;
+    let peerVideoCapabilities = 0;
     let localSignature = null, peerSignature = null;
     let signatureSent = false, confirmationSent = false, mediaReady = false, closed = false;
 
@@ -87,7 +99,9 @@
       ephemeral = await core.createCallEphemeralKeys();
       localLayer1 = asBytes(ephemeral.publicKeys.layer1, 32, 'Layer 1 public share');
       localLayer2 = asBytes(ephemeral.publicKeys.layer2, 32, 'Layer 2 public share');
-      const publicShares = new Uint8Array(64); publicShares.set(localLayer1); publicShares.set(localLayer2, 32);
+      const publicShares = new Uint8Array(localVideoCapabilities ? 65 : 64);
+      publicShares.set(localLayer1); publicShares.set(localLayer2, 32);
+      if (localVideoCapabilities) publicShares[64] = localVideoCapabilities;
       try { return await sendSetup(KEY_SHARE, 1, publicShares); }
       finally { wipe(publicShares); }
     }
@@ -99,8 +113,17 @@
           || control.recipientDeviceId.toLowerCase() !== localDeviceId.toLowerCase())
           throw new Error('Authenticated setup control does not match this endpoint.');
         if (control.kind === 'key_share' && control.phase === 1) {
-          if (peerLayer1 || control.payload.length !== 64) throw new Error('Duplicate or malformed peer public shares.');
+          if (peerLayer1 || ![64, 65].includes(control.payload.length)) throw new Error('Duplicate or malformed peer public shares.');
+          peerVideoCapabilities = control.payload.length === 65 ? control.payload[64] : 0;
+          if (control.payload.length === 65 && (peerVideoCapabilities < 1 || peerVideoCapabilities > 3))
+            throw new Error('Peer advertised invalid video capabilities.');
+          const negotiated = await core.callMediaProfiles({ localPlatform, peerPlatform,
+            localVideoCapabilities, peerVideoCapabilities: mediaMode === 2 ? peerVideoCapabilities : 0 });
+          if (![1, 2].includes(negotiated.audio) || ![0, 1, 2].includes(negotiated.video)
+            || negotiated.packed !== (negotiated.audio | (negotiated.video << 8))
+            || (mediaMode === 1 && negotiated.video !== 0)) throw new Error('Invalid negotiated call media profile.');
           peerLayer1 = control.payload.slice(0, 32); peerLayer2 = control.payload.slice(32, 64);
+          mediaProfile = negotiated.packed;
           await ensureTranscript();
           let outboundControl = null;
           if (!signatureSent) {
@@ -160,7 +183,7 @@
       }
     }
     function createMediaSessions() {
-      const kinds = mediaMode === 1 ? [1] : [1, 2];
+      const kinds = (mediaProfile >>> 8) !== 0 ? [1, 2] : [1];
       const initiatorId = initiator ? local : peer;
       const responderId = initiator ? peer : local;
       try {
@@ -195,7 +218,10 @@
         peerLayer1, peerLayer2, localSignature, peerSignature);
     }
 
-    return Object.freeze({ begin, accept, mediaSession, get mediaReady() { return !closed && mediaReady; }, close });
+    return Object.freeze({ begin, accept, mediaSession,
+      get mediaReady() { return !closed && mediaReady; },
+      get audioProfile() { return mediaProfile & 255; },
+      get videoProfile() { return mediaProfile >>> 8; }, close });
   }
 
   global.SereinCallHandshakeCoordinator = Object.freeze({ create: createCallHandshakeCoordinator });

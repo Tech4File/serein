@@ -28,10 +28,10 @@ test('GIFs, pasted files and chat-wide drops stage one attachment for preview be
   assert.match(app, /async function stageComposerAttachment\(file\)/);
   assert.match(app, /URL\.createObjectURL\(file\)/);
   assert.match(app, /Only one attachment can be staged at a time/);
-  assert.match(app, /\$\('conversation'\)\.addEventListener\('drop',handleComposerDrop\)/);
-  assert.match(app, /if\(!retry&&!attachment&&state\.pendingAttachment\)[\s\S]*?await encryptAndUploadAttachment\(file\)/);
+  assert.match(app, /\$\('conversation'\)\.addEventListener\('drop',\s*handleComposerDrop\)/);
+  assert.match(app, /if\s*\(!retry\s*&&\s*!attachment\s*&&\s*state\.pendingAttachment\)[\s\S]*?await encryptAndUploadAttachment\(file\)/);
   assert.match(app, /window\.addEventListener\('serein:gif-selected',[\s\S]*?sendComposerFile\(event\.detail\.file\)/);
-  assert.match(app, /if\(type\.startsWith\('image\/'\)\|\|isImageFile\(file\)\)/);
+  assert.match(app, /if\s*\(type\.startsWith\('image\/'\)\s*\|\|\s*isImageFile\(file\)\)/);
   assert.match(app, /type\.startsWith\('video\/'\)/);
   assert.match(app, /type\.startsWith\('audio\/'\)/);
   assert.match(app, /function attachmentUploadError\(error\)/);
@@ -44,8 +44,8 @@ test('a reusable confirmation component handles both attachment discard and devi
   assert.match(confirm, /byId\('confirmDialog'\)\?\.addEventListener\('close', finish\)/);
   assert.match(app, /const askConfirmation = confirmationDialog\.ask/);
   assert.match(app, /async function discardComposerAttachment\(\)[\s\S]*?await askConfirmation/);
-  assert.match(app, /title:'Sign out of this device\?'/);
-  assert.match(app, /confirmLabel:'Sign out',danger:true/);
+  assert.match(app, /title:\s*'Sign out of this device\?'/);
+  assert.match(app, /confirmLabel:\s*'Sign out',\s*danger:\s*true/);
 });
 
 test('presence metadata returns latest last-seen only when the contact permits presence visibility', () => {
@@ -54,13 +54,13 @@ test('presence metadata returns latest last-seen only when the contact permits p
   assert.match(backend, /CASE WHEN c\.deleted_at IS NULL AND COALESCE\(us\.settings->>'presence_visibility','contacts'\)<>'nobody' THEN \(SELECT to_char\(MAX\(d_seen\.last_seen_at\)/);
   assert.match(backend, /\(c\.deleted_at IS NULL AND COALESCE\(us\.settings->>'presence_visibility','contacts'\)<>'nobody'\)/);
   assert.match(backend, /contact\s*\.last_seen_at\s*\.as_ref\s*\(\s*\)\s*\.is_none_or/);
-  assert.match(app, /presenceVisible:c\.presence_visible!==false/);
-  assert.match(app, /if\(hidden\)\{node\.hidden=true;node\.textContent='';/);
-  assert.match(app, /function renderSelectedContactProfilePresence\(contact=state\.selected\)[\s\S]*?const hidden=!contact\.deleted&&\(contact\.presenceVisible===false\|\|contact\.historyOnly\)/);
-  assert.match(app, /lastSeenAt:c\.last_seen_at\|\|''/);
+  assert.match(app, /presenceVisible:\s*c\.presence_visible\s*!==\s*false/);
+  assert.match(app, /if\s*\(hidden\)\s*\{\s*node\.hidden\s*=\s*true;\s*node\.textContent\s*=\s*'';/);
+  assert.match(app, /function renderSelectedContactProfilePresence\(contact\s*=\s*state\.selected\)[\s\S]*?const hidden\s*=\s*!contact\.deleted\s*&&\s*\(contact\.presenceVisible\s*===\s*false\s*\|\|\s*contact\.historyOnly\)/);
+  assert.match(app, /lastSeenAt:\s*c\.last_seen_at\s*\|\|\s*''/);
   assert.match(html, /id="chatPresence" class="chat-presence"/);
   assert.match(app, /Last seen \$\{lastSeen\}/);
-  assert.match(app, /node\.classList\.toggle\('is-online',online\)/);
+  assert.match(app, /node\.classList\.toggle\('is-online',\s*online\)/);
   const android = read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java');
   const androidMain = read('apps/android/app/src/main/java/io/serein/chat/MainActivity.java');
   const iosApi = read('apps/ios/SereinChat/SereinAPI.swift');

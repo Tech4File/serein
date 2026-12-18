@@ -12,8 +12,11 @@ import Foundation
 ///
 /// Calls are not reported into Recents, because Serein keeps no server-side call
 /// log and must not fabricate one on the device.
+@MainActor
 final class SereinCallKitRinger: NSObject, CXProviderDelegate {
     static let shared = SereinCallKitRinger()
+    /// One volatile call owner, installed by the coordinator before outgoing presentation.
+    static weak var activeCoordinator: SereinCallCoordinator?
 
     private let provider: CXProvider
     private var activeCallID: UUID?
@@ -23,8 +26,8 @@ final class SereinCallKitRinger: NSObject, CXProviderDelegate {
     private let lock = NSLock()
 
     override private init() {
-        let configuration = CXProviderConfiguration()
-        configuration.supportsVideo = false          // video calling is not implemented
+        let configuration = CXProviderConfiguration(localizedName: "Serein")
+        configuration.supportsVideo = SereinCallCoordinator.nativeVideoAvailable
         configuration.maximumCallGroups = 1
         configuration.maximumCallsPerCallGroup = 1
         configuration.supportedHandleTypes = [.generic]
@@ -34,45 +37,88 @@ final class SereinCallKitRinger: NSObject, CXProviderDelegate {
         provider.setDelegate(self, queue: .main)
     }
 
-    /// Report the invite. iOS rings and shows the system call UI; if reporting
-    /// fails (for example CallKit is unavailable in the host environment) the
-    /// in-app incoming call sheet remains the only presentation.
-    @discardableResult
-    /// Give CallKit the app's name. Without this the provider presents calls as an unknown app.
-    func start() {
-        let configuration = CXProviderConfiguration(localizedName: "Serein")
-        configuration.supportsVideo = false
-        configuration.maximumCallGroups = 1
-        configuration.maximumCallsPerCallGroup = 1
-        configuration.supportedHandleTypes = [.generic]
-        provider = CXProvider(configuration: configuration)
-        provider.setDelegate(self, queue: nil)
+    /// Touch the singleton during startup without replacing its active provider.
+    static func prepare() { _ = shared }
+
+    /// Outgoing calls use the same single in-memory CallKit identity as incoming calls.
+    func startOutgoing(callID: UUID, peerName: String, hasVideo: Bool, onEnd: @escaping () -> Void) {
+        stop(reason: .remoteEnded, keepIdentity: false)
+        let handle = CXHandle(type: .generic, value: peerName.isEmpty ? "Serein contact" : peerName)
+        let action = CXStartCallAction(call: callID, handle: handle)
+        action.isVideo = hasVideo
+        lock.lock()
+        activeCallID = callID
+        onDecline = onEnd
+        reportedConnected = false
+        lock.unlock()
+        CXCallController().request(CXTransaction(action: action)) { [weak self] error in
+            guard error != nil else { return }
+            Task { @MainActor in
+                guard let self, self.activeCallID == callID else { return }
+                self.stop(reason: .failed, keepIdentity: false)
+                onEnd()
+            }
+        }
     }
 
-    func reportIncoming(callID: UUID, callerName: String,
+    var hasActiveCall: Bool { activeCallID != nil }
+
+    @discardableResult
+    func requestAnswer(onFailure: @escaping () -> Void) -> Bool {
+        guard let activeCallID else { return false }
+        let action = CXAnswerCallAction(call: activeCallID)
+        CXCallController().request(CXTransaction(action: action)) { error in
+            guard error != nil else { return }
+            Task { @MainActor in onFailure() }
+        }
+        return true
+    }
+
+    private func configureAudioSession() throws {
+        try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat,
+                                                        options: [.allowBluetooth, .defaultToSpeaker])
+    }
+
+    /// Report the invite. If CallKit refuses the report, the in-app incoming call sheet remains.
+    @discardableResult
+    func reportIncoming(callID: UUID, callerName: String, hasVideo: Bool = false,
+                        replacingWakeUpID: UUID? = nil,
                         onAnswer: @escaping () -> Void, onDecline: @escaping () -> Void) -> Bool {
-        stop(reason: .remoteEnded, keepIdentity: false)
+        let reuseReport = activeCallID != nil && activeCallID == replacingWakeUpID
+        if !reuseReport { stop(reason: .remoteEnded, keepIdentity: false) }
         let update = CXCallUpdate()
         update.remoteHandle = CXHandle(type: .generic, value: callerName.isEmpty ? "Serein contact" : callerName)
         update.localizedCallerName = callerName
-        update.hasVideo = false
+        update.hasVideo = hasVideo
         update.supportsHolding = false
         update.supportsGrouping = false
         update.supportsUngrouping = false
         update.supportsDTMF = false
-        lock.lock()
-        activeCallID = callID
+        let presentedID = reuseReport ? (activeCallID ?? callID) : callID
+        activeCallID = presentedID
         self.onAnswer = onAnswer
         self.onDecline = onDecline
         reportedConnected = false
-        lock.unlock()
+        if reuseReport {
+            provider.reportCall(with: presentedID, updated: update)
+            return true
+        }
         provider.reportNewIncomingCall(with: callID, update: update) { [weak self] error in
             guard error != nil else { return }
-            // The OS refused to present the call; stop owning a call identifier
-            // that the system does not know about.
-            self?.stop(reason: .failed, keepIdentity: false)
+            Task { @MainActor in
+                guard let self, self.activeCallID == callID else { return }
+                self.stop(reason: .failed, keepIdentity: false)
+            }
         }
         return true
+    }
+
+    /// CallKit actions may arrive after the outgoing invitation failed or another call won.
+    /// Reconcile them through the real coordinator instead of blindly fulfilling the action.
+    static func reconcileAction() -> (answer: Bool, end: Bool)? {
+        guard let coordinator = activeCoordinator, coordinator.callKitActionAllowed else { return nil }
+        return (answer: coordinator.phase == .ringing && !coordinator.incomingIsGroup,
+                end: coordinator.phase != .idle)
     }
 
     /// Refine the reported call's caller name once the claim has named them.
@@ -88,7 +134,6 @@ final class SereinCallKitRinger: NSObject, CXProviderDelegate {
         let update = CXCallUpdate()
         update.remoteHandle = CXHandle(type: .generic, value: callerName.isEmpty ? "Serein contact" : callerName)
         update.localizedCallerName = callerName
-        update.hasVideo = false
         provider.reportCall(with: callID, updated: update)
     }
 
@@ -102,6 +147,32 @@ final class SereinCallKitRinger: NSObject, CXProviderDelegate {
         lock.unlock()
         guard let callID, !alreadyReported else { return }
         provider.reportOutgoingCall(with: callID, connectedAt: Date())
+    }
+
+    /// Report the outgoing call's transport/ringing stage, never a media connection.
+    func markStartedConnecting(callID: UUID) {
+        lock.lock()
+        let owned = activeCallID
+        lock.unlock()
+        guard owned == callID else { return }
+        provider.reportOutgoingCall(with: callID, startedConnectingAt: Date())
+    }
+    /// A late wake claim must not end a newer CallKit presentation.
+    func stopWakeUp(callID: UUID, reason: CXCallEndedReason) {
+        guard activeCallID == callID else { return }
+        stop(reason: reason)
+    }
+
+    /// Satisfy the PushKit reporting requirement without replacing the current call.
+    func reportUnavailableWakeUp(callID: UUID) {
+        let update = CXCallUpdate()
+        update.remoteHandle = CXHandle(type: .generic, value: "Serein contact")
+        provider.reportNewIncomingCall(with: callID, update: update) { [weak self] error in
+            guard error == nil else { return }
+            Task { @MainActor in
+                self?.provider.reportCall(with: callID, endedAt: Date(), reason: .unanswered)
+            }
+        }
     }
 
     /// Stop ringing/presentation for any reason that did not come from CallKit.
@@ -121,41 +192,70 @@ final class SereinCallKitRinger: NSObject, CXProviderDelegate {
 
     // MARK: - CXProviderDelegate
 
-    func providerDidReset(_ provider: CXProvider) {
-        lock.lock()
-        activeCallID = nil
-        onAnswer = nil
-        onDecline = nil
-        reportedConnected = false
-        lock.unlock()
+    // CallKit invokes these on the main queue configured in init. The delegate
+    // requirements are nonisolated, so each callback hops to the main actor where
+    // the provider state and coordinator live.
+    nonisolated func providerDidReset(_ provider: CXProvider) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let end = self.onDecline
+            self.activeCallID = nil
+            self.onAnswer = nil
+            self.onDecline = nil
+            self.reportedConnected = false
+            end?()
+        }
     }
 
-    func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
-        lock.lock()
-        let answer = onAnswer
-        lock.unlock()
-        answer?()
-        action.fulfill(withDateConnected: Date())
+    nonisolated func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        Task { @MainActor [weak self] in
+            guard let self else { action.fail(); return }
+            guard self.activeCallID == action.callUUID, Self.reconcileAction()?.end == true else { action.fail(); return }
+            do { try self.configureAudioSession() }
+            catch { action.fail(); self.onDecline?(); return }
+            self.markStartedConnecting(callID: action.callUUID)
+            action.fulfill()
+        }
     }
 
-    func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
-        lock.lock()
-        let decline = onDecline
-        lock.unlock()
-        decline?()
-        action.fulfill()
+    nonisolated func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+        Task { @MainActor [weak self] in
+            guard let self else { action.fail(); return }
+            guard self.activeCallID == action.callUUID, Self.reconcileAction()?.answer == true,
+                  let answer = self.onAnswer else { action.fail(); return }
+            do { try self.configureAudioSession() }
+            catch { action.fail(); return }
+            answer()
+            action.fulfill()
+        }
     }
 
-    func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
-        // Mute stays owned by SereinCallAudioMedia; CallKit only mirrors it.
-        action.fulfill()
+    nonisolated func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        Task { @MainActor [weak self] in
+            guard let self, self.activeCallID == action.callUUID, let decline = self.onDecline else { action.fail(); return }
+            decline()
+            action.fulfill()
+        }
     }
 
-    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
-        // SereinCallAudioMedia owns audio-session activation; nothing to do.
+    nonisolated func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+        Task { @MainActor [weak self] in
+            guard let self, self.activeCallID == action.callUUID,
+                  let coordinator = Self.activeCoordinator,
+                  coordinator.callKitActionAllowed else { action.fail(); return }
+            coordinator.setMutedFromCallKit(action.isMuted)
+            action.fulfill()
+        }
     }
 
-    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
-        // SereinCallAudioMedia deactivates on teardown; nothing to do.
+    nonisolated func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        Task { @MainActor [weak self] in
+            guard let self, self.activeCallID != nil else { return }
+            Self.activeCoordinator?.audioSessionActivated()
+        }
+    }
+
+    nonisolated func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        Task { @MainActor in Self.activeCoordinator?.audioSessionDeactivated() }
     }
 }

@@ -156,7 +156,7 @@ test('Web rings only for a real inbound invitation and stops on every terminal t
   const ringtoneIndex = html.indexOf('call-ringtone.js');
   const appIndex = html.indexOf('src="app.js');
   assert.ok(ringtoneIndex > 0 && appIndex > ringtoneIndex, 'ringtone loads before the app module');
-  assert.match(app, /window\.SereinCallRingtone\.create\(\{createAudioContext:\(\)=>new factory\(\)\}\)/);
+  assert.match(app, /window\.SereinCallRingtone\.create\(\{\s*createAudioContext:\s*\(\)\s*=>\s*new factory\(\)\s*\}\)/);
   assert.match(app, /startIncomingRingtone\(\);/);
   assert.match(app, /stopIncomingRingtone\('answered'\);/);
   assert.match(app, /stopIncomingRingtone\('declined'\);/);

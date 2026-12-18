@@ -316,7 +316,10 @@ test('the page loads the stage and mounts it inside the call surface', () => {
   assert.ok(index.indexOf('id="callVideoStage"') < index.indexOf('class="call-stage-dock"'),
     'the stage sits above the docked control row, inside the call dialog');
   assert.ok(/renderCallVideoStage\(\)/.test(app), 'app.js renders the stage');
-  assert.ok(/if\(!show\)\{/.test(app) && /destroyCallVideoStage/.test(app), 'it tears the stage down when the mode leaves video');
+  const render = app.match(/function renderCallVideoStage\(\)\s*\{([\s\S]*?)\n  \}/);
+  assert.ok(render, 'the call stage renderer exists');
+  assert.match(render[1], /if\s*\(!show\)\s*\{/);
+  assert.match(app, /function destroyCallVideoStage\(\)/);
   // 0.5.98-dev: the camera control no longer answers with an apology. It constructs the video
   // plane, and reports the reason when it cannot — a build where video is unreachable is what
   // this round was asked to end.

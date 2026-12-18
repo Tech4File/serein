@@ -31,18 +31,22 @@ public final class SereinCallForegroundService extends Service {
     private static final int NOTIFICATION_ID = 0x5E1E;
 
     /** Start the foreground call notification; safe to call repeatedly. */
-    static void start(Context context, String peerName) {
+    static void start(Context context, String peerName) { start(context, peerName, false, null); }
+    static void start(Context context, String peerName, boolean video) { start(context, peerName, video, null); }
+    static void start(Context context, String peerName, boolean video, String userId) {
         if (context == null) return;
         Intent intent = new Intent(context, SereinCallForegroundService.class)
                 .setAction(ACTION_START)
-                .putExtra(EXTRA_PEER_NAME, peerName == null ? "" : peerName);
+                .putExtra("video", video)
+                .putExtra(EXTRA_PEER_NAME, peerName == null ? "" : peerName)
+                .putExtra("user_id", userId == null ? "" : userId);
         startSafely(context, intent);
     }
 
     /** Remove the foreground call notification; never ends the call. */
     static void stop(Context context) {
         if (context == null) return;
-        startSafely(context, new Intent(context, SereinCallForegroundService.class).setAction(ACTION_STOP));
+        context.stopService(new Intent(context, SereinCallForegroundService.class));
     }
 
     private static void startSafely(Context context, Intent intent) {
@@ -62,11 +66,16 @@ public final class SereinCallForegroundService extends Service {
             return START_NOT_STICKY;
         }
         try {
-            Notification notification = buildNotification(intent.getStringExtra(EXTRA_PEER_NAME));
+            Notification notification = buildNotification(intent.getStringExtra(EXTRA_PEER_NAME),
+                    intent.getStringExtra("user_id"));
             // Declare the microphone type explicitly from API 29 on; Android 14+
             // rejects a foreground service whose type does not match its work.
             if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                int types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                if (Build.VERSION.SDK_INT >= 30 && intent.getBooleanExtra("video", false)
+                        && checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED)
+                    types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+                startForeground(NOTIFICATION_ID, notification, types);
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
@@ -77,7 +86,7 @@ public final class SereinCallForegroundService extends Service {
         return START_NOT_STICKY;
     }
 
-    private Notification buildNotification(String peerName) {
+    private Notification buildNotification(String peerName, String userId) {
         NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (manager != null && manager.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "Active calls",
@@ -94,8 +103,10 @@ public final class SereinCallForegroundService extends Service {
                 .setOngoing(true)
                 .setCategory(Notification.CATEGORY_CALL)
                 .setVisibility(Notification.VISIBILITY_PRIVATE);
-        PendingIntent open = PendingIntent.getActivity(this, 0,
-                new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        Intent reopen = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (userId != null && userId.matches("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"))
+            reopen.putExtra("return_to_call_user_id", userId);
+        PendingIntent open = PendingIntent.getActivity(this, 0, reopen,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         builder.setContentIntent(open);
         return builder.build();

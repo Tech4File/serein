@@ -23,7 +23,7 @@ test('the caller escalates Calling… → Ringing… only when the hub delivered
   assert.doesNotMatch(androidActivity, /recipient delivery is not yet confirmed/);
 
   // Web: the local send says CALLING, the hub ack promotes it to RINGING.
-  assert.match(webApp, /status:'CALLING · REQUEST SENT'/);
+  assert.match(webApp, /status:\s*'CALLING · REQUEST SENT'/);
   assert.match(webApp, /setActiveCallStatus\('RINGING · INVITE DELIVERED'/);
   assert.doesNotMatch(webApp, /CALLING · INVITE QUEUED/);
 });
@@ -50,8 +50,12 @@ test('Connecting…, Connected and Reconnecting… stay distinct on every client
 test('an accepted call never advertises unimplemented media as pending work', () => {
   assert.doesNotMatch(androidActivity, /Answer accepted by the hub; connecting for endpoint setup\. Audio\/video is not implemented\./);
   assert.match(androidActivity, /Answer accepted by the hub\. Connecting\\u2026 endpoint setup is running; Connected appears only after encrypted audio is verified in both directions\./);
-  // Video is still plainly declared unimplemented on every client.
-  assert.match(androidActivity, /Android video capture\/playback is not implemented/);
-  assert.match(iosCoordinator, /Video calling is not implemented in this iOS build\./);
-  assert.match(webApp, /Video media is not implemented in this build/);
+  // Native video is real source now, but it must stay gated and cannot claim Connected from a mode.
+  assert.match(androidActivity, /nativeVideoAvailable\(\)/, 'Android video gating must be explicit');
+  assert.match(iosCoordinator, /nativeVideoAvailable/, 'iOS video gating must be explicit');
+  assert.doesNotMatch(androidActivity, /Android video capture\/playback is not implemented/);
+  assert.match(iosCoordinator, /guard mediaMode == 1 \|\| \(mediaMode == 2 && Self\.nativeVideoAvailable\)/);
+  // The browser H.264 codec is a separate unfinished milestone and must say so.
+  assert.match(webApp, /const vp8\s*=\s*call\.mediaMode\s*===\s*2\s*&&\s*localPlatform\s*===\s*1\s*&&\s*peerPlatform\s*===\s*1\s*\?\s*1\s*:\s*0;/);
+  assert.match(webApp, /if\s*\(call\.videoProfile\s*!==\s*1\)\s*return\s*\{\s*started:\s*false,/);
 });

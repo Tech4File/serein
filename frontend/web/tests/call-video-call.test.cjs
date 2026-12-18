@@ -88,7 +88,6 @@ function makeCodecs(state) {
     encode(frame, options = {}) {
       const type = options.keyFrame ? 'key' : 'delta';
       state.encoded.push(type);
-      try { frame.close?.(); } catch { /* the fake owns nothing */ }
       // WebCodecs is asynchronous; emit on a microtask so callers cannot rely on ordering.
       Promise.resolve().then(() => {
         const data = Uint8Array.from([type === 'key' ? 1 : 2, 7, 7]);
@@ -150,7 +149,7 @@ const reassembler = () => {
 };
 
 /** A pair of endpoints joined by a transport that really moves the packets. */
-async function makePair({ membershipEpoch = 3 } = {}) {
+async function makePair({ membershipEpoch = 3, localFrames = null } = {}) {
   const core = await loadCore();
   const win = loadPage(['call-video-session.js', 'call-video-media.js', 'call-video-call.js']);
   const { SereinVideoCall } = win;
@@ -188,10 +187,15 @@ async function makePair({ membershipEpoch = 3 } = {}) {
     },
   });
 
+  const capturedFrames = [];
   const captureFactory = {
     probe: () => ({ supported: true, reason: null, missing: [] }),
     createVideoCapture: async ({ onFrame }) => ({
-      start: async () => { onFrame({ displayWidth: 640, displayHeight: 480, close() {} }, { done() {} }); },
+      start: async () => {
+        const frame = { displayWidth: 640, displayHeight: 480, closes: 0, close() { this.closes += 1; } };
+        capturedFrames.push(frame);
+        onFrame(frame, { done() {} });
+      },
       stop() {},
       stats: () => ({ captured: 1, delivered: 1, droppedForBackpressure: 0, trackEnded: false }),
     }),
@@ -226,13 +230,14 @@ async function makePair({ membershipEpoch = 3 } = {}) {
     VideoDecoderCtor: Decoder,
     EncodedVideoChunkCtor: FakeChunk,
     captureFactory,
+    onLocalFrame: who === 'a' && localFrames ? frame => localFrames.push({ width: frame.displayWidth, closes: frame.closes }) : null,
     rendererFactory: rendererFactoryFor(who),
     now: () => 1000,
   });
 
   endpoints.a = await SereinVideoCall.startVideoCall(options('a'));
   endpoints.b = await SereinVideoCall.startVideoCall(options('b'));
-  return { core, win, endpoints, state, sent, demandsAtoB, rendered };
+  return { core, win, endpoints, state, sent, demandsAtoB, rendered, capturedFrames };
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 5));
@@ -248,6 +253,18 @@ test('a captured frame crosses to the other endpoint and is rendered there', asy
     assert.deepEqual(state.decoded, ['key'], 'the peer decoded through the real gate');
     assert.deepEqual(rendered.b, [{ width: 640, height: 480 }], 'and the frame reached the renderer');
     assert.deepEqual(rendered.a, [], 'the sender does not render its own frame');
+  } finally { endpoints.a.stop(); endpoints.b.stop(); }
+});
+
+test('local preview receives the captured frame before it is released, not the decoded peer frame', async () => {
+  const localFrames = [];
+  const { endpoints, capturedFrames, rendered } = await makePair({ localFrames });
+  try {
+    await endpoints.a.start(); await settle();
+    assert.deepEqual(localFrames, [{ width: 640, closes: 0 }]);
+    assert.equal(capturedFrames[0].closes, 1);
+    assert.equal(rendered.b.length, 1);
+    assert.equal(rendered.a.length, 0);
   } finally { endpoints.a.stop(); endpoints.b.stop(); }
 });
 

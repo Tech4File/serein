@@ -53,7 +53,7 @@
         api: 'window.isSecureContext',
         mandatory: true,
         stage: 'before_anything',
-        why: 'Capture, Web Crypto and the companion bridge all require a secure origin.',
+        why: 'Capture, Web Crypto and browser call transport require a secure origin.',
       }),
     ]),
     android: Object.freeze([

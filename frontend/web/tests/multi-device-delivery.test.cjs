@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { appFunction, assertOrdered } = require('./helpers/formatted-source.cjs');
 const root = path.resolve(__dirname, '../../..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 
@@ -22,9 +23,10 @@ test('all clients register their own two-key device bundle at sign-in/session re
 });
 
 test('web, Android, and iOS fan out a separately routed envelope to every active recipient device', () => {
-  assert.match(web, /const targets=contact\.devices\.filter\(device=>device\.id!==state\.device\.id\)/);
-  assert.match(web, /for\(const device of targets\)[\s\S]*?recipientDeviceId:device\.id/);
-  assert.match(web, /envelopes\.push\(\{to:device\.id,crypto_version:/);
+  const send = appFunction(web, 'sendMessage');
+  assert.match(send, /const targets\s*=\s*contact\.devices\.filter\(device\s*=>\s*device\.id\s*!==\s*state\.device\.id\)/);
+  assert.match(send, /for\s*\(const device of targets\)[\s\S]*?recipientDeviceId:\s*device\.id/);
+  assert.match(send, /envelopes\.push\(\{\s*to:\s*device\.id,\s*crypto_version:/);
   const androidTargets = androidEngine.slice(androidEngine.indexOf('private List<Peer> trustedTargets()'), androidEngine.indexOf('private CompletableFuture<Void> deliver('));
   assert.match(androidTargets, /for\(int i=0;i<active\.length\(\);i\+\+\)/);
   assert.match(androidTargets, /targets\.add\(peer\)/);
@@ -36,15 +38,15 @@ test('web, Android, and iOS fan out a separately routed envelope to every active
 });
 
 test('each open chat uses its own account UUID, device-key scope, local timeline, and sender route', () => {
-  const openContact = web.slice(web.indexOf('async function openContact('), web.indexOf('async function sendMessage('));
-  assert.match(openContact, /state\.selected=contact/);
+  const openContact = appFunction(web, 'openContact');
+  assert.match(openContact, /state\.selected\s*=\s*contact/);
   assert.match(openContact, /deriveCandidateConversationKeys\(contact\)/);
-  assert.match(openContact, /if\(state\.selected\?\.id!==contact\.id\)return/);
-  assert.match(openContact, /catch\(error\)\{if\(state\.selected\?\.id!==contact\.id\)return/);
+  assert.match(openContact, /if\s*\(state\.selected\?\.id\s*!==\s*contact\.id\)\s*return/);
+  assert.match(openContact, /catch\s*\(error\)\s*\{\s*if\s*\(state\.selected\?\.id\s*!==\s*contact\.id\)\s*return/);
   assert.match(web, /state\.conversationKeys\.get\(`\$\{contact\.id\}:\$\{device\.id\}`\)/);
   assert.match(web, /state\.messages\[contact\.id\]/);
-  assert.match(web, /let contact=state\.contacts\.find\(item=>item\.devices\.some\(device=>device\.id===packet\.from\)\);\s*if\(!contact\)\{await refreshContacts\(\)/);
-  assert.match(web, /content\.sender_user_id!==contact\.id[\s\S]*?content\.recipient_user_id!==state\.user\.id/);
+  assert.match(appFunction(web, 'processPacket'), /let contact\s*=\s*state\.contacts\.find\(item\s*=>\s*item\.devices\.some\(device\s*=>\s*device\.id\s*===\s*packet\.from\)\);\s*if\s*\(!contact\)\s*\{\s*await refreshContacts\(\)/);
+  assert.match(web, /content\.sender_user_id\s*!==\s*contact\.id[\s\S]*?content\.recipient_user_id\s*!==\s*state\.user\.id/);
   assert.match(androidEngine, /contactId=contact\.optString\("user_id"\)/);
   assert.match(androidEngine, /canonicalConversationId\(String first,String second\)/);
   assert.match(androidEngine, /!contactId\.equals\(content\.optString\("sender_user_id"\)\)/);
@@ -61,10 +63,10 @@ test('server accepts delivery only to a non-revoked device with at least one liv
 });
 
 test('incoming packets are checked against the local device route and stored before ACK', () => {
-  assert.match(web, /content\.recipient_device_id!==state\.device\.id/);
+  assert.match(web, /content\.recipient_device_id\s*!==\s*state\.device\.id/);
   assert.match(androidEngine, /recipient_device_id\"\)\)\)throw new SecurityException\("Encrypted message routing did not match this device/);
   assert.match(iosEngine, /clear\["recipient_device_id"\] as\? String == device\.id/);
-  assert.match(web, /await storeLocalMessage\([\s\S]*?await acknowledgeMessage\(packet\.id\)/);
+  assertOrdered(appFunction(web, 'processPacket'), 'await storeLocalMessage(', 'await acknowledgeMessage(packet.id)');
   assert.match(androidEngine, /decryptAndStoreIncoming\(peer,packet,id,senderDevice,created\)[\s\S]*?api\.acknowledgeFuture\(id\)/);
   assert.match(iosEngine, /try local\.save\(row, ratchetSnapshots: session\.snapshots\(\)\)[\s\S]*?try await api\.acknowledgeMessage\(id\)/);
 });

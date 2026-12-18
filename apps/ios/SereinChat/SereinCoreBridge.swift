@@ -208,8 +208,8 @@ enum SereinCoreBridge {
     }
 
     /// Setup kinds this build may encode: 1 key_share, 2 key_confirmation, 9 rejoin_proof,
-    /// 11 mutual media readiness. The shared core still validates every body canonically.
-    static func isCallSetupKind(_ kind: UInt8) -> Bool { kind == 1 || kind == 2 || kind == 9 || kind == 11 }
+    /// 11 mutual audio readiness, 12 video keyframe. The shared core validates their bodies.
+    static func isCallSetupKind(_ kind: UInt8) -> Bool { kind == 1 || kind == 2 || kind == 9 || kind == 11 || kind == 12 }
 
     static func encodeCallSetupBody(kind: UInt8, phase: UInt8, payload: Data) throws -> Data {
         guard isCallSetupKind(kind), phase > 0, (1...104).contains(payload.count) else { throw RatchetError.invalidInput }
@@ -266,7 +266,7 @@ enum SereinCoreBridge {
 
     static func callControlSigningBytes(kind: UInt8, callID: Data, membershipEpoch: UInt64,
         senderDeviceID: Data, recipientDeviceID: Data, nonce: Data, body: Data) throws -> Data {
-        guard (1...11).contains(kind), callID.count == 16, membershipEpoch > 0,
+        guard (1...12).contains(kind), callID.count == 16, membershipEpoch > 0,
               senderDeviceID.count == 16, recipientDeviceID.count == 16, nonce.count == 32,
               !body.isEmpty, body.count <= 65_536 else { throw RatchetError.invalidInput }
         var output = Data(count: body.count + 256)
@@ -283,7 +283,7 @@ enum SereinCoreBridge {
 
     static func encodeSignedCallControl(kind: UInt8, callID: Data, membershipEpoch: UInt64,
         senderDeviceID: Data, recipientDeviceID: Data, nonce: Data, body: Data, signatureDER: Data) throws -> Data {
-        guard (1...11).contains(kind), callID.count == 16, membershipEpoch > 0,
+        guard (1...12).contains(kind), callID.count == 16, membershipEpoch > 0,
               senderDeviceID.count == 16, recipientDeviceID.count == 16, nonce.count == 32,
               !body.isEmpty, body.count <= 65_536, (8...72).contains(signatureDER.count) else { throw RatchetError.invalidInput }
         var output = Data(count: body.count + 256)
@@ -619,6 +619,100 @@ enum SereinCoreBridge {
         return value == 2 ? 2 : 1
     }
 
+    /// Zero masks keep this pair audio-only. The low/high bytes carry audio/video IDs.
+    static func callMediaProfiles(localPlatform: UInt8, peerPlatform: UInt8,
+                                  localVideoCapabilities: UInt8 = 0, peerVideoCapabilities: UInt8 = 0) -> UInt16 {
+        serein_core_call_media_profiles(localPlatform, peerPlatform, localVideoCapabilities, peerVideoCapabilities)
+    }
+    static func callMediaAudioProfile(_ packed: UInt16) -> UInt16 { serein_core_call_media_audio_profile(packed) }
+    static func callMediaVideoProfile(_ packed: UInt16) -> UInt16 { serein_core_call_media_video_profile(packed) }
+
+    enum VideoProfile: UInt8 { case vp8 = 1, h264AVCC = 2 }
+    private static let maxVideoPayload = 96 * 1024
+    private static let maxH264Payload = 64 * 1024
+    private static let videoHeaderBytes = 3
+
+    /// Frames already encoded payload bytes. Rust owns validation of the AVCC wire format.
+    static func encodeVideoFrame(profile: VideoProfile, keyframe: Bool, payload: Data) throws -> Data {
+        let limit = profile == .h264AVCC ? maxH264Payload : maxVideoPayload
+        guard (1...limit).contains(payload.count) else { throw RatchetError.invalidInput }
+        let capacity = payload.count + videoHeaderBytes
+        var output = Data(count: capacity)
+        let written = payload.withUnsafeBytes { input in
+            output.withUnsafeMutableBytes { bytes in
+                serein_core_video_frame_encode(profile.rawValue, keyframe ? 1 : 0,
+                    input.bindMemory(to: UInt8.self).baseAddress!, payload.count,
+                    bytes.bindMemory(to: UInt8.self).baseAddress!, capacity)
+            }
+        }
+        guard written == capacity else {
+            output.resetBytes(in: 0..<output.count)
+            throw RatchetError.invalidInput
+        }
+        return output
+    }
+
+    struct VideoFrame {
+        let keyframe: Bool
+        let payload: Data
+    }
+
+    final class VideoReceiver {
+        private let lock = NSLock()
+        private var handle: OpaquePointer?
+
+        init(profile: VideoProfile) throws {
+            guard let handle = serein_core_video_receive_new(profile.rawValue) else { throw RatchetError.unavailable }
+            self.handle = handle
+        }
+
+        /// Gate an authenticated, decrypted video frame. Nil means waiting for a keyframe.
+        func accept(_ frame: Data) throws -> VideoFrame? {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            let capacity = frame.count - SereinCoreBridge.videoHeaderBytes
+            guard (1...SereinCoreBridge.maxVideoPayload).contains(capacity) else { throw RatchetError.invalidInput }
+            var payload = Data(count: capacity)
+            var length = 0
+            var keyframe: UInt8 = 0
+            let result = frame.withUnsafeBytes { bytes in
+                payload.withUnsafeMutableBytes { out in
+                    serein_core_video_receive_accept(handle, bytes.bindMemory(to: UInt8.self).baseAddress!, frame.count,
+                        &length, &keyframe, out.bindMemory(to: UInt8.self).baseAddress!, capacity)
+                }
+            }
+            if result == 0 {
+                payload.resetBytes(in: 0..<payload.count)
+                return nil
+            }
+            guard result == 1, (1...capacity).contains(length) else {
+                payload.resetBytes(in: 0..<payload.count)
+                throw RatchetError.invalidInput
+            }
+            payload.removeSubrange(length..<capacity)
+            return VideoFrame(keyframe: keyframe == 1, payload: payload)
+        }
+
+        func demand() throws -> Int32 {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            return serein_core_video_receive_demand(handle)
+        }
+
+        func noteDecodeFailure() throws {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            guard serein_core_video_receive_note_failure(handle) == 1 else { throw RatchetError.operationFailed }
+        }
+
+        func close() {
+            lock.lock(); defer { lock.unlock() }
+            if let handle { serein_core_video_receive_free(handle); self.handle = nil }
+        }
+
+        deinit { close() }
+    }
+
     /// Platform codes exchanged with the shared core.
     enum CallPlatform: UInt8 { case unknown = 0, web = 1, android = 2, ios = 3 }
 
@@ -655,7 +749,9 @@ enum SereinCoreBridge {
 
     /// Produce public-track objects using the same Rust framing as Web and Android.
     static func frameCallMediaObjects(_ frame: Data, firstObjectID: UInt64,
-                                      callID: UUID, epoch: UInt64, senderID: UUID) throws -> [CallMediaObject] {
+                                      callID: UUID, epoch: UInt64, senderID: UUID,
+                                      mediaKind: UInt8 = 1) throws -> [CallMediaObject] {
+        guard mediaKind == 1 || mediaKind == 2 else { throw RatchetError.invalidInput }
         let packets = try packetizeCallFrame(frame, firstObjectID: firstObjectID)
         var records = Data()
         for packet in packets {
@@ -672,7 +768,7 @@ enum SereinCoreBridge {
         var result = Data(count: capacity)
         let written = withCallBytePointers([records, call, sender]) { ptr in
             result.withUnsafeMutableBytes { output in
-                serein_core_call_media_objects_encode(ptr[0], records.count, 1, ptr[1], epoch, ptr[2],
+                serein_core_call_media_objects_encode(ptr[0], records.count, mediaKind, ptr[1], epoch, ptr[2],
                     output.bindMemory(to: UInt8.self).baseAddress!, capacity)
             }
         }
@@ -692,15 +788,16 @@ enum SereinCoreBridge {
         return framed
     }
 
-    static func extractCallMediaObject(_ object: Data, callID: UUID, epoch: UInt64, senderID: UUID) throws -> Data {
-        guard (136...946).contains(object.count), epoch > 0 else { throw RatchetError.invalidInput }
+    static func extractCallMediaObject(_ object: Data, callID: UUID, epoch: UInt64, senderID: UUID,
+                                       mediaKind: UInt8 = 1) throws -> Data {
+        guard (136...946).contains(object.count), epoch > 0, mediaKind == 1 || mediaKind == 2 else { throw RatchetError.invalidInput }
         var callUUID = callID.uuid, senderUUID = senderID.uuid
         let call = withUnsafeBytes(of: &callUUID) { Data($0) }
         let sender = withUnsafeBytes(of: &senderUUID) { Data($0) }
         var fragment = Data(count: 900)
         let written = withCallBytePointers([object, call, sender]) { ptr in
             fragment.withUnsafeMutableBytes { output in
-                serein_core_call_media_object_extract(ptr[0], object.count, 1, ptr[1], epoch, ptr[2],
+                serein_core_call_media_object_extract(ptr[0], object.count, mediaKind, ptr[1], epoch, ptr[2],
                     output.bindMemory(to: UInt8.self).baseAddress!, 900)
             }
         }

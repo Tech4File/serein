@@ -59,12 +59,14 @@ test('iOS rings through CallKit so the OS supplies ringtone, vibration, and call
   const ringer = read(`${iosDir}/SereinCallKitRinger.swift`);
   assert.match(ringer, /import CallKit/);
   assert.match(ringer, /CXProviderConfiguration/);
-  assert.match(ringer, /configuration\.supportsVideo = false/);
+  assert.match(ringer, /configuration\.supportsVideo = SereinCallCoordinator\.nativeVideoAvailable/);
   assert.match(ringer, /configuration\.includesCallsInRecents = false/);
   assert.match(ringer, /provider\.setDelegate\(self, queue: \.main\)/);
   assert.match(ringer, /provider\.reportNewIncomingCall\(with: callID, update: update\)/);
   assert.match(ringer, /func provider\(_ provider: CXProvider, perform action: CXAnswerCallAction\)/);
-  assert.match(ringer, /action\.fulfill\(withDateConnected: Date\(\)\)/);
+  assert.match(ringer, /action\.fulfill\(\)/);
+  assert.match(ringer, /func provider\(_ provider: CXProvider, perform action: CXStartCallAction\)/);
+  assert.match(ringer, /func provider\(_ provider: CXProvider, perform action: CXAnswerCallAction\)/);
   assert.match(ringer, /func provider\(_ provider: CXProvider, perform action: CXEndCallAction\)/);
   assert.match(ringer, /provider\.reportCall\(with: callID, endedAt: Date\(\), reason: reason\)/);
   // iOS owns the sound: no bundled ringtone, no synthesised tone, no audio playback here.
@@ -74,11 +76,11 @@ test('iOS rings through CallKit so the OS supplies ringtone, vibration, and call
 test('the iOS coordinator reports invites to CallKit and never invents call state from it', () => {
   const coordinator = read(`${iosDir}/SereinCallCoordinator.swift`);
   const pbxproj = read('apps/ios/SereinChat.xcodeproj/project.pbxproj');
-  assert.match(coordinator, /SereinCallKitRinger\.shared\.reportIncoming\(callID: event\.callID, callerName: peerName,/);
-  assert.match(coordinator, /onAnswer: \{ \[weak self\] in\n\s*Task \{ @MainActor in await self\?\.acceptIncoming\(\) \}/);
-  assert.match(coordinator, /onDecline: \{ \[weak self\] in\n\s*Task \{ @MainActor in await self\?\.declineIncoming\(\) \}/);
+  assert.match(coordinator, /let wakeUpID = SereinWakeUpRouter\.shared\.takeReportedCallID\(for: event\.callID\)[\s\S]{0,240}SereinCallKitRinger\.activeCoordinator = self[\s\S]{0,160}SereinCallKitRinger\.shared\.reportIncoming\(callID: event\.callID, callerName: peerName, hasVideo: videoInvite,\s*\n\s*replacingWakeUpID: wakeUpID,/);
+  assert.match(coordinator, /onAnswer: \{ \[weak self\] in\n\s*Task \{ @MainActor in await self\?\.acceptIncomingFromCallKit\(\) \}/);
+  assert.match(coordinator, /onDecline: \{ \[weak self\] in\n\s*Task \{ @MainActor in\n\s*guard let self else \{ return \}\n\s*if self\.phase == \.ringing \{ await self\.declineIncoming\(\) \}\n\s*else \{ await self\.endCall\(\) \}/);
   assert.match(coordinator, /private func markMediaConnected\(\)[\s\S]*?SereinCallKitRinger\.shared\.markConnected\(\)/);
-  assert.match(coordinator, /private func teardown\(keepStatus: Bool\) \{\n\s*SereinCallKitRinger\.shared\.stop\(reason: \.remoteEnded\)/);
+  assert.match(coordinator, /private func teardown\(keepStatus: Bool\) \{[\s\S]*?SereinCallKitRinger\.shared\.stop\(reason: \.remoteEnded\)/);
   assert.match(pbxproj, /SereinCallKitRinger\.swift in Sources/);
   assert.match(pbxproj, /path = SereinCallKitRinger\.swift/);
 });

@@ -956,6 +956,36 @@ impl CallHub {
         Ok(plan)
     }
 
+    /// Snapshot the invitation in the same critical section as nonce and account
+    /// validation. A concurrent answer/cancel can never produce a claim with just
+    /// a stale call ID. A retry may read the same still-pending invitation; it does
+    /// not acquire the seat, which requires a signed QUIC/MOQT answer.
+    pub fn claim_ring_event(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+        nonce: &[u8; 16],
+    ) -> Result<CallEvent, HubError> {
+        if user_id.is_nil() || device_id.is_nil() || *nonce == [0; 16] {
+            return Err(HubError::InvalidInput);
+        }
+        let now = Instant::now();
+        let mut state = self.state.lock().map_err(|_| HubError::Capacity)?;
+        expire(&mut state, now);
+        let planned = state.delivered_rings.get(&device_id)
+            .filter(|ring| ring.user_id == user_id && &ring.nonce == nonce)
+            .ok_or(HubError::NotFound)?;
+        let call = state.calls.get(&planned.call_id).ok_or(HubError::NotFound)?;
+        let member = call.members.get(&user_id).ok_or(HubError::NotFound)?;
+        if !member.invited || !member.allowed_devices.contains(&device_id)
+            || member.invite_expires.is_none_or(|deadline| now >= deadline)
+            || member.ring_nonce.as_ref() != Some(nonce)
+        {
+            return Err(HubError::NotFound);
+        }
+        Ok(make_event(call, EventKind::Invite))
+    }
+
     /// Exchange the opaque nonce from a push payload for the call that is ringing.
     ///
     /// This is the only thing a push can do. The device must already be authenticated as
@@ -1633,14 +1663,15 @@ impl CallHub {
             call.media_replay.clear();
             call.media_rates.clear();
             call.keyframe_rates.clear();
-            let should_end = user_id == call.caller_user_id
-                || (!call.members.values().any(|member| member.invited)
-                    && call
-                        .members
-                        .values()
-                        .filter(|member| member.joined_device.is_some())
-                        .count()
-                        <= 1);
+            // The original caller is an ordinary member on leave. A third party may
+            // still keep talking after the caller departs; an explicit end is separate.
+            let should_end = !call.members.values().any(|member| member.invited)
+                && call
+                    .members
+                    .values()
+                    .filter(|member| member.joined_device.is_some())
+                    .count()
+                    <= 1;
             (
                 make_event(
                     call,
@@ -1839,7 +1870,7 @@ impl CallHub {
         }
         let direction = (route.sender_device_id, route.recipient_device_id);
         match &setup_body {
-            CallSetupBody::PublicShares { .. } => {
+            CallSetupBody::PublicShares { .. } | CallSetupBody::VideoPublicShares { .. } => {
                 if call.setup_key_shares.contains(&direction) {
                     return Err(HubError::InvalidState);
                 }
@@ -1902,7 +1933,7 @@ impl CallHub {
         call.replayed_controls.insert(replay_key);
         call.accepted_control_nonces.insert(nonce_key);
         match setup_body {
-            CallSetupBody::PublicShares { .. } => {
+            CallSetupBody::PublicShares { .. } | CallSetupBody::VideoPublicShares { .. } => {
                 call.setup_key_shares.insert(direction);
             }
             CallSetupBody::TranscriptSignature {
@@ -3144,7 +3175,6 @@ fn expire(state: &mut State, now: Instant) {
             let Some(call) = state.calls.get_mut(&call_id) else {
                 break;
             };
-            let caller_left = call.caller_user_id == user_id;
             let Some(member) = call.members.remove(&user_id) else {
                 continue;
             };
@@ -3158,9 +3188,9 @@ fn expire(state: &mut State, now: Instant) {
                 .values()
                 .filter(|member| member.joined_device.is_some())
                 .count();
-            // Losing the caller or the last joined member ends the room; losing
-            // one member of a group only removes that member.
-            let should_end = caller_left || joined_left == 0;
+            // As with explicit departure, keep a viable room regardless of who left.
+            let should_end = joined_left == 0
+                || (joined_left == 1 && !call.members.values().any(|member| member.invited));
             let mut devices = member.allowed_devices.iter().copied().collect::<HashSet<_>>();
             devices.extend(
                 call.members
@@ -5855,6 +5885,31 @@ mod tests {
     }
 
     #[test]
+    fn the_original_caller_leaving_removes_only_that_member() {
+        let hub = CallHub::default();
+        let alice_device = id(11);
+        let bob_device = id(22);
+        let kub_device = id(33);
+        let call_id = hub
+            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .unwrap();
+        accept_and_setup(&hub, call_id, id(2), bob_device);
+        hub.invite_to_active_call(call_id, id(1), alice_device, id(3), vec![kub_device])
+            .unwrap();
+        accept_and_setup(&hub, call_id, id(3), kub_device);
+        let epoch_with_three = hub.call_epoch(call_id).unwrap();
+
+        hub.leave(call_id, id(1), alice_device).unwrap();
+        assert_eq!(hub.active_calls().unwrap(), 1, "the other two keep talking after the original caller leaves");
+        assert!(hub.call_epoch(call_id).unwrap() > epoch_with_three);
+        let remaining = hub.poll(bob_device).unwrap();
+        assert!(remaining.iter().any(|event| event.kind == EventKind::ParticipantLeft));
+        assert!(!remaining.iter().any(|event| event.kind == EventKind::Ended || event.kind == EventKind::Expired));
+        let kub = hub.poll(kub_device).unwrap();
+        assert!(kub.iter().any(|event| event.kind == EventKind::ParticipantLeft));
+    }
+
+    #[test]
     fn a_late_joiner_leaving_removes_only_that_member() {
         let hub = CallHub::default();
         let alice_device = id(11);
@@ -5941,7 +5996,28 @@ mod tests {
     }
 
     #[test]
-    fn losing_the_caller_to_the_reconnect_grace_ends_the_room() {
+    fn losing_the_caller_to_the_reconnect_grace_keeps_a_group_room_alive() {
+        let hub = CallHub::with_rejoin_grace(8, Duration::from_millis(20));
+        let alice_device = id(11);
+        let bob_device = id(22);
+        let kub_device = id(33);
+        let call_id = hub
+            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .unwrap();
+        accept_and_setup(&hub, call_id, id(2), bob_device);
+        hub.invite_to_active_call(call_id, id(1), alice_device, id(3), vec![kub_device])
+            .unwrap();
+        accept_and_setup(&hub, call_id, id(3), kub_device);
+        hub.note_device_disconnected(call_id, id(1), alice_device).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(hub.active_calls().unwrap(), 1, "a group continues without the original caller");
+        let remaining = hub.poll(bob_device).unwrap();
+        assert!(remaining.iter().any(|event| event.kind == EventKind::ParticipantLeft));
+        assert!(!remaining.iter().any(|event| event.kind == EventKind::Ended));
+    }
+
+    #[test]
+    fn losing_the_caller_to_the_reconnect_grace_ends_a_two_person_room() {
         let hub = CallHub::with_rejoin_grace(8, Duration::from_millis(20));
         let alice_device = id(11);
         let bob_device = id(22);

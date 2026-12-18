@@ -71,6 +71,22 @@ test('reconnect resume, rejoin proof, and audio profile are exported and bound e
   assert.match(swiftBridge, /static func callAudioProfile\(localPlatform: UInt8, peerPlatform: UInt8\) -> UInt16/);
 });
 
+test('packed profile selection, video gating, and media-kind framing are exposed by all bindings', () => {
+  assert.match(webBridge, /async callMediaProfiles\(/);
+  assert.match(webBridge, /\[1, 2\]\.includes\(profile\)/);
+  assert.match(webBridge, /mediaKind, callId: metadata\.callId/);
+  assert.match(jni, /serein_core_call_media_profiles\(/);
+  assert.match(jni, /Java_io_serein_chat_SereinCoreNative_nativeEncodeVideoFrame/);
+  assert.match(jni, /Java_io_serein_chat_SereinCoreNative_nativeNewVideoReceiver/);
+  assert.match(jni, /jbyteArray frame_array, jlong first_id, jint media_kind/);
+  assert.match(androidNative, /final class VideoReceiver implements AutoCloseable/);
+  assert.match(androidNative, /mediaKind, callUuidBytes\(call\), epoch/);
+  assert.match(swiftBridge, /static func callMediaProfiles\(/);
+  assert.match(swiftBridge, /final class VideoReceiver/);
+  assert.match(swiftBridge, /mediaKind: UInt8 = 1/);
+  assert.match(swiftBridge, /serein_core_call_media_objects_encode\(ptr\[0\], records\.count, mediaKind/);
+});
+
 test('the audio profile rule is owned by the core and only wrapped by clients', () => {
   const androidProfile = read('apps/android/app/src/main/java/io/serein/chat/SereinCallAudioProfile.java');
   const iosEngine = read('apps/ios/SereinChat/SereinChatEngine.swift');
@@ -86,12 +102,12 @@ test('the audio profile rule is owned by the core and only wrapped by clients', 
   // iOS delegates per peer and folds with max().
   assert.match(iosEngine, /var profile = SereinCoreBridge\.callAudioProfile\(localPlatform: local, peerPlatform: local\)/);
   assert.match(iosEngine, /profile = max\(profile, SereinCoreBridge\.callAudioProfile\(localPlatform: local, peerPlatform: platformCode\(peer\)\)\)/);
-  // Web asks the WASM bundle first and keeps the documented rule as a fallback.
-  assert.match(webApp, /async function resolveCallAudioProfile\(contact\)/);
-  assert.match(webApp, /let profile=await core\.callAudioProfile\(\{localPlatform:local,peerPlatform:local\}\)/);
-  assert.match(webApp, /return callAudioProfileFor\(contact\);/);
+  // The active Web call uses the shared selector for the pinned device, not a contact-wide aggregate.
+  assert.match(webApp, /await window\.SereinCore\.callMediaProfiles\(\{\s*localPlatform,\s*peerPlatform,/);
+  assert.match(webApp, /mediaProfile:\s*profiles\.packed,\s*localVideoCapabilities:\s*vp8,\s*localPlatform,\s*peerPlatform/);
+  assert.match(webApp, /const audioProfile\s*=\s*callHandshakeCoordinator\.audioProfile;/);
   assert.match(webProfile, /global\.SereinCallProfile = Object\.freeze/);
-  // The fallback rule in JS still matches the core rule for every platform pair.
+  // The display/helper rule in JS still matches the core rule for every platform pair.
   const { negotiateAudioProfile } = (() => {
     const vm = require('node:vm');
     const context = vm.createContext({ console });

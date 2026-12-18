@@ -9,8 +9,8 @@
 //!   violated the transport contract, and the connection must be closed instead
 //!   of quietly accumulating state.
 //! * **Outbound** — `peer_limit` is what the *peer* allowed us, learned from its
-//!   `initial_max_data` and raised only by `MAX_DATA` frames. `MAX_DATA` may
-//!   never shrink (§4.1), so a regression is itself a protocol violation.
+//!   `initial_max_data` and raised only by `MAX_DATA` frames. Smaller reordered
+//!   `MAX_DATA` frames are ignored (§4.1).
 //!
 //! Counters saturate instead of overflowing, and every quota check happens
 //! before the bytes are handed to the caller, so a hostile peer cannot use
@@ -121,12 +121,8 @@ impl FlowControl {
         self.peer_limit.saturating_sub(self.sent)
     }
 
-    /// Read the peer's `initial_max_data` and apply every `MAX_DATA` frame.
-    ///
-    /// `MAX_DATA` is a monotonic counter, not an event: a retransmitted frame, a duplicate,
-    /// or a re-sent increase is absorbed, and the send budget is the highest value the peer
-    /// has ever advertised. Only a value below that highest mark is a protocol violation,
-    /// because a peer may never withdraw credit it has already granted.
+    /// Initialize the peer's transport-parameter credit. Use `on_max_data`
+    /// for subsequent frames, which can arrive in any order.
     pub fn set_peer_limit(&mut self, limit: u64) -> Result<(), FlowControlError> {
         if self.peer_limit_known && limit < self.peer_limit_advertised {
             return Err(FlowControlError::PeerLimitRegressed {
@@ -140,6 +136,13 @@ impl FlowControl {
         self.peer_limit = self.peer_limit.max(limit);
         self.peer_limit_known = true;
         Ok(())
+    }
+
+    /// Apply a MAX_DATA frame: reordered smaller values are harmless (RFC 9000 §4.1).
+    pub fn on_max_data(&mut self, limit: u64) {
+        self.peer_limit = self.peer_limit.max(limit);
+        self.peer_limit_advertised = self.peer_limit_advertised.max(limit);
+        self.peer_limit_known = true;
     }
 
     /// Grow the receive window by one window's worth and return the new limit.
@@ -212,6 +215,16 @@ mod tests {
         assert_eq!(flow.received(), 1_000);
         // Saturating arithmetic cannot wrap a hostile byte count into a pass.
         assert!(flow.on_received(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn reordered_max_data_never_reduces_credit() {
+        let mut flow = FlowControl::new(100);
+        flow.set_peer_limit(100).unwrap();
+        flow.on_max_data(200);
+        flow.on_max_data(150);
+        assert_eq!(flow.peer_limit(), 200);
+        assert!(flow.try_send(200).is_ok());
     }
 
     #[test]

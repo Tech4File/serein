@@ -25,8 +25,11 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
     private final UUID localDeviceId;
     private final UUID peerDeviceId;
     private final long membershipEpoch;
-    private final int mediaMode;
-    private final int mediaProfile;
+    private int videoProfile;
+    private int mediaProfile;
+    private final int localVideoCapabilities;
+    private final int localPlatform;
+    private final int peerPlatform;
     private final boolean initiator;
     private final PrivateKey localSigningPrivateKey;
     private final byte[] localSigningPublicSec1;
@@ -51,12 +54,23 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
             long membershipEpoch, int mediaMode, int mediaProfile, boolean initiator,
             byte[] relayNonce, byte[] localSigningPublicSec1,
             PrivateKey localSigningPrivateKey, byte[] peerSigningPublicSec1) {
+        this(callId, localDeviceId, peerDeviceId, membershipEpoch, mediaMode, mediaProfile, initiator,
+                relayNonce, localSigningPublicSec1, localSigningPrivateKey, peerSigningPublicSec1, 0, 0, 0);
+    }
+
+    SereinCallHandshakeCoordinator(UUID callId, UUID localDeviceId, UUID peerDeviceId,
+            long membershipEpoch, int mediaMode, int mediaProfile, boolean initiator,
+            byte[] relayNonce, byte[] localSigningPublicSec1,
+            PrivateKey localSigningPrivateKey, byte[] peerSigningPublicSec1,
+            int localPlatform, int peerPlatform, int localVideoCapabilities) {
         if (callId == null || localDeviceId == null || peerDeviceId == null || localDeviceId.equals(peerDeviceId)
                 || membershipEpoch <= 0 || (mediaMode != 1 && mediaMode != 2)
                 || mediaProfile <= 0 || mediaProfile > 65535
                 || relayNonce == null || relayNonce.length != 32 || allZero(relayNonce)
                 || localSigningPublicSec1 == null || localSigningPublicSec1.length != 65
                 || peerSigningPublicSec1 == null || peerSigningPublicSec1.length != 65
+                || localPlatform < 0 || localPlatform > 3 || peerPlatform < 0 || peerPlatform > 3
+                || localVideoCapabilities < 0 || localVideoCapabilities > 3 || (mediaMode == 1 && localVideoCapabilities != 0)
                 || Arrays.equals(localSigningPublicSec1, peerSigningPublicSec1) || localSigningPrivateKey == null) {
             throw new IllegalArgumentException("Call handshake identity, mode, epoch, or nonce is invalid.");
         }
@@ -64,8 +78,13 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         this.localDeviceId = localDeviceId;
         this.peerDeviceId = peerDeviceId;
         this.membershipEpoch = membershipEpoch;
-        this.mediaMode = mediaMode;
+        this.videoProfile = SereinCoreNative.callMediaVideoProfile(mediaProfile);
+        if (SereinCoreNative.callMediaAudioProfile(mediaProfile) == 0 || (mediaMode == 1 && videoProfile != 0))
+            throw new IllegalArgumentException("Call media profile is not canonical for this mode.");
         this.mediaProfile = mediaProfile;
+        this.localPlatform = localPlatform;
+        this.peerPlatform = peerPlatform;
+        this.localVideoCapabilities = localVideoCapabilities;
         this.initiator = initiator;
         this.relayNonce = relayNonce.clone();
         this.localSigningPublicSec1 = localSigningPublicSec1.clone();
@@ -83,7 +102,8 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         ephemeral = SereinCoreNative.createCallEphemeralKeys();
         localLayer1 = ephemeral.layer1Public();
         localLayer2 = ephemeral.layer2Public();
-        byte[] shares = concat(localLayer1, localLayer2);
+        byte[] shares = localVideoCapabilities == 0 ? concat(localLayer1, localLayer2)
+                : concat(concat(localLayer1, localLayer2), new byte[] { (byte) localVideoCapabilities });
         byte[] body = null;
         try { body = SereinCoreNative.encodeCallSetupBody(KEY_SHARE, 1, shares); return signControl(KEY_SHARE, body); }
         finally { Arrays.fill(shares, (byte) 0); if (body != null) Arrays.fill(body, (byte) 0); }
@@ -100,9 +120,17 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
             throw new SecurityException("Authenticated setup event does not match this call endpoint.");
         }
         if (control.kind == KEY_SHARE && control.phase == 1) {
-            if (peerLayer1 != null || control.payload.length != 64) throw new SecurityException("Duplicate or malformed peer public shares.");
+            if (peerLayer1 != null || (control.payload.length != 64 && control.payload.length != 65))
+                throw new SecurityException("Duplicate or malformed peer public shares.");
             peerLayer1 = Arrays.copyOfRange(control.payload, 0, 32);
             peerLayer2 = Arrays.copyOfRange(control.payload, 32, 64);
+            int peerVideoCapabilities = control.payload.length == 65 ? control.payload[64] & 255 : 0;
+            int negotiated = SereinCoreNative.callMediaProfiles(localPlatform, peerPlatform,
+                    localVideoCapabilities, peerVideoCapabilities);
+            // Both endpoints derive the same audio-only profile when the video masks
+            // have no intersection; no video session can then be created.
+            mediaProfile = negotiated;
+            videoProfile = SereinCoreNative.callMediaVideoProfile(negotiated);
             ensureTranscript();
             byte[] outbound = null;
             if (!localSignatureSent) {
@@ -178,6 +206,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         return handle;
     }
 
+    synchronized int videoProfile() { return isReady() ? videoProfile : 0; }
     synchronized boolean isReady() { return !closed && ready; }
     synchronized long membershipEpoch() { return membershipEpoch; }
 
@@ -200,7 +229,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
     }
 
     private void createMediaSessions() {
-        int[] kinds = mediaMode == 1 ? new int[] { 1 } : new int[] { 1, 2 };
+        int[] kinds = videoProfile == 0 ? new int[] { 1 } : new int[] { 1, 2 };
         UUID initiatorId = initiator ? localDeviceId : peerDeviceId;
         UUID responderId = initiator ? peerDeviceId : localDeviceId;
         byte[] initiatorBytes = uuidBytes(initiatorId), responderBytes = uuidBytes(responderId);

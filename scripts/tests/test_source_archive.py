@@ -13,6 +13,8 @@ import sys
 if str(Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from unittest.mock import patch
+
 from scripts.create_source_archive import (ROOT, check, included, newest_source, path_mtime, source_digest,
                                            stamp, stamp_line, tree_digest, verify, write_stamp_file)
 
@@ -36,6 +38,16 @@ class SourceArchiveSafetyTests(unittest.TestCase):
             self.assertFalse(included(build_file, ROOT / "serein-source.zip"))
             outside = Path(tempfile.gettempdir()) / "not-in-source-archive.txt"
             self.assertFalse(included(outside, ROOT / "serein-source.zip"))
+
+    def test_excludes_existing_private_notes_without_excluding_public_docs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            with patch("scripts.create_source_archive.ROOT", base):
+                for relative in ("plans/design.md", "docs/notes.txt", "AUDIT-call-system.md", "callsystem.txt", "README.md"):
+                    path = base / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("fixture", encoding="utf-8")
+                    self.assertEqual(included(path, base / "source.zip"), relative == "README.md", relative)
 
     def test_includes_generated_wasm_runtime_when_present(self):
         wasm = ROOT / "frontend/web/serein_core.wasm"

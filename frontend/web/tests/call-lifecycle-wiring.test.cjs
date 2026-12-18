@@ -9,19 +9,19 @@ const iosDir = 'apps/ios/SereinChat';
 
 test('the Web call flow is gated by the shared core call lifecycle', () => {
   const app = read('frontend/web/app.js');
-  assert.match(app, /let callLifecycle=null;/);
-  assert.match(app, /async function ensureCallLifecycle\(callId\)[\s\S]*?window\.SereinCore\.createCallLifecycle\(\{callId:callBytes,localDeviceId:localBytes\}\)/);
+  assert.match(app, /let callLifecycle\s*=\s*null;/);
+  assert.match(app, /async function ensureCallLifecycle\(callId\)[\s\S]*?window\.SereinCore\.createCallLifecycle\(\{\s*callId:\s*callBytes,\s*localDeviceId:\s*localBytes\s*\}\)/);
   // call bytes are zeroed after the core copies them
-  assert.match(app, /finally\{callBytes\.fill\(0\);localBytes\.fill\(0\);\}/);
+  assert.match(app, /finally\s*\{\s*callBytes\.fill\(0\);\s*localBytes\.fill\(0\);\s*\}/);
   // every setup gate is claimed only from verified evidence
-  assert.match(app, /callLifecycleGate\(lifecycle=>lifecycle\.inviteDelivered\(callPeerDeviceId\(activeCallState\)\)\)/);
-  assert.match(app, /callLifecycleGate\(lifecycle=>\{ if\(activeCallState\?\.isCaller&&lifecycle\.phase==='ringing'\)lifecycle\.answerWon\(winner\); \}\);/);
-  assert.match(app, /callLifecycleGate\(lifecycle=>lifecycle\.peerIdentityVerified\(\)\)/);
-  assert.match(app, /callLifecycleGate\(lifecycle=>lifecycle\.verifyMembershipEpoch\(epoch,epoch\)\)/);
-  assert.match(app, /callLifecycleGate\(lifecycle=>lifecycle\.confirmLayer1\(\)\)/);
-  assert.match(app, /callLifecycleGate\(lifecycle=>lifecycle\.confirmLayer2\(\)\)/);
+  assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.inviteDelivered\(callPeerDeviceId\(activeCallState\)\)\)/);
+  assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*\{\s*if\s*\(activeCallState\?\.isCaller\s*&&\s*lifecycle\.phase\s*===\s*'ringing'\)\s*lifecycle\.answerWon\(winner\);\s*\}\);/);
+  assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.peerIdentityVerified\(\)\)/);
+  assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.verifyMembershipEpoch\(epoch,\s*epoch\)\)/);
+  assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.confirmLayer1\(\)\)/);
+  assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.confirmLayer2\(\)\)/);
   // Connected requires mediaReady() AND the core reporting phase === 'connected'
-  assert.match(app, /function markWebCallConnected\(\)[\s\S]*?lifecycle\.resumeConnected\(\)[\s\S]*?lifecycle\.mediaReady\(\)[\s\S]*?if\(callLifecycle\.phase!=='connected'\)\{/);
+  assert.match(app, /function markWebCallConnected\(\)[\s\S]*?lifecycle\.resumeConnected\(\)[\s\S]*?lifecycle\.mediaReady\(\)[\s\S]*?if\s*\(callLifecycle\.phase\s*!==\s*'connected'\)\s*\{/);
   assert.match(app, /setActiveCallStatus\('CONNECTED · ENCRYPTED AUDIO BOTH WAYS'/);
   // every teardown path ends and frees the lifecycle
   assert.match(app, /function releaseCallLifecycle\(reason\)[\s\S]*?lifecycle\.end\(reason\)[\s\S]*?lifecycle\.close\(\)/);
@@ -38,13 +38,13 @@ test('the Web call UI shows a live duration and real mute, with the OS owning sp
   assert.match(html, /id="callPreviewMute"[^>]*aria-pressed="false"[^>]*disabled/);
   assert.match(html, /id="callPreviewSpeaker"[^>]*aria-disabled="true"/);
   assert.match(app, /function formatCallDuration\(ms\)/);
-  assert.match(app, /const elapsed=callLifecycle\?\.connectedElapsedMs;/);
-  assert.match(app, /callDurationTimer=setInterval\(paint,1000\)/);
+  assert.match(app, /const elapsed\s*=\s*callLifecycle\?\.connectedElapsedMs;/);
+  assert.match(app, /callDurationTimer\s*=\s*setInterval\(paint,\s*1000\)/);
   assert.match(app, /function stopCallDuration\(\)/);
-  assert.match(app, /async function toggleCallMute\(\)[\s\S]*?callMuted=callAudioSession\.setMuted\(!callMuted\);[\s\S]*?refreshWebCallControls\(\);/);
-  assert.match(app, /\$\('callPreviewMute'\)\.addEventListener\('click',\(\)=>\{void toggleCallMute\(\);\}\);/);
+  assert.match(app, /async function toggleCallMute\(\)[\s\S]*?callMuted\s*=\s*callAudioSession\.setMuted\(!callMuted\);[\s\S]*?refreshWebCallControls\(\);/);
+  assert.match(app, /\$\('callPreviewMute'\)\.addEventListener\('click',\s*\(\)\s*=>\s*\{\s*void toggleCallMute\(\);\s*\}\);/);
   // The browser cannot pick a call output device; the control says so.
-  assert.match(app, /speaker\.title='A browser cannot route call audio to a specific output device; use the operating system volume\/output picker\.'/);
+  assert.match(app, /speaker\.title\s*=\s*'A browser cannot route call audio to a specific output device; use the operating system volume\/output picker\.'/);
   // No fake "connected" copy is left in the surface.
   assert.doesNotMatch(html, /opt-in test path/);
 });
@@ -66,14 +66,14 @@ test('all three clients bound transport loss with the shared reconnect handling'
   const androidWindow = read(`${androidDir}/SereinCallReconnectWindow.java`);
   // Web: a connected call keeps its confirmed endpoint handshake so both sides can
   // prove the call keys, then the shared reconnect driver must resume it.
-  assert.match(app, /const canResume=!!activeCallState&&callLifecycle\?\.phase==='connected'&&!!callHandshakeCoordinator\?\.mediaReady;/);
-  assert.match(app, /try\{callLifecycle\.beginReconnect\(\);\}catch\{\}/);
+  assert.match(app, /const canResume\s*=\s*!!activeCallState\s*&&\s*callLifecycle\?\.phase\s*===\s*'connected'\s*&&\s*!!callHandshakeCoordinator\?\.mediaReady;/);
+  assert.match(app, /try\s*\{\s*callLifecycle\.beginReconnect\(\);\s*\}\s*catch\s*\{\s*\}/);
   assert.match(app, /setActiveCallStatus\('RECONNECTING · MEDIA PAUSED'/);
-  assert.match(app, /\},20000\);/);
+  assert.match(app, /\},\s*20000\);/);
   assert.match(app, /void attemptCallResume\(\);/);
-  assert.match(app, /sendProof:body=>control\.send\('rejoin_proof',\{callId:call\.callId,membershipEpoch:call\.membershipEpoch\|\|1,recipientDeviceId:callPeerDeviceId\(call\),body\}\)/);
-  assert.match(app, /onVerified:async\(\)=>\{[\s\S]*?await restartCallAudioAfterReconnect\(call\)/);
-  assert.match(app, /if\(message\?\.kind==='rejoin_proof'\)/);
+  assert.match(app, /sendProof:\s*body\s*=>\s*control\.sendRejoinProof\(\{\s*callId:\s*call\.callId,\s*membershipEpoch:\s*call\.membershipEpoch\s*\|\|\s*1,\s*recipientDeviceId:\s*callPeerDeviceId\(call\),\s*body\s*\}\)/);
+  assert.match(app, /onVerified:\s*async\s*\(\)\s*=>\s*\{[\s\S]*?await restartCallAudioAfterReconnect\(call\)/);
+  assert.match(app, /if\s*\(message\?\.kind\s*===\s*'rejoin_proof'\)/);
   assert.match(app, /endFailedCallReconnect\(\);/);
   assert.match(app, /releaseCallLifecycle\('reconnect_expired'\)/);
   // iOS: the deadline starts at the loss and the session is rebuilt in phases.
@@ -128,11 +128,11 @@ test('both sides of a call resolve the peer device, not their own', () => {
   // the request to itself and the call can never resume.
   assert.match(
     app,
-    /function callPeerDeviceId\(call\)\{[\s\S]*?if\(call\.isCaller\)return call\.recipientDeviceId\|\|null;[\s\S]*?return call\.callerDeviceId\|\|null;[\s\S]*?\}/
+    /function callPeerDeviceId\(call\)\s*\{[\s\S]*?if\s*\(call\.isCaller\)\s*return call\.recipientDeviceId\s*\|\|\s*null;[\s\S]*?return call\.callerDeviceId\s*\|\|\s*null;[\s\S]*?\}/
   );
   // The callee learns the caller's device from the signed invitation and keeps it.
-  assert.match(app, /if\(call\.isCaller\)call\.recipientDeviceId=peerDeviceId;else call\.callerDeviceId=peerDeviceId;/);
-  assert.match(app, /callerDeviceId:invite\.caller_device_id,isCaller:false/);
+  assert.match(app, /if\s*\(call\.isCaller\)\s*call\.recipientDeviceId\s*=\s*peerDeviceId;\s*else call\.callerDeviceId\s*=\s*peerDeviceId;/);
+  assert.match(app, /callerDeviceId:\s*invite\.caller_device_id,\s*isCaller:\s*false/);
   // No outbound pairwise control may bypass the accessor.
   const offenders = app
     .split('\n')

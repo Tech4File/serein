@@ -20,17 +20,17 @@ const tokens = read('design/tokens.json');
 const generatedTokens = read('frontend/web/tokens.css');
 
 test('the stage derives its phase from call state instead of being told what to say', () => {
-  const fn = app.match(/function callStagePhase\(\)\{([\s\S]*?)\n  \}/);
+  const fn = app.match(/function callStagePhase\(\)\s*\{([\s\S]*?)\n  \}/);
   assert.ok(fn, 'callStagePhase exists');
   const body = fn[1];
   // Connected only from the shared lifecycle, never from a label.
-  assert.match(body, /callLifecycle\?\.phase==='connected'\)return 'connected'/);
+  assert.match(body, /callLifecycle\?\.phase\s*===\s*'connected'\)\s*return 'connected'/);
   assert.match(body, /RINGING/);
   assert.match(body, /CALLING/);
   // A finished call must not render as live.
   assert.match(body, /ended/);
   // The phase is written onto the shell so CSS can style each state.
-  assert.match(app, /shell\.dataset\.callPhase=phase/);
+  assert.match(app, /shell\.dataset\.callPhase\s*=\s*phase/);
 });
 
 test('the stage is a dark call screen with a docked control row, not a preview card', () => {
@@ -82,13 +82,13 @@ test('both themes come from the shared token file, never from the stylesheet', (
 
 test('back minimises into a working bar instead of ending the call', () => {
   // Escape on a live call cancels the close and minimises.
-  assert.match(app, /addEventListener\('cancel',event=>\{if\(activeCallState&&callPreviewState\?\.callId===activeCallState\.callId\)\{event\.preventDefault\(\);minimizeCallReadiness\(\);\}\}\)/);
+  assert.match(app, /\$\('callReadinessDialog'\)\.addEventListener\('cancel',\s*event\s*=>\s*\{\s*if\s*\(activeCallState\s*&&\s*callPreviewState\?\.callId\s*===\s*activeCallState\.callId\)\s*\{\s*event\.preventDefault\(\);\s*minimizeCallReadiness\(\);/);
   // Closing the dialog any other way while a call runs also minimises.
-  assert.match(app, /if\(callPreviewState&&!callPreviewState\.minimized\)\{if\(activeCallState&&callPreviewState\.callId===activeCallState\.callId\)\{callPreviewState\.minimized=true;renderCallPreviewMinibar\(\);\}/);
+  assert.match(app, /if\s*\(callPreviewState\s*&&\s*!callPreviewState\.minimized\)\s*\{\s*if\s*\(activeCallState\s*&&\s*callPreviewState\.callId\s*===\s*activeCallState\.callId\)\s*\{\s*callPreviewState\.minimized\s*=\s*true;\s*renderCallPreviewMinibar\(\);/);
   // The bar names the call, keeps the clock, and returns to it.
   assert.match(html, /id="callPreviewMinibar"|id="callPreviewMinimized"/);
   assert.match(html, /id="callPreviewResume" class="call-preview-minibar-return"/);
-  assert.match(app, /'Tap to return to call':'Call in progress'/);
+  assert.match(app, /'Tap to return to call'\s*:\s*'Call in progress'/);
   assert.match(css, /\.call-preview-minibar-return\{[\s\S]*?background:none;color:var\(--call-bartext\)/);
 });
 
@@ -106,23 +106,23 @@ test('the incoming surface offers one clear answer and one clear decline', () =>
 });
 
 test('the surface never claims video it cannot carry', () => {
-  assert.match(html, /Video calling is not implemented in this build/);
+  assert.match(html, /Web-to-native H\.264 is not available/);
   assert.match(html, /id="callPreviewCamera"[^>]*disabled[^>]*aria-label="Camera, unavailable in this build"/);
-  // The "video" pill exists only as the honest audio-only request path.
-  assert.match(html, /id="callPreviewVideo"[^>]*disabled[^>]*title="Video media is not implemented in this build/);
+  // Static markup starts disabled; functional video is gated by the live capability probe.
+  assert.match(html, /id="callPreviewVideo"[^>]*\bdisabled\b/);
 });
 
 test('a declined call holds the screen for a readable window, within the agreed bounds', () => {
   // The rule the user set: 5 s at the very least, 8 s preferred, never past 40 s.
-  assert.match(app, /const CALL_TERMINAL_MIN_MS=5000;/);
-  assert.match(app, /const CALL_TERMINAL_DEFAULT_MS=8000;/);
-  assert.match(app, /const CALL_TERMINAL_MAX_MS=40000;/);
-  const fn = app.match(/function callTerminalHoldMs\(severity\)\{([\s\S]*?)\n  \}/);
+  assert.match(app, /const CALL_TERMINAL_MIN_MS\s*=\s*5000;/);
+  assert.match(app, /const CALL_TERMINAL_DEFAULT_MS\s*=\s*8000;/);
+  assert.match(app, /const CALL_TERMINAL_MAX_MS\s*=\s*40000;/);
+  const fn = app.match(/function callTerminalHoldMs\(severity\)\s*\{([\s\S]*?)\n  \}/);
   assert.ok(fn, 'the hold window is computed in one place');
   // The clamp is what makes the bounds real, not a comment.
-  assert.match(fn[1], /Math\.min\(CALL_TERMINAL_MAX_MS,Math\.max\(CALL_TERMINAL_MIN_MS,base\)\)/);
+  assert.match(fn[1], /Math\.min\(CALL_TERMINAL_MAX_MS,\s*Math\.max\(CALL_TERMINAL_MIN_MS,\s*base\)\)/);
   // The timer is cleared when the terminal is dismissed, so a stale close cannot fire later.
-  assert.match(app, /function hideCallTerminal\(\)\{\n    if\(terminalCloseTimer\)\{clearTimeout\(terminalCloseTimer\);terminalCloseTimer=0;\}/);
+  assert.match(app, /function hideCallTerminal\(\)\s*\{\s*if\s*\(terminalCloseTimer\)\s*\{\s*clearTimeout\(terminalCloseTimer\);\s*terminalCloseTimer\s*=\s*0;\s*\}/);
   // A decline is what the caller sees, worded as a decline.
-  assert.match(app, /await finishActiveCall\('CALL DECLINED','The invited account declined.'\)/);
+  assert.match(app, /await finishActiveCall\('CALL DECLINED',\s*'The invited account declined.'\)/);
 });

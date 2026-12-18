@@ -56,7 +56,7 @@ test('unrelated call preflight demos are retired and Android audio capture stays
   assert.doesNotMatch(android, /REQUEST_CALL_AUDIO_PERMISSION\s*=\s*8141/);
   assert.match(ios, /INFOPLIST_KEY_NSCameraUsageDescription/);
   assert.match(ios, /INFOPLIST_KEY_NSMicrophoneUsageDescription/);
-  assert.match(ios, /INFOPLIST_KEY_UIBackgroundModes = audio/);
+  assert.match(ios, /INFOPLIST_KEY_UIBackgroundModes = "audio voip"/);
   assert.doesNotMatch(read('frontend/web/security.js'), /call-permissions|permission_preflight/);
   const securityPage = read('frontend/web/security.html');
   assert.doesNotMatch(securityPage, /Not implemented\. The apps do not request camera or microphone/);

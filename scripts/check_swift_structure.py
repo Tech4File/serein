@@ -49,7 +49,8 @@ TYPE_OR_EXT_BLOCK = re.compile(
 MEMBER = re.compile(
     r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*"
     r"(?:(?:public|internal|private|fileprivate|open|final|static|class|override|mutating|"
-    r"nonisolated|@discardableResult|@objc)\s+)*"
+    r"nonisolated(?:\(unsafe\))?|weak|unowned(?:\((?:safe|unsafe)\))?|lazy|"
+    r"@discardableResult|@objc)\s+)*"
     r"(?:func|var|let|subscript)\s+([A-Za-z_][A-Za-z0-9_]*)",
     re.MULTILINE,
 )

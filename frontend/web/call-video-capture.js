@@ -186,7 +186,12 @@
         throw new Error(`This browser cannot capture video: ${support.reason}.`);
       if (!stream) {
         try {
-          stream = await mediaDevices.getUserMedia(CAMERA_CONSTRAINTS);
+          const opened = await mediaDevices.getUserMedia(CAMERA_CONSTRAINTS);
+          if (closed) {
+            for (const item of opened.getTracks()) item.stop();
+            ensureOpen();
+          }
+          stream = opened;
         } catch (error) {
           // Never report a refused or absent camera as a working one.
           onStatus('CAMERA UNAVAILABLE · VIDEO OFF', error?.message || 'Camera permission was not granted.');
@@ -225,6 +230,7 @@
           }
           return;
         }
+        if (closed) { closeFrame(result.value); return; }
         if (result.done) {
           if (!closed) { stats.trackEnded = true; onEnded(); }
           return;
@@ -257,6 +263,12 @@
       }
     }
 
+    function setEnabled(enabled) {
+      if (closed || !track || track.readyState === 'ended') return false;
+      track.enabled = !!enabled;
+      return true;
+    }
+
     function closeFrame(frame) {
       try { frame?.close?.(); } catch { /* already closed */ }
     }
@@ -283,7 +295,7 @@
       });
     }
 
-    return Object.freeze({ start, stop, stats: snapshot });
+    return Object.freeze({ start, stop, stats: snapshot, setEnabled });
   }
 
   global.SereinVideoCapture = Object.freeze({

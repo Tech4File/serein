@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { appFunction, assertOrdered } = require('./helpers/formatted-source.cjs');
 const root = path.resolve(__dirname, '../../..');
 const read = (name) => fs.readFileSync(path.join(root, name), 'utf8');
 
@@ -26,8 +27,8 @@ test('each client exposes selection, both allowed scopes, and transfer-ID-based 
   const ios = read('apps/ios/SereinChat/SereinProductView.swift');
   const iosStore = read('apps/ios/SereinChat/SereinAttachmentStore.swift');
   assert.match(web, /contextmenu/);
-  assert.match(web, /event\.key==='ContextMenu'.*event\.key==='F10'/);
-  assert.match(web, /selectMessageForDeletion\(row\.dataset\.messageId,true\)/);
+  assert.match(web, /event\.key\s*===\s*'ContextMenu'.*event\.key\s*===\s*'F10'/);
+  assert.match(web, /selectMessageForDeletion\(row\.dataset\.messageId,\s*true\)/);
   assert.match(webHtml, /messageSelectionCount.*aria-live="polite"/);
   assert.match(webHtml, /messageDeleteMe/);
   assert.match(webHtml, /messageDeleteEveryone/);
@@ -44,11 +45,11 @@ test('each client exposes selection, both allowed scopes, and transfer-ID-based 
 
 test('web applies deletion metadata atomically with message-row removal across concurrent tabs', () => {
   const web = read('frontend/web/app.js');
-  const apply = web.split('async function applyLocalMessageDeletionNow(records,accountId){')[1]?.split('\n')[0] || '';
-  assert.match(apply, /transaction\(\['messages','meta'\],'readwrite'\)/);
-  assert.match(apply, /request=meta\.get\(metaKey\)/);
-  assert.match(apply, /request\.onsuccess/);
-  assert.match(apply, /meta\.put\(\{key:metaKey,value:map\}\)/);
+  const apply = appFunction(web, 'applyLocalMessageDeletionNow');
+  assert.match(apply, /transaction\(\['messages',\s*'meta'\],\s*'readwrite'\)/);
+  assert.match(apply, /request\s*=\s*meta\.get\(metaKey\)/);
+  assert.match(apply, /meta\.put\(\{\s*key:\s*metaKey,\s*value:\s*map\s*\}\)/);
+  assertOrdered(apply, 'request.onsuccess', 'store.delete(', 'meta.put(', 'await idbDone(tx)');
   assert.doesNotMatch(apply, /await localDeletionRecords\(\)/);
 });
 

@@ -9,14 +9,14 @@ const html = fs.readFileSync(path.join(root, 'frontend/web/index.html'), 'utf8')
 const css = fs.readFileSync(path.join(root, 'frontend/web/experience.css'), 'utf8');
 
 test('opening a chat focuses the enabled composer without stealing focus from dialogs or profiles', () => {
-  assert.match(app, /function focusComposerIfAvailable\(\)\{if\(!state\.selected\|\|el\.messageInput\.disabled\|\|\$\('conversation'\)\.classList\.contains\('hidden'\)\|\|isContactProfileOpen\(\)\|\|document\.querySelector\('dialog\[open\]'\)\)return;el\.messageInput\.focus\(\{preventScroll:true\}\);\}/);
+  assert.match(app, /function focusComposerIfAvailable\(\)\s*\{\s*if\s*\(!state\.selected\s*\|\|\s*el\.messageInput\.disabled\s*\|\|\s*\$\('conversation'\)\.classList\.contains\('hidden'\)\s*\|\|\s*isContactProfileOpen\(\)\s*\|\|\s*document\.querySelector\('dialog\[open\]'\)\)\s*return;\s*el\.messageInput\.focus\(\{\s*preventScroll:\s*true\s*\}\);\s*\}/);
   const openContact = app.slice(app.indexOf('async function openContact('), app.indexOf('async function sendMessage('));
-  assert.match(openContact, /el\.messageInput\.value=state\.drafts\[contact\.id\]\|\|'';updateComposerCounter\(\);setConnected\(\);focusComposerIfAvailable\(\)/);
+  assert.match(openContact, /el\.messageInput\.value\s*=\s*state\.drafts\[contact\.id\]\s*\|\|\s*'';\s*updateComposerCounter\(\);\s*setConnected\(\);\s*focusComposerIfAvailable\(\)/);
 });
 
 test('clicking non-interactive desktop chat canvas restores composer focus but leaves touch and controls alone', () => {
-  assert.match(app, /\$\('conversation'\)\.addEventListener\('click',event=>\{if\(event\.detail===0\|\|matchMedia\('\(pointer: coarse\)'\)\.matches\|\|!\(event\.target instanceof Element\)\|\|window\.getSelection\(\)\?\.toString\(\)\)return;if\(event\.target\.closest\('button,a,input,textarea,select,\[contenteditable="true"\],\[tabindex\],\[role="dialog"\],dialog,\.contact-profile-panel'\)\|\|state\.selectedMessages\.size\)return;focusComposerIfAvailable\(\);\}\)/);
-  assert.match(app, /tabs\[\(index\+\(event\.key==='ArrowRight'\?1:tabs\.length-1\)\)%tabs\.length\];setMediaLibraryTab\(next\.dataset\.libraryTab\);next\.focus\(\)/);
+  assert.match(app, /\$\('conversation'\)\.addEventListener\('click',\s*event\s*=>\s*\{\s*if\s*\(event\.detail\s*===\s*0\s*\|\|\s*matchMedia\('\(pointer: coarse\)'\)\.matches\s*\|\|\s*!\(event\.target instanceof Element\)\s*\|\|\s*window\.getSelection\(\)\?\.toString\(\)\)\s*return;\s*if\s*\(event\.target\.closest\('button,a,input,textarea,select,\[contenteditable="true"\],\[tabindex\],\[role="dialog"\],dialog,\.contact-profile-panel'\)\s*\|\|\s*state\.selectedMessages\.size\)\s*return;\s*focusComposerIfAvailable\(\);\s*\}\)/);
+  assert.match(app, /tabs\[\(index\s*\+\s*\(event\.key\s*===\s*'ArrowRight'\s*\?\s*1\s*:\s*tabs\.length\s*-\s*1\)\)\s*%\s*tabs\.length\];\s*setMediaLibraryTab\(next\.dataset\.libraryTab\);\s*next\.focus\(\)/);
 });
 
 test('GIF privacy disclosure is concise and retains provider, request metadata and encryption details', () => {
