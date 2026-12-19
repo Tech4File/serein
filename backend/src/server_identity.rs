@@ -2,7 +2,7 @@
 //! Private identity keys are local server deployment data, never API responses.
 
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use serein_core::server_identity::{ServerIdentityCertificate, ServerIdentityError};
+use serein_core::server_identity::{ServerIdentityCertificate, ServerIdentityError, WebTransportBinding};
 use std::{fs, path::Path};
 use zeroize::Zeroizing;
 

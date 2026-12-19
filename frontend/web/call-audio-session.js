@@ -263,7 +263,7 @@
         if (!readyAnnounced) {
           readyAnnounced = true;
           connectedAt = Date.now();
-          onReady();
+          try { onReady(); } catch { /* caller owns readiness; audio must still stop explicitly */ }
         }
         if (!readyStatusAnnounced) {
           readyStatusAnnounced = true;

@@ -48,30 +48,30 @@ pub enum VideoProfile {
     /// VP8 640x480 at 15 fps; retained for Web-to-Web calls.
     Vp8_640x480_15 = 1,
     /// H.264 constrained baseline, AVCC, 640x480 at 15 fps; native cross-platform profile.
-    H264ConstrainedBaselineAvcc_640x480_15 = 2,
+    H264ConstrainedBaselineAvcc = 2,
 }
 
 impl VideoProfile {
     pub fn from_wire(value: u8) -> Option<Self> {
         match value {
             x if x == Self::Vp8_640x480_15 as u8 => Some(Self::Vp8_640x480_15),
-            x if x == Self::H264ConstrainedBaselineAvcc_640x480_15 as u8 => Some(Self::H264ConstrainedBaselineAvcc_640x480_15),
+            x if x == Self::H264ConstrainedBaselineAvcc as u8 => Some(Self::H264ConstrainedBaselineAvcc),
             _ => None,
         }
     }
     pub fn width(self) -> u16 {
         match self {
-            Self::Vp8_640x480_15 | Self::H264ConstrainedBaselineAvcc_640x480_15 => 640,
+            Self::Vp8_640x480_15 | Self::H264ConstrainedBaselineAvcc => 640,
         }
     }
     pub fn height(self) -> u16 {
         match self {
-            Self::Vp8_640x480_15 | Self::H264ConstrainedBaselineAvcc_640x480_15 => 480,
+            Self::Vp8_640x480_15 | Self::H264ConstrainedBaselineAvcc => 480,
         }
     }
     pub fn frames_per_second(self) -> u8 {
         match self {
-            Self::Vp8_640x480_15 | Self::H264ConstrainedBaselineAvcc_640x480_15 => 15,
+            Self::Vp8_640x480_15 | Self::H264ConstrainedBaselineAvcc => 15,
         }
     }
     /// Sanity bound for a keyframe of this profile. A keyframe this large is a bug in
@@ -79,7 +79,7 @@ impl VideoProfile {
     pub fn peak_keyframe_bytes(self) -> usize {
         match self {
             Self::Vp8_640x480_15 => 64 * 1024,
-            Self::H264ConstrainedBaselineAvcc_640x480_15 => MAX_H264_ACCESS_UNIT_BYTES,
+            Self::H264ConstrainedBaselineAvcc => MAX_H264_ACCESS_UNIT_BYTES,
         }
     }
 }
@@ -104,7 +104,7 @@ pub enum VideoPlaneError {
 
 impl VideoProfile {
     pub const fn is_h264(self) -> bool {
-        matches!(self, Self::H264ConstrainedBaselineAvcc_640x480_15)
+        matches!(self, Self::H264ConstrainedBaselineAvcc)
     }
 }
 
@@ -330,7 +330,7 @@ pub fn validate_h264_avcc_access_unit(
             }
             7 => {
                 if !keyframe || saw_sps
-                    || !h264_sps_matches_profile(VideoProfile::H264ConstrainedBaselineAvcc_640x480_15, nal)
+                    || !h264_sps_matches_profile(VideoProfile::H264ConstrainedBaselineAvcc, nal)
                 {
                     return Err(VideoPlaneError::InvalidHeader);
                 }
@@ -902,7 +902,9 @@ mod tests {
 
     #[test]
     fn h264_avcc_keyframes_and_deltas_round_trip_through_the_gate() {
-        let h264 = VideoProfile::H264ConstrainedBaselineAvcc_640x480_15;
+        let h264 = VideoProfile::H264ConstrainedBaselineAvcc;
+        assert_eq!(h264 as u8, 2);
+        assert_eq!(VideoProfile::from_wire(2), Some(h264));
         assert_eq!((h264.width(), h264.height(), h264.frames_per_second()), (640, 480, 15));
         let valid_sps = sps(40, 1);
         assert_eq!(valid_sps, &[0x67, 66, 0xC0, 30, 0xDA, 0x02, 0x80, 0xF4, 0x40]);

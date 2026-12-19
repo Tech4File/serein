@@ -64,7 +64,7 @@
       throw new TypeError('The shared call lifecycle is required for reconnect resume.');
     if (!cryptoProvider?.getRandomValues) throw new TypeError('Secure randomness is required for reconnect attempts.');
 
-    const state = { phase: 'idle', timer: 0, nonce: null, tag: null, proofSent: false, peerVerified: false };
+    const state = { phase: 'idle', timer: 0, nonce: null, proofSent: false, peerVerified: false };
     let closed = false;
 
     function report(label, detail) { try { onStatus?.(label, detail); } catch { /* status is advisory */ } }
@@ -72,9 +72,7 @@
 
     function wipeLocalProof() {
       state.nonce?.fill(0);
-      state.tag?.fill(0);
       state.nonce = null;
-      state.tag = null;
     }
 
     async function expire(reason) {
@@ -95,10 +93,13 @@
       // Peer key proof alone is not media readiness. The caller re-arms its
       // authenticated gates, restarts media, and resumes only after mutual proof.
       try { await onVerified?.(); } catch (error) {
-        // Media could not be restored; keep the shared lifecycle reconnecting.
-        await expire(`audio could not be restored after reconnect: ${error?.message || 'media failure'}`);
+        // Media could not be restored. Cancellation of a superseded attempt must
+        // not end the replacement window or overwrite its status.
+        if (!closed && state.phase === 'resuming')
+          await expire(`audio could not be restored after reconnect: ${error?.message || 'media failure'}`);
         return false;
       }
+      if (closed || state.phase !== 'resuming') return false;
       state.phase = 'verified';
       report('RECONNECT VERIFIED · AUDIO PENDING',
         'The peer proved the retained call keys; renewed signed media readiness is still required.');
@@ -109,19 +110,33 @@
       if (closed) throw new Error('Reconnect attempt is closed.');
       if (state.phase !== 'idle') throw new Error('A reconnect attempt is already in progress.');
       state.phase = 'sending-proof';
-      state.nonce = randomNonce(cryptoProvider);
-      state.tag = await outbound.rejoinTag(state.nonce);
-      if (state.tag?.length !== TAG_BYTES) throw new Error('Shared core returned a malformed rejoin proof tag.');
-      const body = await core.encodeRejoinProofBody({ nonce: state.nonce, tag: state.tag });
-      if (body?.length !== BODY_BYTES + 2 || body[2] !== BODY_TAG)
-        throw new Error('Shared core returned a malformed rejoin proof body.');
-      report('RECONNECTING · PROVING CALL KEYS',
-        'The authenticated transport dropped. This device is proving to the peer that it still holds both call key layers.');
-      await sendProof(body);
-      state.proofSent = true;
-      state.phase = 'awaiting-peer';
       state.timer = setTimer(() => { void expire('the peer did not prove possession of the call keys inside the reconnect window'); }, timeoutMs);
-      return true;
+      state.nonce = randomNonce(cryptoProvider);
+      let tag, body;
+      try {
+        tag = await outbound.rejoinTag(state.nonce);
+        if (closed || state.phase !== 'sending-proof') return false;
+        if (tag?.length !== TAG_BYTES) throw new Error('Shared core returned a malformed rejoin proof tag.');
+        body = await core.encodeRejoinProofBody({ nonce: state.nonce, tag });
+        if (closed || state.phase !== 'sending-proof') return false;
+        if (body?.length !== BODY_BYTES + 2 || body[2] !== BODY_TAG)
+          throw new Error('Shared core returned a malformed rejoin proof body.');
+        report('RECONNECTING · PROVING CALL KEYS',
+          'The authenticated transport dropped. This device is proving to the peer that it still holds both call key layers.');
+        await sendProof(body);
+        if (closed || state.phase !== 'sending-proof') return false;
+        state.proofSent = true;
+        state.phase = 'awaiting-peer';
+        if (state.peerVerified) await complete();
+        return !closed && state.phase !== 'expired' && state.phase !== 'cancelled';
+      } catch (error) {
+        clearDeadline();
+        throw error;
+      } finally {
+        tag?.fill(0);
+        body?.fill(0);
+        wipeLocalProof();
+      }
     }
 
     /**
@@ -130,7 +145,8 @@
      */
     async function acceptPeerProof(payloadValue) {
       if (closed) throw new Error('Reconnect attempt is closed.');
-      if (state.phase !== 'awaiting-peer') return false;
+      if (state.phase !== 'awaiting-peer' && state.phase !== 'sending-proof') return false;
+      if (state.peerVerified) return false;
       const payload = payloadValue instanceof Uint8Array ? payloadValue : new Uint8Array(payloadValue || []);
       if (payload.length !== BODY_BYTES || payload[0] !== BODY_TAG)
         throw new Error('Peer reconnect proof has an invalid shape.');
@@ -143,12 +159,13 @@
         peerNonce.fill(0);
         peerTag.fill(0);
       }
+      if (closed || (state.phase !== 'awaiting-peer' && state.phase !== 'sending-proof')) return false;
       if (!matches) {
         await expire('the peer could not prove possession of the same call key layers');
         return false;
       }
       state.peerVerified = true;
-      return complete();
+      return state.proofSent ? complete() : true;
     }
 
     function cancel() {

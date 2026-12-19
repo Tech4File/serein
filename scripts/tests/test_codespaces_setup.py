@@ -14,9 +14,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def read(relative):
+    # Explicit UTF-8: Windows' default code page must not change what these checks read.
+    return (ROOT / relative).read_text(encoding="utf-8")
+
+
 class CodespacesSetupTests(unittest.TestCase):
     def test_devcontainer_has_web_api_database_tooling_and_private_previews(self):
-        config = json.loads((ROOT / ".devcontainer/devcontainer.json").read_text())
+        config = json.loads(read(".devcontainer/devcontainer.json"))
         self.assertTrue(any(key.endswith("/docker-in-docker:2") for key in config["features"]))
         self.assertTrue(any(key.endswith("/node:1") for key in config["features"]))
         # 9443 carries the call relay. It must be forwarded and labelled, because starting the
@@ -30,7 +35,7 @@ class CodespacesSetupTests(unittest.TestCase):
         self.assertIn("1.94.0", config["containerEnv"]["RUST_TOOLCHAIN"])
 
     def test_start_script_configures_the_call_relay_and_says_so(self):
-        start = (ROOT / "start.sh").read_text()
+        start = read("start.sh")
         # The relay needs a listen address *and* TLS material; either one missing means no call.
         self.assertIn("SEREIN_QUIC_LISTEN_ADDR", start)
         self.assertIn("SEREIN_QUIC_TLS_CERT_PEM", start)
@@ -40,7 +45,7 @@ class CodespacesSetupTests(unittest.TestCase):
         self.assertIn("Call relay: ", start)
         self.assertIn("Codespaces forwards TCP only", start)
         # The TLS material is disposable dev material and never belongs in the repository.
-        ignore = (ROOT / ".gitignore").read_text()
+        ignore = read(".gitignore")
         self.assertIn(".devcontainer/tls/", ignore)
         self.assertIn("/docs/", ignore)
         self.assertIn("*.md", ignore)
@@ -48,8 +53,8 @@ class CodespacesSetupTests(unittest.TestCase):
         self.assertIn("!/CODESPACES.md", ignore)
 
     def test_codespaces_start_is_non_destructive_and_guards_external_database(self):
-        start = (ROOT / "start.sh").read_text()
-        compose = (ROOT / "docker-compose.yml").read_text()
+        start = read("start.sh")
+        compose = read("docker-compose.yml")
         self.assertIn("SEREIN_ALLOW_EXTERNAL_DEV_DATABASE", start)
         self.assertIn("schema DDL/backfills", start)
         self.assertIn("docker compose up -d postgres", start)
@@ -61,7 +66,7 @@ class CodespacesSetupTests(unittest.TestCase):
         self.assertIn("SEREIN_DEV_API_BASE", start)
         self.assertIn("codespaces-web-server.mjs", start)
         self.assertIn("--bin serein-api", start)
-        self.assertIn('default-run = "serein-api"', (ROOT / "backend/Cargo.toml").read_text())
+        self.assertIn('default-run = "serein-api"', read("backend/Cargo.toml"))
         self.assertIn("Serein Web client health check passed", start)
         self.assertIn("/status.html", start)
         self.assertIn("frontend/web/serein_core.wasm", start)
@@ -180,7 +185,11 @@ class CodespacesSetupTests(unittest.TestCase):
             backend.shutdown()
             backend.server_close()
             process.terminate()
-            process.wait(timeout=3)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
             process.stderr.close()
 
     def test_messaging_websocket_upgrade_is_proxied_without_routing_other_paths(self):
@@ -189,23 +198,26 @@ class CodespacesSetupTests(unittest.TestCase):
         upstream = socket.socket()
         upstream.bind(("127.0.0.1", 0))
         upstream.listen(1)
-        upstream.settimeout(5)
+        # Bound the fixture independently of the Node startup deadline below.
+        upstream.settimeout(15)
         seen = []
         def serve():
             try:
                 conn, _ = upstream.accept()
                 with conn:
-                    conn.settimeout(3)
+                    conn.settimeout(10)
                     data = b""
                     while b"\r\n\r\n" not in data:
-                        data += conn.recv(4096)
+                        part = conn.recv(4096)
+                        if not part:
+                            return
+                        data += part
                     seen.append(data)
                     conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
                     conn.sendall(b"upstream-data")
             except OSError:
                 pass
         worker = threading.Thread(target=serve, daemon=True)
-        worker.start()
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             web_port = listener.getsockname()[1]
@@ -223,7 +235,9 @@ class CodespacesSetupTests(unittest.TestCase):
                     if attempt == 49:
                         self.fail("Web server did not start")
                     time.sleep(0.1)
-            with socket.create_connection(("127.0.0.1", web_port), timeout=3) as client:
+            # Do not spend the fixture's accept timeout waiting for Node to start.
+            worker.start()
+            with socket.create_connection(("127.0.0.1", web_port), timeout=10) as client:
                 client.sendall(b"GET /v1/ws?test=1 HTTP/1.1\r\nHost: example.test\r\nOrigin: https://example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
                 data = b""
                 while b"upstream-data" not in data:
@@ -232,20 +246,24 @@ class CodespacesSetupTests(unittest.TestCase):
                     data += part
                 self.assertIn(b"101 Switching Protocols", data)
                 self.assertIn(b"upstream-data", data)
-            worker.join(timeout=3)
+            worker.join(timeout=10)
             self.assertEqual(len(seen), 1)
             self.assertIn(b"GET /v1/ws?test=1 HTTP/1.1", seen[0])
             self.assertIn(b"origin: https://example.test", seen[0].lower())
-            with socket.create_connection(("127.0.0.1", web_port), timeout=3) as client:
+            with socket.create_connection(("127.0.0.1", web_port), timeout=10) as client:
                 client.sendall(b"GET /not-ws HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
                 self.assertEqual(client.recv(4096), b"")
         finally:
             upstream.close()
             process.terminate()
-            process.wait(timeout=3)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
 
     def test_readme_development_highlight_and_stable_release_policy(self):
-        readme = (ROOT / "README.md").read_text()
+        readme = read("README.md")
         banner = readme.split("\n", 3)[2]
         self.assertIn("<mark>This is still at Development Phase and features are still at implementations</mark>", banner)
         self.assertIn("there are no stable releases yet", readme)
@@ -257,9 +275,9 @@ class CodespacesSetupTests(unittest.TestCase):
         self.assertIn("ZIP refresh is a source handoff, not a deployment", readme)
 
     def test_backend_api_can_run_without_frontend_and_has_own_entrypoint(self):
-        start = (ROOT / "backend/start.sh").read_text()
-        backend = (ROOT / "backend/src/main.rs").read_text()
-        readme = (ROOT / "README.md").read_text()
+        start = read("backend/start.sh")
+        backend = read("backend/src/main.rs")
+        readme = read("README.md")
         self.assertIn("DATABASE_URL is required", start)
         self.assertIn("cargo", start)
         self.assertNotIn("docker compose", start)
@@ -272,11 +290,11 @@ class CodespacesSetupTests(unittest.TestCase):
         self.assertIn("./backend/start.sh", readme)
         backend_readme = ROOT / "backend/README.md"
         if backend_readme.is_file():
-            self.assertIn("not a self-contained source archive", backend_readme.read_text())
+            self.assertIn("not a self-contained source archive", backend_readme.read_text(encoding="utf-8"))
 
     def test_public_docs_describe_codespaces_as_preferred_without_claiming_ci_deployment(self):
-        readme = (ROOT / "README.md").read_text()
-        docs = (ROOT / "CODESPACES.md").read_text()
+        readme = read("README.md")
+        docs = read("CODESPACES.md")
         self.assertIn("replaces Replit as the preferred", readme)
         self.assertIn("does not deploy production", readme)
         self.assertIn("separate static Web development server", docs)
@@ -284,9 +302,9 @@ class CodespacesSetupTests(unittest.TestCase):
         self.assertIn("does not establish live QUIC/MOQT reachability", docs)
 
     def test_ci_and_release_workflows_build_the_native_crates_the_apps_reference(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        release = (ROOT / ".github/workflows/release.yml").read_text()
-        adhoc = (ROOT / ".github/workflows/ios-adhoc-test.yml").read_text()
+        ci = read(".github/workflows/ci.yml")
+        release = read(".github/workflows/release.yml")
+        adhoc = read(".github/workflows/ios-adhoc-test.yml")
         self.assertIn("cargo test --workspace --locked", ci)
         self.assertIn("crates/serein-call-client/Cargo.toml", ci)
         self.assertIn("scripts/build_native_core.sh android", ci)

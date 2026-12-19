@@ -237,6 +237,33 @@ pub struct ActiveMediaCall {
     pub joined_members: Vec<(Uuid, Uuid)>,
 }
 
+impl ActiveMediaCall {
+    /// Build the signature context for a prospective invite, not a joined relay.
+    /// The dispatcher separately authorizes the target account and device in the directory.
+    pub fn add_member_route(
+        &self,
+        inviter_user: Uuid,
+        inviter_device: Uuid,
+        target_user: Uuid,
+        target_device: Uuid,
+    ) -> Result<ControlRoute, HubError> {
+        if !self.joined_members.contains(&(inviter_user, inviter_device)) {
+            return Err(HubError::WrongDevice);
+        }
+        if target_user.is_nil()
+            || target_device.is_nil()
+            || self.joined_members.iter().any(|&(user, device)| user == target_user || device == target_device)
+        {
+            return Err(HubError::InvalidInput);
+        }
+        Ok(ControlRoute {
+            membership_epoch: self.membership_epoch,
+            sender_device_id: inviter_device,
+            recipient_device_id: target_device,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MediaFrameRoute {
     pub call_id: Uuid,
@@ -1191,10 +1218,9 @@ impl CallHub {
         Ok(())
     }
 
-    /// Add one authorized contact to a call that is already live — the backend
-    /// half of the in-call "add participant" action. The invitee is only invited
-    /// here: the membership epoch advances when that contact accepts and finishes
-    /// authenticated setup, never because someone was invited.
+    /// Exercise provisional group invitation bookkeeping without exposing it on the
+    /// wire. Production must not ring a late invitee until staged cutover is wired.
+    #[cfg(test)]
     pub fn invite_to_active_call(
         &self,
         call_id: Uuid,
@@ -1423,6 +1449,7 @@ impl CallHub {
     /// and the returned device IDs are the ones the transport layer must close.
     /// Nothing is written anywhere: the next call starts in a fresh room with
     /// freshly generated endpoint keys.
+    #[cfg(test)]
     pub fn end_for_security_violation(&self, call_id: Uuid) -> Result<Vec<Uuid>, HubError> {
         let now = Instant::now();
         let mut state = self.state.lock().map_err(|_| HubError::Capacity)?;
@@ -1574,11 +1601,8 @@ impl CallHub {
         ensure_event_capacity(&state, &all_devices)?;
         let (event, should_end) = {
             let call = state.calls.get_mut(&call_id).ok_or(HubError::NotFound)?;
+            // This device never joined: its failed setup must not invalidate active tracks.
             call.members.remove(&user_id);
-            call.epoch = call.epoch.checked_add(1).ok_or(HubError::Capacity)?;
-            call.media_replay.clear();
-            call.media_rates.clear();
-            call.keyframe_rates.clear();
             let should_end = !call.members.values().any(|member| member.invited)
                 && call
                     .members
@@ -1617,11 +1641,8 @@ impl CallHub {
         ensure_event_capacity(&state, &all_devices)?;
         let (event, no_other_activity) = {
             let call = state.calls.get_mut(&call_id).ok_or(HubError::NotFound)?;
+            // Declining changes the invitation roster, not joined media membership.
             call.members.remove(&user_id);
-            call.epoch = call.epoch.checked_add(1).ok_or(HubError::Capacity)?;
-            call.media_replay.clear();
-            call.media_rates.clear();
-            call.keyframe_rates.clear();
             let event = make_event(call, EventKind::Declined);
             let no_other_activity = !call.members.values().any(|member| member.invited)
                 && call
@@ -2683,8 +2704,7 @@ impl CallHub {
         Ok((call.caller_user_id, recipients))
     }
 
-    /// Current membership epoch of one live call; the epoch advances on every
-    /// membership change so stale-epoch traffic dies with it.
+    /// Current joined-media epoch; pending invitation changes do not advance it.
     pub fn call_epoch(&self, call_id: Uuid) -> Result<u64, HubError> {
         let state = self.state.lock().map_err(|_| HubError::Capacity)?;
         state
@@ -2772,9 +2792,8 @@ fn valid_media_wire_frame(
 /// Withdraw every pending invitation `user_id` still holds in calls other than
 /// `keep_call`, because that account has just taken a seat elsewhere.
 ///
-/// Mirrors the decline path: the member is removed, the epoch advances so any traffic
-/// bound to the old roster is dead, the call ends only if nothing else is left alive,
-/// and every remaining device plus the withdrawn account's own devices are told.
+/// Mirrors the decline path: only the pending invitation is removed. Notify the
+/// remaining devices and the withdrawn account without changing the media epoch.
 fn withdraw_pending_invitations(
     state: &mut State,
     user_id: Uuid,
@@ -2803,10 +2822,6 @@ fn withdraw_pending_invitations(
         let (event, should_end) = {
             let call = state.calls.get_mut(&call_id).ok_or(HubError::NotFound)?;
             call.members.remove(&user_id);
-            call.epoch = call.epoch.checked_add(1).ok_or(HubError::Capacity)?;
-            call.media_replay.clear();
-            call.media_rates.clear();
-            call.keyframe_rates.clear();
             let should_end = !call.members.values().any(|member| member.invited)
                 && call
                     .members
@@ -3116,11 +3131,7 @@ fn expire(state: &mut State, now: Instant) {
             let Some(member) = call.members.remove(&user_id) else {
                 continue;
             };
-            if let Some(epoch) = call.epoch.checked_add(1) {
-                call.epoch = epoch;
-                call.media_replay.clear();
-                call.media_rates.clear();
-            }
+            // Expiring an invitation or an unjoined setup does not rekey media.
             let should_end = !call.members.values().any(|member| member.invited)
                 && call
                     .members
@@ -5687,6 +5698,7 @@ mod tests {
         let events = hub.poll(id(22)).unwrap();
         let failed = events.last().unwrap();
         assert_eq!(failed.kind, EventKind::SetupFailed);
+        assert_eq!(failed.membership_epoch, 2, "an unjoined device does not change the active epoch");
         assert!(!failed.participants.iter().any(|p| p.user_id == id(3)));
         assert!(failed
             .participants
@@ -5720,6 +5732,7 @@ mod tests {
         }
         hub.reap_expired().unwrap();
         assert_eq!(hub.active_calls().unwrap(), 1);
+        assert_eq!(hub.call_epoch(call).unwrap(), 2);
         let events = hub.poll(id(22)).unwrap();
         assert!(events.iter().any(|event| event.kind == EventKind::Expired));
         assert!(!events
@@ -6450,7 +6463,7 @@ mod tests {
     }
 
     #[test]
-    fn group_epoch_changes_for_join_leave_and_declines() {
+    fn group_epoch_changes_for_join_and_leave_but_not_decline() {
         let hub = CallHub::default();
         let caller = id(1);
         let d1 = id(11);
@@ -6481,8 +6494,10 @@ mod tests {
             .into_iter()
             .find(|e| e.kind == EventKind::Declined)
             .unwrap();
-        assert_eq!(e.membership_epoch, 3);
+        assert_eq!(e.membership_epoch, 2);
         hub.leave(call, a, da).unwrap();
+        let ended = hub.poll(d1).unwrap().into_iter().find(|e| e.kind == EventKind::Ended).unwrap();
+        assert_eq!(ended.membership_epoch, 3);
         assert_eq!(hub.active_calls().unwrap(), 0);
     }
     #[test]

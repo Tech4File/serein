@@ -55,7 +55,7 @@ final class SereinCallCoordinator: ObservableObject {
     @Published private(set) var hubMemberJoined = false
     // The hub may admit a peer before this actor completes the pinned handshake.
     // Hold the new epoch until the local setup transcript is initialized.
-    private var pendingJoinedEpoch: UInt64?
+    private var pendingJoinedEvent: SereinCallHubEvent?
     @Published private(set) var incomingInvite: SereinCallHubEvent?
     /// An invitation that came from a wake-up claim and had no transport to be offered on yet.
     private var pendingWokenInvitation: SereinCallHubEvent?
@@ -78,6 +78,7 @@ final class SereinCallCoordinator: ObservableObject {
     private var audioSessionActive = false
     private var ownsAudioSession = false
     private var requestedCallKitVideo: Bool?
+    private var invitedDeviceIDs: Set<UUID> = []
 
     func setMutedFromCallKit(_ value: Bool) {
         guard phase == .connected, let audio else { return }
@@ -235,7 +236,7 @@ final class SereinCallCoordinator: ObservableObject {
         incomingInvite = nil
         keysConfirmed = false
         hubMemberJoined = false
-        pendingJoinedEpoch = nil
+        pendingJoinedEvent = nil
         inviteDelivered = false
         rejoinDriver = nil
         pausedElapsed = 0
@@ -275,6 +276,7 @@ final class SereinCallCoordinator: ObservableObject {
             membershipEpoch = 1
             let callBytes = Self.uuidBytes(callID)
             lifecycle = try SereinCoreBridge.CallLifecycle(callID: callBytes, localDeviceID: Self.uuidBytes(localDeviceID))
+            invitedDeviceIDs = Set(devices)
             try control.createOneToOne(callID: callID, recipientUserID: peerUserID,
                                        recipientDeviceIDs: devices, mediaMode: mediaMode)
             phase = .dialing
@@ -437,14 +439,16 @@ final class SereinCallCoordinator: ObservableObject {
             Task { await beginEndpointSetup(with: event) }
         case "participant_joined":
             guard event.callID == callID, phase == .ringing || phase == .dialing || phase == .connecting else { return }
-            guard !hubMemberJoined, pendingJoinedEpoch == nil, event.membershipEpoch > membershipEpoch else {
+            guard event.membershipEpoch > membershipEpoch else { return }
+            guard !hubMemberJoined, pendingJoinedEvent == nil,
+                  event.membershipEpoch - membershipEpoch == 1 else {
                 fail(generation, message: "Invalid or stale hub membership epoch; call setup stopped.")
                 return
             }
             if handshake == nil || lifecycle == nil {
-                pendingJoinedEpoch = event.membershipEpoch
+                pendingJoinedEvent = event
             } else {
-                do { try applyJoinedEpoch(event.membershipEpoch) }
+                do { try applyJoinedEpoch(event) }
                 catch { fail(generation, message: "Hub membership could not be verified: \(Self.describe(error))"); return }
             }
             statusText = keysConfirmed
@@ -570,7 +574,7 @@ final class SereinCallCoordinator: ObservableObject {
         isCaller = false
         keysConfirmed = false
         hubMemberJoined = false
-        pendingJoinedEpoch = nil
+        pendingJoinedEvent = nil
         incomingInvite = event
         incomingIsGroup = groupInvite
         callID = event.callID
@@ -603,8 +607,17 @@ final class SereinCallCoordinator: ObservableObject {
     }
 
     /// Apply a join only after the pinned setup has established its transcript epoch.
-    private func applyJoinedEpoch(_ epoch: UInt64) throws {
-        guard handshake != nil, let lifecycle, epoch > membershipEpoch else {
+    private func applyJoinedEpoch(_ event: SereinCallHubEvent) throws {
+        let epoch = event.membershipEpoch
+        guard handshake != nil, let lifecycle, epoch > membershipEpoch, epoch - membershipEpoch == 1,
+              let localUser = engine?.callLocalUserID, let localDeviceID, let peerDeviceID,
+              let peerUser = isCaller ? engine?.callPeerUserID : Optional(event.callerUserID) else {
+            throw SereinCoreBridge.RatchetError.invalidInput
+        }
+        let joined = event.participants.filter { $0.joined }
+        guard joined.count == 2,
+              joined.contains(where: { $0.userID == localUser && $0.deviceID == localDeviceID }),
+              joined.contains(where: { $0.userID == peerUser && $0.deviceID == peerDeviceID }) else {
             throw SereinCoreBridge.RatchetError.invalidInput
         }
         try lifecycle.verifyMembershipEpoch(expected: epoch, peer: epoch)
@@ -624,7 +637,14 @@ final class SereinCallCoordinator: ObservableObject {
                 throw CallError.unpinnedPeer
             }
             if handshake != nil { return }
+            guard event.membershipEpoch == membershipEpoch else {
+                throw SereinCoreBridge.RatchetError.invalidInput
+            }
             if isCaller, let lifecycle {
+                guard invitedDeviceIDs.contains(peer) else { throw CallError.unpinnedPeer }
+                // The hub can route an invitation to several pinned devices. The
+                // device named by the outgoing envelope need not win the answer.
+                try lifecycle.inviteDelivered(deviceID: Self.uuidBytes(peer))
                 try lifecycle.answerWon(deviceID: Self.uuidBytes(peer))
             }
             peerDeviceID = peer
@@ -649,9 +669,9 @@ final class SereinCallCoordinator: ObservableObject {
             membershipEpoch = event.membershipEpoch
             try lifecycle?.peerIdentityVerified()
             try lifecycle?.verifyMembershipEpoch(expected: event.membershipEpoch, peer: event.membershipEpoch)
-            if let joined = pendingJoinedEpoch {
+            if let joined = pendingJoinedEvent {
                 try applyJoinedEpoch(joined)
-                pendingJoinedEpoch = nil
+                pendingJoinedEvent = nil
             }
             var share = try coordinator.begin()
             defer { share.resetBytes(in: 0..<share.count) }
@@ -1261,9 +1281,10 @@ final class SereinCallCoordinator: ObservableObject {
         peerDeviceID = nil
         keysConfirmed = false
         hubMemberJoined = false
-        pendingJoinedEpoch = nil
+        pendingJoinedEvent = nil
         incomingInvite = nil
         incomingIsGroup = false
+        invitedDeviceIDs.removeAll()
         isCaller = false
         membershipEpoch = 1
         if !keepStatus { statusText = "" }

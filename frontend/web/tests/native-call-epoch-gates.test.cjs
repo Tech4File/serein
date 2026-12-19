@@ -11,16 +11,20 @@ const ios = read('apps/ios/SereinChat/SereinCallCoordinator.swift');
 
 test('Android retains early hub membership without advertising authenticated media', () => {
   assert.match(android, /if \(handshake == null \|\| callLifecycle == null\) \{[\s\S]*?pendingJoinedEpoch = joinedEpoch/);
-  assert.match(android, /startHandshakeLocked\(event\);[\s\S]*?applyJoinedEpochLocked\(pendingJoinedEpoch\)/);
+  assert.match(android, /startHandshakeLocked\(event\);[\s\S]*?applyJoinedEpochLocked\(pendingJoinedEpoch, pendingJoinedEvent\)/);
   assert.match(android, /joinedEpoch <= activeMembershipEpoch/);
+  assert.match(android, /joinedEpoch != activeMembershipEpoch \+ 1/);
+  assert.match(android, /joined != 2 \|\| !local \|\| !peer/);
   assert.match(android, /!hubMemberJoined \|\| !endpointKeysConfirmed \|\| endpointReadyNotified/);
-  assert.match(android, /pendingJoinedEpoch = 0; hubMemberJoined = false/);
+  assert.match(android, /pendingJoinedEpoch = 0; pendingJoinedEvent = null; hubMemberJoined = false/);
 });
 test('iOS binds a join to the active call and advances the media epoch before capture', () => {
   assert.match(ios, /case "participant_joined":[\s\S]*?guard event.callID == callID/);
   assert.match(ios, /event.membershipEpoch > membershipEpoch/);
-  assert.match(ios, /if handshake == nil \|\| lifecycle == nil \{[\s\S]*?pendingJoinedEpoch = event.membershipEpoch/);
+  assert.match(ios, /if handshake == nil \|\| lifecycle == nil \{[\s\S]*?pendingJoinedEvent = event/);
   assert.match(ios, /applyJoinedEpoch\(joined\)/);
+  assert.match(ios, /epoch - membershipEpoch == 1/);
+  assert.match(ios, /joined\.count == 2,[\s\S]*?\$0\.deviceID == localDeviceID[\s\S]*?\$0\.deviceID == peerDeviceID/);
   assert.match(ios, /verifyMembershipEpoch\(expected: epoch, peer: epoch\)[\s\S]*?membershipEpoch = epoch[\s\S]*?hubMemberJoined = true/);
   assert.match(ios, /guard keysConfirmed, hubMemberJoined, audio == nil/);
 });

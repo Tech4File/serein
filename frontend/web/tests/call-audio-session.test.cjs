@@ -306,7 +306,8 @@ test('audio module refuses unapproved network fallbacks and reports verified rea
   assert.match(source, /if \(muted\) samples\.fill\(0\);/);
   assert.match(source, /get mediaReady\(\) \{ return readyAnnounced; \}/);
   assert.doesNotMatch(source, /RTCPeerConnection|WebTransport|WebSocket|fetch\s*\(/);
-  assert.match(app, /callAudioSession\?\.receiveObject\(raw\)/);
+  assert.match(app, /audio\.receiveObject\(raw\)/);
+  assert.match(app, /audio === callAudioSession/);
   assert.match(app, /callAudioSession\?\.handleTrackEvent\(raw\)/);
   assert.match(app, /endpointSetupVerified\s*=\s*true/);
   // A level is a layout hint; it must never be logged, sent or persisted.

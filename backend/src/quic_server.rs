@@ -486,9 +486,12 @@ impl Connection {
         if h3.is_none() {
             // Require room for the maximum supported live object and the H3
             // association prefix; a reliable-only session is not a call carrier.
+            // The 1000-byte H3 budget already includes the association prefix.
+            // Our QUIC DATAGRAM encoder adds a one-byte type and a two-byte length.
+            let required = quic::webtransport_datagram::MAX_WEBTRANSPORT_DATAGRAM_BYTES as u64 + 3;
             let mut driver = H3CallConnection::new(
                 webtransport_dispatch_id(cid), self.peer, route.authority.clone(),
-                route.path.clone(), route.origin.clone(), endpoint.peer_max_datagram_frame_size() >= 1011,
+                route.path.clone(), route.origin.clone(), endpoint.peer_max_datagram_frame_size() >= required,
             ).map_err(|_| ())?;
             for frame in driver.start().map_err(|_| ())? {
                 result.outbound.extend(encode_webtransport_frame(endpoint, frame)?);

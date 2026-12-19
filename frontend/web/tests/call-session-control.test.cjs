@@ -109,7 +109,8 @@ test('Web QUIC call setup authenticates pinned peers and runs both endpoint key-
   const app = fs.readFileSync(path.resolve(__dirname, '../app.js'), 'utf8');
   assert.match(app, /SereinCallControlConsumer\.create\(/);
   assert.match(app, /SereinCallHandshakeCoordinator\.create\(/);
-  assert.match(app, /callControlConsumer\.consume\(event\)/);
+  // Require the same captured consumer after the active-call guard. Whitespace accepts LF or CRLF.
+  assert.match(app, /const (\w+)\s*=\s*callControlConsumer;\s*if\s*\(!\1\s*\|\|\s*activeCallState\?\.callId\s*!==\s*event\.call_id\s*\|\|\s*activeCallState\.ending\)\s*continue;\s*const \w+\s*=\s*activeCallState;\s*try\s*\{\s*await \1\.consume\(event\)/);
   assert.match(app, /peer\.signingTrusted/);
   assert.match(app, /signingPublicSec1,\s*signingFingerprint/);
   assert.match(app, /sendSignedControlWire\(wire\)/);

@@ -176,7 +176,7 @@ impl WebTransportCallBridge {
         Ok(frame)
     }
     /// The dispatcher must still authorize the exact call, epoch and track.
-    pub fn receive_datagram(&mut self, bytes: &[u8]) -> Result<QuicServerEvent, BridgeError> {
+    pub fn receive_datagram(&self, bytes: &[u8]) -> Result<QuicServerEvent, BridgeError> {
         if self.state != State::Authenticated {
             return Err(BridgeError::InvalidState);
         }

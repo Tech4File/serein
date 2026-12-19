@@ -1,0 +1,45 @@
+# Keep LF in every checkout, including Windows. Source-assertion tests, shell scripts,
+# generated-file checks, and version checks compare exact text.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.rs text eol=lf
+*.java text eol=lf
+*.swift text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.svg text eol=lf
+*.sql text eol=lf
+*.pbxproj text eol=lf
+*.xcscheme text eol=lf
+*.b64 text eol=lf
+VERSION text eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.wasm binary
+*.zip binary
+*.jar binary
+*.der binary
+*.jks binary
+*.keystore binary
+*.p12 binary
+*.ttf binary
+*.woff binary
+*.woff2 binary
+*.pdf binary

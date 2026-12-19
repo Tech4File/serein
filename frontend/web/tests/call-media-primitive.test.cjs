@@ -199,7 +199,8 @@ test('WASM two-party handshake verifies transcript signatures, confirms both lay
   const random = length => webcrypto.getRandomValues(new Uint8Array(length));
   const initiatorId = random(16), responderId = random(16);
   const transcript = await core.createCallHandshakeTranscript({
-    callId: random(16), membershipEpoch: 1, relayNonce: random(32), mediaProfile: 1,
+    // Packed Opus audio + VP8 video: this test creates both media kinds.
+    callId: random(16), membershipEpoch: 1, relayNonce: random(32), mediaProfile: 0x0101,
     initiatorDeviceId: initiatorId,
     initiatorLayer1Public: initiator.publicKeys.layer1, initiatorLayer2Public: initiator.publicKeys.layer2,
     initiatorSigningPublicSec1: initiatorSigner,

@@ -15,7 +15,8 @@ test('the Web call flow is gated by the shared core call lifecycle', () => {
   assert.match(app, /finally\s*\{\s*callBytes\.fill\(0\);\s*localBytes\.fill\(0\);\s*\}/);
   // every setup gate is claimed only from verified evidence
   assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.inviteDelivered\(callPeerDeviceId\(activeCallState\)\)\)/);
-  assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*\{\s*if\s*\(activeCallState\?\.isCaller\s*&&\s*lifecycle\.phase\s*===\s*'ringing'\)\s*lifecycle\.answerWon\(winner\);\s*\}\);/);
+  assert.match(app, /if\s*\(lifecycle\.phase === 'creating' \|\| lifecycle\.phase === 'ringing'\) lifecycle\.inviteDelivered\(winner\);\s*if\s*\(activeCallState\?\.isCaller\s*&&\s*lifecycle\.phase\s*===\s*'ringing'\)\s*lifecycle\.answerWon\(winner\);/);
+  assert.match(app, /!call\.invitedDeviceIds\.includes\(peerDeviceId\)/);
   assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.peerIdentityVerified\(\)\)/);
   assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.verifyMembershipEpoch\(epoch,\s*epoch\)\)/);
   assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.confirmLayer1\(\)\)/);
@@ -25,10 +26,19 @@ test('the Web call flow is gated by the shared core call lifecycle', () => {
   assert.match(app, /setActiveCallStatus\('CONNECTED · ENCRYPTED AUDIO BOTH WAYS'/);
   // every teardown path ends and frees the lifecycle
   assert.match(app, /function releaseCallLifecycle\(reason\)[\s\S]*?lifecycle\.end\(reason\)[\s\S]*?lifecycle\.close\(\)/);
-  assert.match(app, /releaseCallLifecycle\('remote_end'\)/);
+  assert.match(app, /async function finishActiveCall\(label, detail, reason = 'remote_end'\)[\s\S]*?releaseCallLifecycle\(reason\)/);
   assert.match(app, /releaseCallLifecycle\('media_failed'\)/);
   assert.match(app, /releaseCallLifecycle\('local_end'\)/);
   assert.match(app, /releaseCallLifecycle\('reconnect_expired'\)/);
+});
+
+test('Web records ring timeout and can end locally without a call transport', () => {
+  const app = read('frontend/web/app.js');
+  const deadlines = app.slice(app.indexOf('const callDeadlines'), app.indexOf('let incomingRingtone'));
+  assert.match(deadlines, /releaseCallLifecycle\('ring_timeout'\)/);
+  assert.doesNotMatch(deadlines, /releaseCallLifecycle\('ring_deadline'\)/);
+  const end = app.slice(app.indexOf('async function endCallControl'), app.indexOf('async function answerIncomingCall'));
+  assert.match(end, /if \(!callSessionControl\) \{\s*await finishActiveCall\([^\n]+, 'local_end'\);\s*return;\s*\}\s*call\.ending = true;/);
 });
 
 test('the Web call UI shows a live duration and real mute, with the OS owning speaker routing', () => {
@@ -66,8 +76,9 @@ test('all three clients bound transport loss with the shared reconnect handling'
   const androidWindow = read(`${androidDir}/SereinCallReconnectWindow.java`);
   // Web: a connected call keeps its confirmed endpoint handshake so both sides can
   // prove the call keys, then the shared reconnect driver must resume it.
-  assert.match(app, /const canResume\s*=\s*!!activeCallState\s*&&\s*callLifecycle\?\.phase\s*===\s*'connected'\s*&&\s*!!callHandshakeCoordinator\?\.mediaReady;/);
-  assert.match(app, /try\s*\{\s*callLifecycle\.beginReconnect\(\);\s*\}\s*catch\s*\{\s*\}/);
+  assert.match(app, /const canResume\s*=\s*!!call\s*&&\s*!call\.ending\s*&&\s*callLifecycle\?\.phase\s*===\s*'connected'\s*&&\s*!!callHandshakeCoordinator\?\.mediaReady;/);
+  assert.match(app, /if\s*\(canResume\s*&&\s*callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.beginReconnect\(\)\)\)/);
+  assert.match(app, /void attempt\.acceptPeerProof\(payload\)/, 'key verification must not block the poll loop that delivers track replies');
   assert.match(app, /setActiveCallStatus\('RECONNECTING · MEDIA PAUSED'/);
   assert.match(app, /\},\s*20000\);/);
   assert.match(app, /void attemptCallResume\(\);/);

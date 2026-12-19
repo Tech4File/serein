@@ -58,7 +58,7 @@ test('the receiver refuses to decode before its first keyframe', async () => {
     const delta = receiver.accept(frame({ keyframe: false }));
     assert.equal(delta.accepted, false, 'a delta frame before any keyframe must be dropped, not decoded');
     assert.equal(delta.keyframe, false);
-    assert.deepEqual(Array.from(delta.payload), [1, 2, 3, 4], 'the payload is still handed back for inspection');
+    assert.deepEqual(Array.from(delta.payload), [], 'refused payload must not be exposed as decodable media');
     assert.deepEqual(countersOf(receiver), { accepted: 0, refused: 1, keyframes: 0 });
 
     const key = receiver.accept(frame({ keyframe: true, payload: [9, 9] }));

@@ -312,9 +312,11 @@ mod tests {
             if let Some(alias) = alias { value["track_alias"] = json!(alias); }
             value
         };
-        let mut fresh = WebCall::new([7; 16]).unwrap();
+        // UUID version/variant bits mean the textual identifier is not [7; 16].
+        let own_bytes = uuid(own).unwrap();
+        let mut fresh = WebCall::new(own_bytes).unwrap();
         assert!(fresh.request(&request("publish", own, Some(1))).is_err(), "no request before device admission");
-        let mut client = authenticated([7; 16]);
+        let mut client = authenticated(own_bytes);
         assert!(client.request(&request("publish", peer, Some(1))).is_err(), "cannot publish another device's track");
         assert!(client.request(&request("subscribe", own, None)).is_err(), "cannot subscribe to its own track");
         assert!(client.request(&request("subscribe", peer, Some(3))).is_err(), "subscriber never picks an alias");
@@ -324,7 +326,7 @@ mod tests {
         assert!(client.request(&request("subscribe", peer, None)).is_err(), "duplicate pending subscription");
         assert_eq!(client.response(99, &[0]).unwrap(), Value::Null, "unknown stream is a late, ignored response");
         assert!(client.object(1, 1, 1, &[0; 120]).is_err(), "no media before PUBLISH_OK");
-        client.clear([9; 16]);
+        client.clear(uuid(call).unwrap());
         assert!(client.pending.is_empty());
     }
 }

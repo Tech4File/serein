@@ -48,12 +48,14 @@ final class SereinAndroidCallController implements AutoCloseable {
     private volatile SereinCallControlConsumer consumer;
     private UUID activeCallId;
     private UUID activePeerDeviceId;
+    private List<String> invitedDeviceIds = java.util.Collections.emptyList();
     private int activeMediaMode;
     private boolean activeIsCaller;
     private long activeMembershipEpoch = 1;
     // A hub join may race ahead of the local endpoint confirmations. It is
     // retained only for this active call and validated against the setup epoch.
     private long pendingJoinedEpoch;
+    private JSONObject pendingJoinedEvent;
     private boolean hubMemberJoined;
     private boolean endpointKeysConfirmed;
     private boolean endpointReadyNotified;
@@ -154,11 +156,15 @@ final class SereinAndroidCallController implements AutoCloseable {
             synchronized (callLock) {
                 requireNoActiveCall();
                 activeCallId = callId; activeMediaMode = mediaMode; activeIsCaller = true; cameraWanted = mediaMode == 2;
-                pendingJoinedEpoch = 0; hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false;
+                invitedDeviceIds = new ArrayList<>(eligible);
+                pendingJoinedEpoch = 0; pendingJoinedEvent = null; hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false;
             }
             try {
                 UUID created = control.createOneToOne(callId, engine.contactId(), eligible, mediaMode);
-                synchronized (callLock) { if (callId.equals(activeCallId)) activePeerDeviceId = UUID.fromString(control.lastRecipientDeviceId()); }
+                synchronized (callLock) {
+                    if (callId.equals(activeCallId) && activePeerDeviceId == null)
+                        activePeerDeviceId = UUID.fromString(control.lastRecipientDeviceId());
+                }
                 return created;
             } catch (Exception failure) { clearCallState(callId); throw failure; }
         });
@@ -173,7 +179,7 @@ final class SereinAndroidCallController implements AutoCloseable {
             requireMicrophonePermission();
             boolean video = withVideo && "video".equals(event.optString("media_mode"));
             if (video && (!nativeVideoAvailable || !cameraGranted())) throw new SecurityException("Camera permission is required to answer with video.");
-            synchronized (callLock) { requireNoActiveCall(); activeCallId = callId; activePeerDeviceId = callerDevice; activeMediaMode = video ? 2 : 1; cameraWanted = video; activeIsCaller = false; activeMembershipEpoch = event.getLong("membership_epoch"); pendingJoinedEpoch = 0; hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false; }
+            synchronized (callLock) { requireNoActiveCall(); activeCallId = callId; activePeerDeviceId = callerDevice; activeMediaMode = video ? 2 : 1; cameraWanted = video; activeIsCaller = false; activeMembershipEpoch = event.getLong("membership_epoch"); pendingJoinedEpoch = 0; pendingJoinedEvent = null; hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false; }
             try { control.answerInvite(event, video); return null; }
             catch (Exception failure) { clearCallState(callId); throw failure; }
         });
@@ -466,8 +472,8 @@ final class SereinAndroidCallController implements AutoCloseable {
                 if (activeCallId == null || !activeCallId.equals(eventCallId) || handshake != null) return;
                 startHandshakeLocked(event);
                 if (pendingJoinedEpoch != 0) {
-                    applyJoinedEpochLocked(pendingJoinedEpoch);
-                    pendingJoinedEpoch = 0;
+                    applyJoinedEpochLocked(pendingJoinedEpoch, pendingJoinedEvent);
+                    pendingJoinedEpoch = 0; pendingJoinedEvent = null;
                 }
             }
             drainSetupControls();
@@ -478,13 +484,15 @@ final class SereinAndroidCallController implements AutoCloseable {
             synchronized (callLock) {
                 if (activeCallId == null || !activeCallId.equals(eventCallId)) return;
                 long joinedEpoch = event.getLong("membership_epoch");
-                if (joinedEpoch <= 0 || hubMemberJoined || pendingJoinedEpoch != 0)
+                if (joinedEpoch <= activeMembershipEpoch) return; // reordered stale snapshot
+                if (hubMemberJoined || pendingJoinedEpoch != 0 || joinedEpoch != activeMembershipEpoch + 1)
                     throw new SecurityException("Duplicate or invalid hub membership epoch.");
                 if (handshake == null || callLifecycle == null) {
                     // Do not infer readiness or change the handshake transcript epoch.
                     pendingJoinedEpoch = joinedEpoch;
+                    pendingJoinedEvent = new JSONObject(event.toString());
                 } else {
-                    applyJoinedEpochLocked(joinedEpoch);
+                    applyJoinedEpochLocked(joinedEpoch, event);
                 }
             }
             notifyEndpointReadyIfPossible();
@@ -506,7 +514,9 @@ final class SereinAndroidCallController implements AutoCloseable {
                 return;
             }
             if (verified.kind == 11) {
-                try { synchronized (callLock) { acceptMediaReadinessLocked(verified); } }
+                try { synchronized (callLock) {
+                    if (verified.callId.equals(activeCallId)) acceptMediaReadinessLocked(verified);
+                } }
                 finally { Arrays.fill(verified.payload, (byte) 0); }
                 return;
             }
@@ -544,9 +554,23 @@ final class SereinAndroidCallController implements AutoCloseable {
     }
 
     /** Called only with the call lock and an initialized, pinned setup transcript. */
-    private void applyJoinedEpochLocked(long joinedEpoch) {
-        if (callLifecycle == null || handshake == null || joinedEpoch <= activeMembershipEpoch)
+    private void applyJoinedEpochLocked(long joinedEpoch, JSONObject event) {
+        if (callLifecycle == null || handshake == null || event == null || activePeerDeviceId == null
+                || joinedEpoch != activeMembershipEpoch + 1)
             throw new SecurityException("Hub membership epoch did not advance after authenticated setup.");
+        String peerUser = activeIsCaller ? engine.contactId() : event.optString("caller_user_id", "");
+        JSONArray participants = event.optJSONArray("participants");
+        int joined = 0; boolean local = false, peer = false;
+        for (int i = 0; participants != null && i < participants.length(); i++) {
+            JSONObject participant = participants.optJSONObject(i);
+            if (participant == null || !participant.optBoolean("joined")) continue;
+            joined++;
+            String user = participant.optString("user_id"), device = participant.optString("device_id");
+            local |= engine.localUserId().equals(user) && engine.localDeviceId().equals(device);
+            peer |= peerUser.equals(user) && activePeerDeviceId.toString().equals(device);
+        }
+        if (joined != 2 || !local || !peer)
+            throw new SecurityException("Hub membership does not match the authenticated endpoint pair.");
         callLifecycle.verifyMembershipEpoch(joinedEpoch, joinedEpoch);
         activeMembershipEpoch = joinedEpoch;
         hubMemberJoined = true;
@@ -663,6 +687,8 @@ final class SereinAndroidCallController implements AutoCloseable {
         if (callerDevice.equals(localDevice)) {
             peerUser = UUID.fromString(engine.contactId());
             peerDevice = findContactDevice(event, peerUser);
+            if (!invitedDeviceIds.contains(peerDevice.toString()))
+                throw new SecurityException("The answering device was not in the invitation targets.");
         } else {
             peerDevice = callerDevice;
         }
@@ -670,7 +696,8 @@ final class SereinAndroidCallController implements AutoCloseable {
         SereinChatEngine.Peer pinned = engine.pinnedCallPeer(peerUser.toString(), peerDevice.toString());
         if (pinned == null || pinned.signingPublicJwk == null) throw new SecurityException("Call peer is not a locally pinned device identity.");
         activePeerDeviceId = peerDevice;
-        activeMembershipEpoch = event.getLong("membership_epoch");
+        if (event.getLong("membership_epoch") != activeMembershipEpoch)
+            throw new SecurityException("The answer does not match the invitation epoch.");
         if (callLifecycle == null) {
             byte[] callBytes = uuidBytes(activeCallId), localBytes = uuidBytes(localDevice), deliveredDevice = null;
             try {
@@ -762,7 +789,9 @@ final class SereinAndroidCallController implements AutoCloseable {
             readyCall = activeCallId;
             readyMode = activeMediaMode;
         }
-        main.post(() -> { if (!closed.get()) listener.onEndpointKeysConfirmed(readyCall, readyMode); });
+        main.post(() -> {
+            if (!closed.get() && readyCall.equals(currentCallId())) listener.onEndpointKeysConfirmed(readyCall, readyMode);
+        });
     }
 
     private void failCurrentMedia(String message) {
@@ -812,11 +841,14 @@ final class SereinAndroidCallController implements AutoCloseable {
             closeVideoLocked();
             cameraWanted = false;
             old = handshake; handshake = null;
+            outboundAudioHandle = null;
+            inboundAudioHandle = null;
             oldMedia = mediaController; mediaController = null;
             oldLifecycle = callLifecycle; callLifecycle = null;
             if (activeCallId != null && currentConsumer != null) currentConsumer.forgetCall(activeCallId);
             activeCallId = null; activePeerDeviceId = null; activeMediaMode = 0; activeIsCaller = false; activeMembershipEpoch = 1;
-            pendingJoinedEpoch = 0; hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false;
+            invitedDeviceIds = java.util.Collections.emptyList();
+            pendingJoinedEpoch = 0; pendingJoinedEvent = null; hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false;
             for (SereinCallControlConsumer.VerifiedControl pending : deferredSetupControls) Arrays.fill(pending.payload, (byte) 0);
             deferredSetupControls.clear();
         }

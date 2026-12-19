@@ -53,6 +53,18 @@ test('session close and oversized incoming datagrams fail closed exactly once', 
   assert.equal(io.closed, true); assert.equal(failures.length, 1);
   assert.match(failures[0], /budget/);
 });
+test('a session closed before ready rejects admission without waiting for the setup timeout', async () => {
+  class ClosedBeforeReady extends FakeTransport {
+    constructor(...args) {
+      super(...args);
+      this.ready = new Promise(() => {});
+      this.resolveClosed();
+    }
+  }
+  await assert.rejects(IO.open(options({ WebTransportCtor: ClosedBeforeReady, timeoutMs: 100 })), /closed before ready/);
+  assert.equal(latest.didClose, true);
+});
+
 test('limits concurrent streams and releases a closed stream slot', async () => {
   const io = await IO.open(options());
   const streams = await Promise.all(Array.from({ length: 16 }, () => io.openBidirectional()));

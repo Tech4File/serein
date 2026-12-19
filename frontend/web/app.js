@@ -1139,9 +1139,24 @@
     onExpire: async ({ callId, phase }) => {
       if (phase === 'ringing') {
         if (activeCallState?.callId === callId) {
-          const call = activeCallState;
-          try { if (callSessionControl) { if (call.isCaller) await callSessionControl.endCall({ callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) }); else await callSessionControl.leaveCall({ callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) }); } } catch { }
-          await finishActiveCall('CALL EXPIRED', 'No eligible device answered within 120 seconds. The signed call request was ended locally and any available hub end request was sent.');
+          const call = activeCallState, control = callSessionControl;
+          if (call.ending) return;
+          call.ending = true;
+          stopCallVideoPlane();
+          stopCallMediaReadiness();
+          releaseCallLifecycle('ring_timeout');
+          stopCallDuration();
+          const peerDeviceId = callPeerDeviceId(call);
+          if (callAudioSession) { const audio = callAudioSession; callAudioSession = null; await audio.stop().catch(() => { }); }
+          if (activeCallState !== call) return;
+          clearCallHandshake(call.callId);
+          try { if (control && control === callSessionControl) { if (call.isCaller) await control.endCall({ callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: peerDeviceId }); else await control.leaveCall({ callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: peerDeviceId }); } } catch { }
+          if (activeCallState !== call) return;
+          activeCallState = null;
+          renderCallPreviewMinibar();
+          $('callStartControl').textContent = 'Start call request'; $('callStartControl').disabled = false;
+          $('callPreviewAudio').disabled = false; $('callPreviewVideo').disabled = false;
+          showCallTerminal({ title: 'CALL EXPIRED', reason: 'No eligible device answered within 120 seconds. Local media and the shared call lifecycle were stopped, and a signed hub end/leave request was sent when the session was available.', canRetry: true, contactId: call.contactId, mediaKind: call.mediaMode || 1 });
         } else if (incomingCallState?.call_id === callId) {
           stopIncomingRingtone('ring_deadline'); incomingCallState = null; resetIncomingAnswerControl(); const dialog = $('callIncomingDialog'); if (dialog?.open) dialog.close();
           $('callControlStatus').textContent = 'This incoming invitation reached its 120-second ring deadline and was dismissed.';
@@ -1640,7 +1655,14 @@
         throw new Error('Reconnect proof does not match the active peer and epoch.');
       // The consumer already verified the signature, pinned identity, route, and
       // replay for this envelope; the payload is the canonical [0x52, nonce, tag].
-      await callRejoinSession.acceptPeerProof(message.payload);
+      const attempt = callRejoinSession, call = activeCallState;
+      // Audio restart can wait for track replies from this same poll loop.
+      // Don't hold the event pump while the verified proof starts that work.
+      const payload = message.payload.slice();
+      void attempt.acceptPeerProof(payload).catch(error => {
+        if (activeCallState === call && callRejoinSession === attempt && !call.ending)
+          void failEndpointCallSetup(error);
+      }).finally(() => payload.fill(0));
       return;
     }
     const handshake = callHandshakeCoordinator, call = activeCallState;
@@ -1652,11 +1674,18 @@
       call.videoProfile = handshake.videoProfile;
       const epoch = activeCallState?.membershipEpoch || 1;
       const winner = activeCallState?.isCaller ? activeCallState?.recipientDeviceId : state.device?.id;
-      if (winner) callLifecycleGate(lifecycle => { if (activeCallState?.isCaller && lifecycle.phase === 'ringing') lifecycle.answerWon(winner); });
-      callLifecycleGate(lifecycle => lifecycle.peerIdentityVerified());
-      callLifecycleGate(lifecycle => lifecycle.verifyMembershipEpoch(epoch, epoch));
-      callLifecycleGate(lifecycle => lifecycle.confirmLayer1());
-      callLifecycleGate(lifecycle => lifecycle.confirmLayer2());
+      if (winner && !callLifecycleGate(lifecycle => {
+        if (!call.isCaller) return;
+        // Other eligible devices can win. This winner was checked against the
+        // signed invite targets and has now confirmed the pinned handshake.
+        if (lifecycle.phase === 'creating' || lifecycle.phase === 'ringing') lifecycle.inviteDelivered(winner);
+        if (activeCallState?.isCaller && lifecycle.phase === 'ringing') lifecycle.answerWon(winner);
+      })) throw new Error('The shared lifecycle refused the verified answer.');
+      if (!callLifecycleGate(lifecycle => lifecycle.peerIdentityVerified())
+        || !callLifecycleGate(lifecycle => lifecycle.verifyMembershipEpoch(epoch, epoch))
+        || !callLifecycleGate(lifecycle => lifecycle.confirmLayer1())
+        || !callLifecycleGate(lifecycle => lifecycle.confirmLayer2()))
+        throw new Error('The shared lifecycle refused the confirmed endpoint setup.');
       if (call.mediaMode === 2 && !call.videoProfile) {
         call.mediaMode = 1;
         setCallPreviewMode(1);
@@ -1673,7 +1702,13 @@
     const peerDeviceId = call.isCaller
       ? event.participants?.find(item => item?.user_id === call.contactId)?.device_id
       : (event.caller_device_id || call.callerDeviceId);
-    if (!peerDeviceId || peerDeviceId === state.device.id) throw new Error('Hub winner device does not match an eligible remote endpoint.');
+    if (!peerDeviceId || peerDeviceId === state.device.id
+      || event.membership_epoch !== call.membershipEpoch
+      || (call.isCaller ? !call.invitedDeviceIds.includes(peerDeviceId)
+        : peerUserId !== call.contactId || peerDeviceId !== call.callerDeviceId
+          || !event.participants?.some(member => member.user_id === state.user.id && member.device_id === state.device.id)))
+      throw new Error('The hub answer does not match the invitation’s device or epoch.');
+    const control = callSessionControl;
     const peer = await resolvePinnedCallDevice(peerUserId, peerDeviceId);
     const relayNonce = event.relay_nonce_b64;
     if (typeof relayNonce !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(relayNonce)) throw new Error('Hub call nonce is malformed.');
@@ -1698,13 +1733,18 @@
         initiator: !!call.isCaller, localDeviceId: state.device.id, peerDeviceId,
         localSigningKeyPair: { privateKey: state.deviceKeyPair.signingPrivateKey, publicJwk: state.deviceKeyPair.signingPublicJwk },
         peerSigningPublicJwk: peer.signingPublicJwk,
-        sendControl: wire => callSessionControl.sendSignedControlWire(wire),
+        sendControl: wire => {
+          if (activeCallState !== call || call.ending || callSessionControl !== control)
+            throw new Error('The call setup session has changed.');
+          return control.sendSignedControlWire(wire);
+        },
       });
       callHandshakeCoordinator = coordinator; callHandshakeCallId = call.callId;
       if (call.isCaller) call.recipientDeviceId = peerDeviceId; else call.callerDeviceId = peerDeviceId;
       call.membershipEpoch = event.membership_epoch;
       await coordinator.begin();
-      setActiveCallStatus('CONNECTING · ENDPOINT KEY SETUP', 'Fresh endpoint key shares are being exchanged over the authenticated QUIC/MOQT hub. Media is not ready.');
+      if (activeCallState === call && !call.ending && callSessionControl === control)
+        setActiveCallStatus('CONNECTING · ENDPOINT KEY SETUP', 'Fresh endpoint key shares are being exchanged over the authenticated QUIC/MOQT hub. Media is not ready.');
     } finally { nonce.fill(0); peer.signingPublicSec1.fill(0); peer.signingFingerprint.fill(0); }
   }
   async function ensureCallSession() {
@@ -1750,19 +1790,29 @@
           throw new Error('Call companion did not report how many inbound media objects it delivered.');
         callCompanionReceivedObjects = (callCompanionReceivedObjects || 0) + batch.received_objects;
         for (const raw of batch.events) {
+          if (generation !== callSessionGeneration || callSessionTransport !== transport) return;
           if (raw?.kind === 'object') {
+            const call = activeCallState, audio = callAudioSession, video = callVideoMediaChannel;
+            if (!call || call.ending) continue;
             // Route by the object's own declared media kind, exactly as the relay stamped it.
             // Audio and video are separate pipelines and separate evidence: an object that
             // this page cannot attribute is not counted as either.
             const kind = await callObjectMediaKind(raw, control);
-            if (kind === MEDIA_KIND_VIDEO) {
+            if (activeCallState !== call || call.ending || callSessionTransport !== transport) continue;
+            if (kind === MEDIA_KIND_VIDEO && video && video === callVideoMediaChannel) {
               callMediaEvidence?.noteObject(kind);
-              try { await callVideoMediaChannel?.receiveObject(raw); } catch (error) { callMediaEvidence?.noteVideoBlocked(error.message || 'video object rejected'); }
+              try { await video.receiveObject(raw); } catch (error) {
+                if (activeCallState === call && video === callVideoMediaChannel)
+                  callMediaEvidence?.noteVideoBlocked(error.message || 'video object rejected');
+              }
               continue;
             }
-            if (kind !== MEDIA_KIND_AUDIO) continue;
+            if (kind !== MEDIA_KIND_AUDIO || !audio || audio !== callAudioSession) continue;
             callMediaEvidence?.noteObject(kind);
-            try { await callAudioSession?.receiveObject(raw); } catch (error) { if (activeCallState) await failEndpointCallSetup(error); }
+            try { await audio.receiveObject(raw); } catch (error) {
+              if (activeCallState === call && !call.ending && audio === callAudioSession)
+                await failEndpointCallSetup(error);
+            }
             continue;
           }
           if (['publish_ok', 'subscribe_ok', 'request_error'].includes(raw?.kind)) {
@@ -1780,46 +1830,62 @@
             }
             continue;
           }
+          if (generation !== callSessionGeneration || callSessionControl !== control) return;
           const event = control.decodeHubEvent(raw);
           if (!event) continue;
           if (event.kind === 'control') {
-            try { await callControlConsumer.consume(event); } catch (error) {
-              if (activeCallState?.callId === event.call_id) await failEndpointCallSetup(error);
-              else callControlConsumer.forgetCall(event.call_id);
+            const consumer = callControlConsumer;
+            if (!consumer || activeCallState?.callId !== event.call_id || activeCallState.ending) continue;
+            const call = activeCallState;
+            try { await consumer.consume(event); } catch (error) {
+              if (callSessionControl === control && activeCallState === call && !call.ending)
+                await failEndpointCallSetup(error);
             }
           } else await handleCallHubEvent(event);
         }
       } catch (error) {
-        if (generation !== callSessionGeneration) return;
+        if (generation !== callSessionGeneration || callSessionTransport !== transport) return;
+        const call = activeCallState;
         stopCallVideoPlane();
         callSessionTransport = null; callSessionControl = null; callControlConsumer?.close(); callControlConsumer = null;
-        if (callAudioSession) { await callAudioSession.stop().catch(() => { }); callAudioSession = null; }
-        const canResume = !!activeCallState && callLifecycle?.phase === 'connected' && !!callHandshakeCoordinator?.mediaReady;
+        stopCallMediaReadiness();
+        const audio = callAudioSession;
+        callAudioSession = null;
+        const stoppingAudio = audio?.stop().catch(() => { });
+        const canResume = !!call && !call.ending && callLifecycle?.phase === 'connected' && !!callHandshakeCoordinator?.mediaReady;
         // A connected call keeps its confirmed endpoint handshake (and therefore its
         // shared-core media sessions) so the endpoints can prove they still hold both
         // call key layers. Any other loss tears the handshake down immediately.
         if (!canResume) clearCallHandshake();
         control.close(); transport.dispose?.();
-        if (canResume) {
-          try { callLifecycle.beginReconnect(); } catch { }
+        if (canResume && callLifecycleGate(lifecycle => lifecycle.beginReconnect())) {
           stopCallDuration();
           setActiveCallStatus('RECONNECTING · MEDIA PAUSED', 'The authenticated QUIC session dropped. The shared call lifecycle entered its bounded reconnect window; the connected timer is paused and no audio is flowing.');
           callReconnectTimer = setTimeout(() => {
             callReconnectTimer = 0;
-            if (activeCallState && callLifecycle?.phase === 'reconnecting') {
+            if (activeCallState === call && !call.ending && callLifecycle?.phase === 'reconnecting') {
               setActiveCallStatus('RECONNECT FAILED · CALL ENDED', 'The authenticated QUIC session did not come back, or the peer did not prove the call keys, inside the reconnect window. The call was ended instead of pretending it is still connected.');
               endFailedCallReconnect();
             }
           }, 20000);
           void attemptCallResume();
-        } else if (activeCallState) { clearCallHandshake(); setActiveCallStatus('CALL TRANSPORT LOST · NOT CONNECTED', `The authenticated QUIC session closed. No media was connected. ${error.message || 'Retry the secure connection before placing another call.'}`); }
+        } else if (activeCallState === call && call && !call.ending) {
+          await finishActiveCall('CALL TRANSPORT LOST · NOT CONNECTED', `The authenticated QUIC session closed. ${error.message || 'Retry the secure connection before placing another call.'}`);
+        }
+        await stoppingAudio;
         return;
       }
     }
   }
   function endFailedCallReconnect() {
     const call = activeCallState;
+    if (!call || call.ending || callLifecycle?.phase !== 'reconnecting') return;
+    call.ending = true;
     stopCallVideoPlane();
+    stopCallMediaReadiness();
+    const audio = callAudioSession;
+    callAudioSession = null;
+    if (audio) void audio.stop().catch(() => { });
     if (callRejoinSession) { try { callRejoinSession.close(); } catch {/* ignore */ } callRejoinSession = null; }
     releaseCallLifecycle('reconnect_expired');
     clearCallHandshake();
@@ -1838,12 +1904,12 @@
     let control = null;
     try { control = await ensureCallSession(); }
     catch (error) {
-      if (activeCallState?.callId === call.callId && callLifecycle?.phase === 'reconnecting')
-        setActiveCallStatus('RECONNECT FAILED · CALL ENDED', `The authenticated QUIC session could not be re-established: ${error.message || 'transport unavailable'}.`);
+      if (activeCallState !== call || call.ending || callLifecycle?.phase !== 'reconnecting') return;
+      setActiveCallStatus('RECONNECT FAILED · CALL ENDED', `The authenticated QUIC session could not be re-established: ${error.message || 'transport unavailable'}.`);
       endFailedCallReconnect();
       return;
     }
-    if (!activeCallState || activeCallState.callId !== call.callId || callLifecycle?.phase !== 'reconnecting') return;
+    if (activeCallState !== call || call.ending || callLifecycle?.phase !== 'reconnecting') return;
     const trackRole = call.isCaller ? 0 : 1;
     let outbound, inbound;
     try {
@@ -1872,20 +1938,22 @@
         await restartCallAudioAfterReconnect(call);
       },
       onExpired: async reason => {
-        if (activeCallState?.callId === call.callId)
-          setActiveCallStatus('RECONNECT FAILED · CALL ENDED', `${reason}. The call was ended instead of pretending it is still connected.`);
+        if (activeCallState !== call || call.ending || callLifecycle?.phase !== 'reconnecting') return;
+        setActiveCallStatus('RECONNECT FAILED · CALL ENDED', `${reason}. The call was ended instead of pretending it is still connected.`);
         endFailedCallReconnect();
       },
       onStatus: (label, detail) => { if (activeCallState === call && callLifecycle?.phase === 'reconnecting') setActiveCallStatus(label, detail); },
     });
-    try { await callRejoinSession.begin(); }
+    const attempt = callRejoinSession;
+    try { await attempt.begin(); }
     catch (error) {
+      if (activeCallState !== call || call.ending || callRejoinSession !== attempt) return;
       setActiveCallStatus('RECONNECT FAILED · CALL ENDED', `The reconnect proof could not be sent over the re-established session: ${error.message || 'call-control failure'}.`);
       endFailedCallReconnect();
     }
   }
   async function restartCallAudioAfterReconnect(call) {
-    if (!activeCallState || activeCallState.callId !== call.callId) return;
+    if (activeCallState !== call || call.ending) throw new Error('Call ended during reconnect.');
     if (!callHandshakeCoordinator?.mediaReady || !callSessionTransport)
       throw new Error('The re-established session lost its confirmed endpoint media state.');
     if (callAudioSession?.started) return;
@@ -1910,9 +1978,9 @@
     // Set up the new proof attempt before the audio callbacks can fire.
     try {
       await startCallMediaReadiness(call);
-      if (activeCallState !== call || callAudioSession !== session) throw new Error('Call ended during reconnect.');
+      if (activeCallState !== call || call.ending || callAudioSession !== session) throw new Error('Call ended during reconnect.');
       await session.start();
-      if (activeCallState !== call || callAudioSession !== session) throw new Error('Call ended during reconnect.');
+      if (activeCallState !== call || call.ending || callAudioSession !== session) throw new Error('Call ended during reconnect.');
     } catch (error) {
       if (callAudioSession === session) { stopCallMediaReadiness(); callAudioSession = null; }
       await session.stop().catch(() => { });
@@ -1930,16 +1998,21 @@
     stopCallMediaReadiness(true);
     callDecodedInboundFrames = 0;
     if (!callAudioSession || !callSessionControl || !window.SereinCallMediaReadiness) throw new Error('Signed media readiness is unavailable.');
-    const peerDeviceId = callPeerDeviceId(call);
+    const peerDeviceId = callPeerDeviceId(call), control = callSessionControl, audio = callAudioSession;
     if (!peerDeviceId) throw new Error('The verified call peer is unavailable.');
+    const isCurrent = () => activeCallState === call && !call.ending && callSessionControl === control
+      && callAudioSession === audio && callMediaReadiness === readiness;
     const readiness = window.SereinCallMediaReadiness.create({
       core: window.SereinCore, callId: call.callId, membershipEpoch: call.membershipEpoch || 1,
       recipientDeviceId: peerDeviceId, mediaProfile: callAudioSession.mediaProfile,
-      sendBody: body => callSessionControl.sendMediaReadiness({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: peerDeviceId, body }),
-      onStatus: (label, detail) => setActiveCallStatus(label, detail),
-      onError: error => { if (activeCallState === call) void failEndpointCallSetup(error); },
+      sendBody: body => {
+        if (!isCurrent()) throw new Error('The media-readiness attempt is no longer active.');
+        return control.sendMediaReadiness({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: peerDeviceId, body });
+      },
+      onStatus: (label, detail) => { if (isCurrent()) setActiveCallStatus(label, detail); },
+      onError: error => { if (isCurrent()) void failEndpointCallSetup(error); },
       onMutual: () => {
-        if (!activeCallState || activeCallState.callId !== call.callId) return;
+        if (!isCurrent()) return;
         // The audio session can only decode what the QUIC companion really received.
         // If it decoded frames while the companion counted none, the pipeline is
         // lying and the call must not be claimed as Connected.
@@ -1953,6 +2026,7 @@
     });
     callMediaReadiness = readiness;
     await readiness.begin();
+    if (!isCurrent()) throw new Error('The media-readiness attempt is no longer active.');
     if (pendingCallMediaDeclaration) {
       const pending = pendingCallMediaDeclaration; pendingCallMediaDeclaration = null;
       try { if (pending.callId === call.callId) await readiness.acceptPeer(pending); }
@@ -2025,16 +2099,19 @@
     }
   }
   function toggleCallMorePanel() { $('callStageMorePanel').hidden ? setCallMorePanel(true) : setCallMorePanel(false); }
-  async function finishActiveCall(label, detail) {
-    const call = activeCallState; if (!call) return;
+  async function finishActiveCall(label, detail, reason = 'remote_end') {
+    const call = activeCallState; if (!call || call.ending) return;
     call.ending = true;
     stopCallVideoPlane();
+    stopCallDuration();
     stopCallMediaReadiness();
-    releaseCallLifecycle('remote_end');
+    releaseCallLifecycle(reason);
     callDeadlines?.cancel(call.callId);
-    const audioWasActive = !!callAudioSession?.started;
-    setActiveCallStatus(label, audioWasActive ? `${detail} Encrypted audio capture and playback are stopping.` : detail);
-    if (callAudioSession) { await callAudioSession.stop().catch(() => { }); callAudioSession = null; }
+    const audio = callAudioSession;
+    callAudioSession = null;
+    setActiveCallStatus(label, audio?.started ? `${detail} Encrypted audio capture and playback are stopping.` : detail);
+    if (audio) await audio.stop().catch(() => { });
+    if (activeCallState !== call) return;
     clearCallHandshake(call.callId);
     const terminal = { contactId: call.contactId, mediaKind: call.mediaMode || 1 };
     activeCallState = null; renderCallPreviewMinibar();
@@ -2046,9 +2123,10 @@
     showCallTerminal({ title: label, reason: detail, canRetry: true, ...terminal });
   }
   async function failEndpointCallSetup(error) {
-    const call = activeCallState; if (!call) return;
+    const call = activeCallState; if (!call || call.ending) return;
     call.ending = true;
     stopCallVideoPlane();
+    stopCallDuration();
     stopCallMediaReadiness();
     releaseCallLifecycle('media_failed');
     callDeadlines?.cancel(call.callId);
@@ -2201,7 +2279,7 @@
     }
   }
   function markWebCallConnected() {
-    if (!activeCallState) return;
+    if (!activeCallState || activeCallState.ending || !callMediaReadiness?.mutual || callLifecycle?.phase === 'connected') return;
     if (!callLifecycleGate(lifecycle => {
       if (lifecycle.phase === 'reconnecting') lifecycle.resumeConnected();
       else lifecycle.mediaReady();
@@ -2466,12 +2544,19 @@
       setActiveCallStatus('CONNECTING · ENDPOINT KEY SETUP', 'The other device accepted. Establishing pinned-device identity and independent endpoint key confirmations over QUIC/MOQT; media is not ready.');
       try { await startEndpointCallHandshake(event); } catch (error) { await failEndpointCallSetup(error); }
     } else if (event.kind === 'participant_joined') {
-      if (!Number.isSafeInteger(event.membership_epoch) || event.membership_epoch < (activeCallState.membershipEpoch || 1)) {
-        await failEndpointCallSetup(new Error('The hub returned an invalid or stale call membership epoch.'));
+      const call = activeCallState;
+      const epoch = call.membershipEpoch || 1;
+      if (call.ending || event.membership_epoch <= epoch) return;
+      const joined = event.participants.filter(participant => participant.joined);
+      const hasSeat = (userId, deviceId) => joined.some(participant =>
+        participant.user_id === userId && participant.device_id === deviceId);
+      if (call.hubMemberJoined || joined.length !== 2 || event.membership_epoch !== epoch + 1
+        || !hasSeat(state.user.id, state.device.id) || !hasSeat(call.contactId, callPeerDeviceId(call))) {
+        await failEndpointCallSetup(new Error('The hub membership update does not match this call’s endpoint devices and epoch.'));
         return;
       }
-      activeCallState.membershipEpoch = event.membership_epoch;
-      activeCallState.hubMemberJoined = true;
+      call.membershipEpoch = event.membership_epoch;
+      call.hubMemberJoined = true;
       if (!promoteWebEndpointReadiness()) setActiveCallStatus('CONNECTING · VERIFYING ENDPOINT KEYS', 'The hub admitted the peer; this device is still verifying the peer’s key confirmations. Audio is not connected.');
     } else if (event.kind === 'participant_reconnecting') {
       // A joined peer's transport dropped. The room is waiting inside the hub's
@@ -2531,7 +2616,7 @@
       await ensureCallSession();
       if (activeCallState || callPreviewState !== view || callReadinessMode !== mode || !$('callReadinessDialog').open) { button.disabled = false; return; }
       const callId = crypto.randomUUID(), recipientDeviceId = [...devices].sort()[0];
-      activeCallState = { callId, contactId: contact.id, name: contact.name || contact.username, mediaMode: mode, recipientDeviceId, isCaller: true, requestSent: false, membershipEpoch: 1, status: 'CALLING · REQUEST SENT' };
+      activeCallState = { callId, contactId: contact.id, name: contact.name || contact.username, mediaMode: mode, recipientDeviceId, invitedDeviceIds: devices, isCaller: true, requestSent: false, membershipEpoch: 1, status: 'CALLING · REQUEST SENT' };
       resetCallMediaEvidence();
       await ensureCallLifecycle(callId);
       callPreviewState = { ...(callPreviewState || {}), contactId: contact.id, name: contact.name || contact.username, mediaKind: mode, callId, minimized: false };
@@ -2692,7 +2777,7 @@
   }
   async function startCallAudio() {
     const button = $('callAudioStart');
-    if (!activeCallState || !callHandshakeCoordinator?.mediaReady || !callSessionTransport) {
+    if (!activeCallState?.endpointSetupVerified || activeCallState.ending || !callHandshakeCoordinator?.mediaReady || !callSessionTransport) {
       $('callControlStatus').textContent = 'Audio stays unavailable until both pinned endpoint key confirmations and the QUIC/MOQT session are ready.'; return;
     }
     if (callAudioSession?.started) { await endCallControl(); return; }
@@ -2712,19 +2797,19 @@
         onStatus: (label, detail) => { if (activeCallState === call) { setActiveCallStatus(label, detail); $('callControlStatus').textContent = detail; } },
         onLocalMediaReady: () => { if (activeCallState === call) callMediaReadiness?.noteLocalMedia({ encoderStarted: true, decoderReady: true }); },
         onInboundFrameDecoded: frames => { if (activeCallState !== call) return; if (Number.isInteger(frames) && frames >= 0) callDecodedInboundFrames = Math.max(callDecodedInboundFrames, frames); callMediaReadiness?.noteInboundFrameDecoded(frames); },
-        onReady: () => { if (activeCallState === call) markWebCallConnected(); },
+        // Local audio flow is evidence, not authority to update Connected.
       });
       callAudioSession = session;
       await startCallMediaReadiness(call);
-      if (activeCallState !== call || callAudioSession !== session) throw new Error('Call ended during audio setup.');
+      if (activeCallState !== call || call.ending || callAudioSession !== session) throw new Error('Call ended during audio setup.');
       await session.start();
-      if (activeCallState !== call || callAudioSession !== session) throw new Error('Call ended during audio setup.');
+      if (activeCallState !== call || call.ending || callAudioSession !== session) throw new Error('Call ended during audio setup.');
       refreshWebCallControls();
       button.textContent = 'End call';
     } catch (error) {
       if (callAudioSession === session && session) { stopCallMediaReadiness(); callAudioSession = null; }
       if (session) await session.stop().catch(() => { });
-      if (activeCallState === call) {
+      if (activeCallState === call && !call.ending) {
         setActiveCallStatus('AUDIO START FAILED · NOT CONNECTED', error.message || 'Audio capture or media setup failed.');
         $('callControlStatus').textContent = error.message || 'Audio capture or media setup failed.';
         button.textContent = 'Enable encrypted audio';
@@ -2732,33 +2817,41 @@
     } finally { button.disabled = false; }
   }
   async function endCallControl() {
-    await stopCallPip();
-    stopCallVideoPlane();
+    const call = activeCallState;
     const button = $('callStartControl'), status = $('callControlStatus');
-    if (!activeCallState || activeCallState.ending) return;
-    if (!callSessionControl) { await finishActiveCall('CALL ENDED', 'The transport is unavailable. Local media has been stopped.'); return; }
-    activeCallState.ending = true;
+    if (!call || call.ending) return;
+    if (!callSessionControl) {
+      await finishActiveCall('CALL ENDED', 'The transport is unavailable. Local media has been stopped.', 'local_end');
+      return;
+    }
+    call.ending = true;
+    stopCallVideoPlane();
+    stopCallDuration();
     paintCallDock();
     button.disabled = true; status.textContent = 'Stopping local audio and sending signed end/leave request…';
     const stoppedAudio = callAudioSession;
     callAudioSession = null;
     stopCallMediaReadiness();
+    const control = callSessionControl;
     if (stoppedAudio) await stoppedAudio.stop().catch(() => { });
     try {
-      const call = activeCallState;
-      if (call.isCaller) await callSessionControl.endCall({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) });
-      else await callSessionControl.leaveCall({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) });
-      setActiveCallStatus('ENDING · WAITING FOR HUB', callAudioSession?.started ? 'Signed end/leave request sent. Encrypted audio capture/playback is stopping.' : 'Signed end/leave request sent. No audio capture was active.');
-      if (callAudioSession) { await callAudioSession.stop().catch(() => { }); callAudioSession = null; }
+      if (activeCallState !== call) return;
+      if (callSessionControl !== control) throw new Error('The authenticated call session closed.');
+      if (call.isCaller) await control.endCall({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) });
+      else await control.leaveCall({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) });
+      if (activeCallState !== call) return;
       callDeadlines?.cancel(call.callId);
       clearCallHandshake(call.callId); releaseCallLifecycle('local_end'); activeCallState = null; renderCallPreviewMinibar();
       $('callAudioStart').disabled = true; $('callAudioStart').textContent = 'Enable encrypted audio';
       button.textContent = 'Start call request'; $('callPreviewAudio').disabled = false; $('callPreviewVideo').disabled = false;
       showCallTerminal({ title: 'CALL ENDED', reason: 'You ended this call. Capture, playback, endpoint media handles, and the shared call lifecycle were stopped.', canRetry: true, contactId: call.contactId, mediaKind: call.mediaMode || 1 });
     } catch (error) {
-      if (callAudioSession) { await callAudioSession.stop().catch(() => { }); callAudioSession = null; }
-      clearCallHandshake(activeCallState?.callId);
-      if (activeCallState) { activeCallState.ending = false; activeCallState.endpointSetupVerified = false; setActiveCallStatus('END REQUEST FAILED · LOCAL MEDIA STOPPED', `The signed hub teardown failed: ${error.message || 'QUIC session unavailable'}. Local capture/playback and endpoint media handles were stopped. Retry end/leave while the authenticated hub session is available.`); }
+      if (activeCallState !== call) return;
+      clearCallHandshake(call.callId);
+      releaseCallLifecycle('local_end');
+      call.ending = false;
+      call.endpointSetupVerified = false;
+      setActiveCallStatus('END REQUEST FAILED · LOCAL MEDIA STOPPED', `The signed hub teardown failed: ${error.message || 'QUIC session unavailable'}. Local capture/playback and endpoint media handles were stopped. Retry end/leave while the authenticated hub session is available.`);
       status.textContent = `End/leave request failed: ${error.message || 'QUIC session unavailable'}. Local audio has been stopped; retry hub teardown.`;
     }
     finally { button.disabled = false; }

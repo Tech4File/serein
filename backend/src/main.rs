@@ -1047,7 +1047,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     C::RevokeDevice { .. } | C::RevokeAll => None,
                 };
                 let delivered = match (browser_id, &browser_commands_tx) {
-                    (Some(true), Some(browser)) => browser.send(command).await.is_ok(),
+                    // Losing the optional browser listener must not shut down
+                    // the shared dispatcher or disconnect native callers.
+                    (Some(true), Some(browser)) => {
+                        let _ = browser.send(command).await;
+                        true
+                    }
                     // A browser-shaped ID with no browser socket is dropped.
                     (Some(true), None) => true,
                     (Some(false), _) => native_commands_tx.send(command).await.is_ok(),
@@ -2486,7 +2491,7 @@ fn reassemble_quic_media_fragment(
 ) -> Result<Option<Vec<u8>>, ()> {
     let now = Instant::now();
     if !session.allow_packet(payload.len(), now) {
-        return Err(());
+        return Ok(None);
     }
     let now_ms = call_packet_monotonic_ms();
     for reassembler in session.packet_reassemblers.values_mut() {
@@ -2526,14 +2531,18 @@ fn reassemble_quic_media_fragment(
         fragment.frame_len
     };
     if buffered.saturating_add(additional) > MAX_QUIC_CALL_MEDIA_REASSEMBLY_BYTES_PER_SESSION {
-        return Err(());
+        return Ok(None);
     }
-    let completed = session
+    let completed = match session
         .packet_reassemblers
         .get_mut(&publisher_alias)
         .ok_or(())?
         .push(payload, now_ms)
-        .map_err(|_| ())?;
+    {
+        Ok(frame) => frame,
+        Err(serein_core::call_packet::PacketError::InFlightLimit) => return Ok(None),
+        Err(_) => return Err(()),
+    };
     if completed.is_some() {
         let fragment = serein_core::call_packet::parse_fragment(payload).map_err(|_| ())?;
         if let Some(object_id) = fragment.object_id() {
@@ -2642,7 +2651,7 @@ async fn dispatch_quic_moqt_object(
     };
     // `true` means queued, `false` means the hub dropped it (duplicate, too old, rate or
     // queue bound). Neither is an endpoint error, so both are success here.
-    let Ok(_) = call_hub.relay_media_frame(RoutedMediaFrame {
+    let Ok(queued) = call_hub.relay_media_frame(RoutedMediaFrame {
         call_id: frame.call_id,
         membership_epoch: track.membership_epoch,
         sender_device_id: frame.sender_device_id,
@@ -2653,7 +2662,7 @@ async fn dispatch_quic_moqt_object(
     }) else {
         return Ok(false);
     };
-    Ok(true)
+    Ok(queued)
 }
 
 /// Push this device's queued media frames out to its live subscribers.
@@ -2836,8 +2845,7 @@ async fn dispatch_quic_call_control(
 fn signed_call_wake_target(wire: &[u8]) -> Option<Uuid> {
     let envelope = serein_core::call_control::SignedCallControl::decode(wire).ok()?;
     match envelope.kind() {
-        serein_core::call_control::CallControlKind::CreateCall
-        | serein_core::call_control::CallControlKind::AddMember => {
+        serein_core::call_control::CallControlKind::CreateCall => {
             Some(Uuid::from_bytes(*envelope.call_id()))
         }
         _ => None,
@@ -2959,6 +2967,10 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
                 return Err(());
             }
             let (mode, recipients) = decode_call_create_request(envelope.body()).ok_or(())?;
+            // A multi-recipient create must not bypass the staged group cutover gate.
+            if recipients.len() != 1 {
+                return Err(());
+            }
             let targets = directory
                 .create_targets(sender_user_id, &recipients)
                 .await?;
@@ -3096,56 +3108,30 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
             }
             .map_err(|_| ())
         }
-        // Add a contact to a call that is already live (the in-call add action).
-        // The sender must be a device that is actually joined, the relationship
-        // must already be an accepted contact pair, and the hub resolves the
-        // invitee's own authorized devices — a client cannot name them.
         CallControlKind::AddMember => {
-            let target_user_id =
-                decode_add_member_body(envelope.body()).ok_or(())?;
-            let target_user_id = Uuid::from_bytes(target_user_id);
+            let target_user_id = Uuid::from_bytes(decode_add_member_body(envelope.body()).ok_or(())?);
             if target_user_id == sender_user_id {
                 return Err(());
             }
-            let route = call_hub
-                .control_route(call_id, sender_user_id, sender_device_id, recipient_device_id)
+            // An invitation is addressed to an eligible device of the new contact,
+            // not to an existing room member. Keep the joined-media route strict.
+            let call = call_hub.active_media_call(call_id).map_err(|_| ())?;
+            let route = call.add_member_route(sender_user_id, sender_device_id, target_user_id, recipient_device_id)
                 .map_err(|_| ())?;
-            if route.recipient_device_id != recipient_device_id {
+            validate_call_control_envelope(wire, call_id, sender_device_id, route, &signing_key)
+                .map_err(|_| ())?;
+            if !directory_call_roster_is_authorized(call_hub, directory, call_id).await? {
                 return Err(());
             }
-            // A forged or misrouted add from a device that holds a seat is a
-            // compromise signal, not a typo: end the room for everyone.
-            if validate_call_control_envelope(
-                wire,
-                call_id,
-                sender_device_id,
-                route,
-                &signing_key,
-            )
-            .is_err()
-            {
-                let _ = call_hub.end_for_security_violation(call_id);
+            let targets = directory.create_targets(sender_user_id, &[target_user_id]).await?;
+            if !targets.iter().any(|(user, devices)| *user == target_user_id && devices.contains(&recipient_device_id)) {
                 return Err(());
             }
-            let targets = directory
-                .create_targets(sender_user_id, &[target_user_id])
-                .await?;
-            let Some((_, devices)) = targets.into_iter().find(|(user, _)| *user == target_user_id)
-            else {
-                return Err(());
-            };
-            if devices.is_empty() || !devices.contains(&recipient_device_id) {
-                return Err(());
-            }
-            call_hub
-                .invite_to_active_call(
-                    call_id,
-                    sender_user_id,
-                    sender_device_id,
-                    target_user_id,
-                    devices,
-                )
-                .map_err(|_| ())
+            // Valid but unsupported. Do not mutate the roster, ring the target,
+            // or disconnect an established call because a newer client tried Add Person.
+            // Enable delivery only when invitation replay protection and authenticated
+            // staged sender-key cutover are wired end to end.
+            Ok(())
         }
         CallControlKind::KeyShare
         | CallControlKind::KeyConfirmation
@@ -3403,6 +3389,7 @@ async fn pump_quic_call_events(
             .is_some_and(|(_, sessions)| sessions.is_empty())
         {
             connections.remove(&device_id);
+            state.call_hub.note_device_disconnected_everywhere(user_id, device_id);
         }
     }
     let live_connections = connections
@@ -3426,7 +3413,9 @@ async fn pump_quic_call_events(
         Err(_) => {
             // Authorization could not be refreshed; fail closed rather than leave
             // authenticated call transports alive on stale session state.
-            for (_, sessions) in connections.drain().map(|(_, entry)| entry) {
+            media_sessions.clear();
+            for (device_id, (user_id, sessions)) in connections.drain() {
+                state.call_hub.note_device_disconnected_everywhere(user_id, device_id);
                 for connection_id in sessions.into_keys() {
                     if commands
                         .send(quic_server::QuicServerCommand::Close { connection_id })
@@ -3464,16 +3453,18 @@ async fn pump_quic_call_events(
             {
                 return false;
             }
+            media_sessions.remove(&connection_id);
             if let Some((_, sessions)) = connections.get_mut(&device_id) {
                 sessions.remove(&connection_id);
             }
         }
-        if connections
-            .get(&device_id)
-            .is_some_and(|(_, sessions)| sessions.is_empty())
-        {
-            connections.remove(&device_id);
-            continue;
+        if let Some((user_id, sessions)) = connections.get(&device_id) {
+            if sessions.is_empty() {
+                let user_id = *user_id;
+                connections.remove(&device_id);
+                state.call_hub.note_device_disconnected_everywhere(user_id, device_id);
+                continue;
+            }
         }
         let Some((_, sessions)) = connections.get(&device_id) else {
             continue;
@@ -3632,9 +3623,17 @@ async fn quic_auth_dispatch_loop(
                     }
                 }
                 if failed {
-                    let _ = commands.send(quic_server::QuicServerCommand::Close { connection_id: event.connection_id.clone() }).await;
-                    if let Some((_, sessions)) = connections.get_mut(&device_id) { sessions.remove(&event.connection_id); }
+                    // Invalidate the route now, before processing any queued events from
+                    // this transport. Don't depend on a subsequent socket close notice.
+                    if let Some((_, sessions)) = connections.get_mut(&device_id) {
+                        sessions.remove(&event.connection_id);
+                        if sessions.is_empty() {
+                            connections.remove(&device_id);
+                            state.call_hub.note_device_disconnected_everywhere(user_id, device_id);
+                        }
+                    }
                     media_sessions.remove(&event.connection_id);
+                    let _ = commands.send(quic_server::QuicServerCommand::Close { connection_id: event.connection_id }).await;
                 }
             }
             _ = delivery.tick() => {
@@ -9349,6 +9348,48 @@ mod tests {
                 (recipient_user_id, callee_device_id)
             ]
         );
+        // Authorize a third account through a separate directory entry while the
+        // original caller/recipient relationship remains authorized.
+        struct AddDirectory<'a> {
+            pair: &'a TestCallDirectory,
+            target_user: Uuid,
+            target_device: Uuid,
+        }
+        impl QuicCallControlDirectory for AddDirectory<'_> {
+            async fn signing_key(&self, user: Uuid, device: Uuid) -> Result<Option<P256PublicJwk>, ()> {
+                self.pair.signing_key(user, device).await
+            }
+            async fn active_device_owner(&self, device: Uuid) -> Result<Option<Uuid>, ()> {
+                if device == self.target_device { return Ok(Some(self.target_user)); }
+                self.pair.active_device_owner(device).await
+            }
+            async fn create_targets(&self, sender: Uuid, targets: &[Uuid]) -> Result<Vec<(Uuid, Vec<Uuid>)>, ()> {
+                if sender != self.pair.caller_user_id || targets != [self.target_user] { return Err(()); }
+                Ok(vec![(self.target_user, vec![self.target_device])])
+            }
+            async fn relationships_authorized(&self, caller: Uuid, recipients: &[Uuid]) -> Result<bool, ()> {
+                self.pair.relationships_authorized(caller, recipients).await
+            }
+        }
+        let third = AddDirectory { pair: &directory, target_user: Uuid::from_u128(0x701), target_device: Uuid::from_u128(0x702) };
+        hub.poll(caller_device_id).unwrap();
+        hub.poll(callee_device_id).unwrap();
+        let add = |epoch, target_device| signed_test_call_control(
+            &key, CallControlKind::AddMember, call_id,
+            ControlRoute { membership_epoch: epoch, sender_device_id: caller_device_id, recipient_device_id: target_device },
+            [0x67; 32], serein_core::call_control::encode_add_member_body(*third.target_user.as_bytes()).to_vec(),
+        );
+        let valid = add(2, third.target_device);
+        assert_eq!(super::signed_call_wake_target(&valid), None);
+        dispatch_quic_call_control_with_directory(&hub, &third, caller_user_id, caller_device_id, &valid)
+            .await.expect("valid but unsupported: do not close the control connection");
+        for invalid in [add(1, third.target_device), add(2, Uuid::from_u128(0x703)), add(2, callee_device_id)] {
+            assert!(dispatch_quic_call_control_with_directory(&hub, &third, caller_user_id, caller_device_id, &invalid).await.is_err());
+        }
+        assert_eq!(hub.active_media_call(call_id).unwrap(), active_call);
+        assert!(hub.poll(third.target_device).unwrap().is_empty());
+        assert!(hub.poll(caller_device_id).unwrap().is_empty());
+        assert!(hub.poll(callee_device_id).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -10311,7 +10352,8 @@ mod tests {
             *call_id.as_bytes(),
             1,
             relay_nonce,
-            1,
+            // This integration test carries video, so negotiate Opus and VP8.
+            0x0101,
             *caller_device.as_bytes(),
             *caller_l1,
             *caller_l2,

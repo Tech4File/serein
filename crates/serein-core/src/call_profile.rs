@@ -41,13 +41,15 @@ pub const CALL_VIDEO_CAP_H264_BASELINE_AVCC: u8 = 1 << 1;
 /// Pack an audio profile and optional video profile into the existing transcript
 /// profile field. Low byte is audio; high byte is video (zero means audio-only).
 pub const fn pack_call_media_profiles(audio: u16, video: u16) -> Option<u16> {
-    if audio == CALL_AUDIO_PROFILE_OPUS || audio == CALL_AUDIO_PROFILE_PCM16 {
-        if video == 0 || video == CALL_VIDEO_PROFILE_VP8_640X480_15
-            || video == CALL_VIDEO_PROFILE_H264_BASELINE_AVCC_640X480_15 {
-            return Some((video << 8) | audio);
-        }
+    if (audio == CALL_AUDIO_PROFILE_OPUS || audio == CALL_AUDIO_PROFILE_PCM16)
+        && (video == 0
+            || video == CALL_VIDEO_PROFILE_VP8_640X480_15
+            || video == CALL_VIDEO_PROFILE_H264_BASELINE_AVCC_640X480_15)
+    {
+        Some((video << 8) | audio)
+    } else {
+        None
     }
-    None
 }
 
 pub const fn call_media_profiles_supported(packed: u16) -> bool {

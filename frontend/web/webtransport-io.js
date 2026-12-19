@@ -42,8 +42,9 @@
     const streams = new Set();
     const incomingReaders = [];
     let timeout;
-    // Observe an early rejection even if `ready` itself fails first.
-    Promise.resolve(transport.closed).catch(() => {});
+    const sessionClosed = Promise.resolve(transport.closed);
+    // Observe early rejection even if pin-option validation or ready fails first.
+    sessionClosed.catch(() => {});
     function shut() {
       if (closed) return;
       closed = true;
@@ -63,6 +64,7 @@
       if (hashes && !hashOptionRead) throw new Error('This browser does not support pinned WebTransport certificates.');
       await Promise.race([
         transport.ready,
+        sessionClosed.then(() => { throw new Error('WebTransport session closed before ready.'); }),
         new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('WebTransport connection timed out.')), timeoutMs); }),
       ]);
       if (transport.reliability !== 'supports-unreliable') throw new Error('The server did not negotiate unreliable QUIC datagrams.');
@@ -79,7 +81,7 @@
     }
     // Always observe both resolution and rejection; a clean remote close still
     // ends the transport, not a successful call or media-ready indication.
-    Promise.resolve(transport.closed).then(() => fail(new Error('WebTransport session closed.')), fail);
+    sessionClosed.then(() => fail(new Error('WebTransport session closed.')), fail);
     (async () => {
       try {
         while (!closed) {

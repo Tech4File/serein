@@ -49,6 +49,10 @@ def included(path: Path, output: Path) -> bool:
         return False
     if relative.parts and relative.parts[0] in PRIVATE_ROOT_PATHS:
         return False
+    # The ZIP writes its own fresh manifest. A previously extracted root
+    # manifest is a GitHub source artifact, not a second ZIP entry.
+    if relative.as_posix() == "ARCHIVE_MANIFEST.json":
+        return False
     if any(part in EXCLUDED_COMPONENTS for part in relative.parts):
         return False
     if path.suffix.lower() in EXCLUDED_SUFFIXES:

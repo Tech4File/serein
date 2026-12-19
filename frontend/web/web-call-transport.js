@@ -5,6 +5,8 @@
   const MAX_MEDIA_EVENTS = 256;
   const MAX_EVENTS = MAX_MEDIA_EVENTS + 128;
   const MAX_RESPONSE_BYTES = 8192;
+  // Leave two browser I/O slots for the incoming and outgoing control streams.
+  const MAX_PENDING_TRACK_REQUESTS = 14;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   const b64 = bytes => {
     let binary = '';
@@ -191,7 +193,7 @@
         ticket_only: true, server_identity_verified: true, transport: 'webtransport_h3_moqt_22' });
     }
     async function requestTrack(params) {
-      if (!authenticated || closed || requestStreams.size >= 16) throw new Error('Authenticated WebTransport session or stream capacity is unavailable.');
+      if (!authenticated || closed || requestStreams.size >= MAX_PENDING_TRACK_REQUESTS) throw new Error('Authenticated WebTransport session or stream capacity is unavailable.');
       let result;
       try { result = rust.request(params); }
       catch (error) { fail(error); throw error; }
@@ -199,15 +201,21 @@
         throw new Error('Shared Rust track request is malformed.');
       const wire = fromB64(result.wire_b64);
       let stream;
+      const streamId = result.request_stream_id;
+      // Count openings too: otherwise concurrent calls all pass the bound before
+      // any asynchronous browser stream creation resolves.
+      requestStreams.set(streamId, null);
       try {
         stream = await io.openBidirectional();
-        requestStreams.set(result.request_stream_id, stream);
+        if (closed) throw new Error('WebTransport closed while opening a track stream.');
+        requestStreams.set(streamId, stream);
         await stream.write(wire);
         await stream.finishWrite();
         void readRequestResponse(result.request_stream_id, stream);
       } catch (error) {
         wire.fill(0);
-        if (stream) { requestStreams.delete(result.request_stream_id); await stream.close().catch(() => {}); }
+        requestStreams.delete(streamId);
+        if (stream) await stream.close().catch(() => {});
         fail(error);
         throw error;
       }

@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = json.dumps({"status":"ready", "call_relay": {"enabled":True,
@@ -16,6 +17,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self, *args): pass
 
+@unittest.skipIf(os.name == "nt", "Requires a POSIX shell and executable fixtures; run in Linux CI or WSL")
 class CallDiagnosticTests(unittest.TestCase):
     def test_running_relay_is_not_mistaken_for_browser_readiness(self):
         server = http.server.HTTPServer(('127.0.0.1', 0), Handler)

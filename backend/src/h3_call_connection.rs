@@ -25,7 +25,8 @@ const MAX_UNI_BYTES: u64 = 1024 * 1024;
 const MAX_EARLY_CONNECT_FRAMES: usize = 64;
 const MAX_EARLY_CONNECT_BYTES: usize = 16 * 1024;
 const MAX_CONNECT_OFFSET: u64 = 32 * 1024;
-const MAX_CAPSULE_BYTES: usize = 1024;
+const MAX_CAPSULE_BYTES: usize = 4 + 1024; // error code + UTF-8 close reason
+const MAX_SESSION_DATA_BYTES: usize = MAX_CAPSULE_BYTES + 16; // capsule varint headers
 const CLOSE_WEBTRANSPORT_SESSION: u64 = 0x2843;
 const DRAIN_WEBTRANSPORT_SESSION: u64 = 0x78ae;
 
@@ -163,12 +164,16 @@ impl H3CallConnection {
                 fin,
                 data,
             } if stream_id & 3 == 0 => self.receive_bidi(stream_id, offset, fin, &data),
+            Frame::ResetStream { stream_id, .. } if Some(stream_id) == self.connect_id => {
+                // QUIC has already checked the reset's final size. A reset of
+                // the CONNECT stream ends this session just like FIN or CLOSE.
+                Ok(self.close().map(H3CallOutput::Event).into_iter().collect())
+            }
             Frame::Datagram(data) => {
-                let bridge = self.bridge.as_mut().ok_or(H3CallError::WrongState)?;
-                let event = bridge
-                    .receive_datagram(&data)
-                    .map_err(H3CallError::Bridge)?;
-                Ok(vec![H3CallOutput::Event(event)])
+                // Datagrams never create session state or cross device admission.
+                // Drop instead of queuing or turning loss/reordering into a control failure.
+                let Some(bridge) = self.bridge.as_ref() else { return Ok(Vec::new()); };
+                Ok(bridge.receive_datagram(&data).ok().map(H3CallOutput::Event).into_iter().collect())
             }
             _ => Err(H3CallError::InvalidFrame),
         }
@@ -406,7 +411,7 @@ impl H3CallConnection {
         loop {
             let Some((kind, a)) = take_value(&self.data_frames)? else { break; };
             let Some((size, b)) = take_value(&self.data_frames[a..])? else { break; };
-            if size > MAX_CAPSULE_BYTES as u64 { return Err(H3CallError::TooLarge); }
+            if size > MAX_SESSION_DATA_BYTES as u64 { return Err(H3CallError::TooLarge); }
             if kind == 1 || matches!(kind, 3 | 4 | 5 | 7 | 0xd | 0x41) { return Err(H3CallError::InvalidFrame); }
             let end = a + b + size as usize;
             if self.data_frames.len() < end { break; }
@@ -423,14 +428,15 @@ impl H3CallConnection {
                     if self.capsules.len() < finish { break; }
                     if capsule == CLOSE_WEBTRANSPORT_SESSION {
                         let body = &self.capsules[c + d..finish];
-                        if !(4..=1028).contains(&body.len()) || std::str::from_utf8(&body[4..]).is_err() {
+                        if body.len() < 4 || std::str::from_utf8(&body[4..]).is_err() {
                             return Err(H3CallError::InvalidFrame);
                         }
                         return Ok(true);
                     }
-                    if capsule == DRAIN_WEBTRANSPORT_SESSION {
-                        if len != 0 { return Err(H3CallError::InvalidFrame); }
-                        return Ok(true); // no other session can take over this connection
+                    // Drain is advisory. This owner never opens another session or
+                    // initiates request streams, so existing media/control may continue.
+                    if capsule == DRAIN_WEBTRANSPORT_SESSION && len != 0 {
+                        return Err(H3CallError::InvalidFrame);
                     }
                     self.capsules.drain(..finish);
                 }
@@ -625,8 +631,13 @@ mod tests {
         };
         assert_eq!(event.authenticated_user_id, Some(user));
         assert_eq!(event.object_datagrams, vec![object()]);
-        let closed = server.close().unwrap();
+        let output = server.receive(Frame::ResetStream {
+            stream_id: 0, application_error_code: 0, final_size: 0,
+        }).unwrap();
+        let [H3CallOutput::Event(closed)] = output.as_slice() else { panic!() };
         assert_eq!(closed.authenticated_device_id, Some(device));
+        assert!(closed.connection_closed);
+        assert!(server.close().is_none(), "close notification is emitted only once");
     }
     #[test]
     fn reordered_connect_waits_for_valid_settings_and_is_bounded() {
@@ -721,7 +732,7 @@ mod tests {
         }
     }
     #[test]
-    fn rejects_missing_settings_origin_and_unauthenticated_media() {
+    fn rejects_missing_settings_and_wrong_origin_and_drops_unauthenticated_media() {
         let mut no_settings = new_server();
         no_settings.start().unwrap();
         assert!(no_settings.receive(connect()).unwrap().is_empty());
@@ -753,10 +764,44 @@ mod tests {
         settings(&mut unauth);
         unauth.receive(connect()).unwrap();
         let data = webtransport_datagram::encode(0, &object().encode().unwrap()).unwrap();
-        assert!(matches!(
-            unauth.receive(Frame::Datagram(data)),
-            Err(H3CallError::Bridge(_))
-        ));
+        assert!(unauth.receive(Frame::Datagram(data)).unwrap().is_empty());
+        assert!(!unauth.is_closed());
+    }
+
+    #[test]
+    fn drain_does_not_close_but_a_complete_close_capsule_does() {
+        use serein_core::quic::encode_varint;
+
+        fn capsule(kind: u64, body: &[u8]) -> Vec<u8> {
+            let mut payload = Vec::new();
+            let mut scratch = [0; 8];
+            for value in [kind, body.len() as u64] {
+                let width = encode_varint(value, &mut scratch).unwrap();
+                payload.extend_from_slice(&scratch[..width]);
+            }
+            payload.extend_from_slice(body);
+            let mut frame = vec![0]; // H3 DATA
+            let width = encode_varint(payload.len() as u64, &mut scratch).unwrap();
+            frame.extend_from_slice(&scratch[..width]);
+            frame.extend_from_slice(&payload);
+            frame
+        }
+        let mut server = new_server();
+        server.start().unwrap();
+        settings(&mut server);
+        let request = connect();
+        let Frame::Stream { data: ref headers, .. } = request else { panic!() };
+        let offset = headers.len() as u64;
+        server.receive(request).unwrap();
+        let drain = capsule(DRAIN_WEBTRANSPORT_SESSION, &[]);
+        let close = capsule(CLOSE_WEBTRANSPORT_SESSION, &[0; 4]);
+        let close_offset = offset + drain.len() as u64;
+        assert!(server.receive(Frame::Stream { stream_id: 0, offset, fin: false, data: drain }).unwrap().is_empty());
+        assert!(!server.is_closed());
+        assert!(server.receive(Frame::Stream { stream_id: 0, offset: close_offset + 1, fin: false, data: close[1..].to_vec() }).unwrap().is_empty());
+        assert!(!server.is_closed());
+        assert!(server.receive(Frame::Stream { stream_id: 0, offset: close_offset, fin: false, data: close[..1].to_vec() }).unwrap().is_empty());
+        assert!(server.is_closed());
     }
     #[tokio::test]
     async fn encrypted_h3_connect_and_moqt_setup_cross_real_local_udp() {

@@ -188,17 +188,24 @@ async function makePair({ membershipEpoch = 3, localFrames = null } = {}) {
   });
 
   const capturedFrames = [];
+  const emitCapturedFrame = {};
+  let captureIndex = 0;
   const captureFactory = {
     probe: () => ({ supported: true, reason: null, missing: [] }),
-    createVideoCapture: async ({ onFrame }) => ({
-      start: async () => {
+    createVideoCapture: async ({ onFrame }) => {
+      const who = captureIndex++ === 0 ? 'a' : 'b';
+      const emit = () => {
         const frame = { displayWidth: 640, displayHeight: 480, closes: 0, close() { this.closes += 1; } };
         capturedFrames.push(frame);
         onFrame(frame, { done() {} });
-      },
-      stop() {},
-      stats: () => ({ captured: 1, delivered: 1, droppedForBackpressure: 0, trackEnded: false }),
-    }),
+      };
+      emitCapturedFrame[who] = emit;
+      return {
+        start: async () => emit(),
+        stop() {},
+        stats: () => ({ captured: 1, delivered: 1, droppedForBackpressure: 0, trackEnded: false }),
+      };
+    },
   };
 
   const rendered = { a: [], b: [] };
@@ -237,7 +244,7 @@ async function makePair({ membershipEpoch = 3, localFrames = null } = {}) {
 
   endpoints.a = await SereinVideoCall.startVideoCall(options('a'));
   endpoints.b = await SereinVideoCall.startVideoCall(options('b'));
-  return { core, win, endpoints, state, sent, demandsAtoB, rendered, capturedFrames };
+  return { core, win, endpoints, state, sent, demandsAtoB, rendered, capturedFrames, emitCapturedFrame };
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 5));
@@ -269,7 +276,7 @@ test('local preview receives the captured frame before it is released, not the d
 });
 
 test('a decode failure on one side produces a demand the other side honours', async () => {
-  const { endpoints, state, demandsAtoB, rendered } = await makePair();
+  const { endpoints, state, demandsAtoB, rendered, emitCapturedFrame } = await makePair();
   try {
     await endpoints.a.start();
     await settle();
@@ -277,7 +284,7 @@ test('a decode failure on one side produces a demand the other side honours', as
 
     // B loses its reference frames: its decoder errors, so its session asks A for a keyframe.
     state.failNextDecode = true;
-    await endpoints.a.start(); // A sends another frame, which B fails to decode
+    emitCapturedFrame.a(); // Capture emits again; start() intentionally stays idempotent.
     await settle();
     assert.equal(endpoints.b.stats().session.decodeFailures, 1, 'B noticed the failure');
     // B's demand goes out through the signed control sender it was given; in this harness

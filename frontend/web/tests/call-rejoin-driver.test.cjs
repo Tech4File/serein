@@ -171,6 +171,50 @@ test('a failing proof send or media restart cannot leave the call looking connec
   assert.match(expired[0], /audio could not be restored/);
 });
 
+test('a valid peer proof arriving during the local send waits for that send', async () => {
+  const { createCallRejoin } = loadDriver();
+  const { outbound, inbound } = fakeSessions();
+  let startedSend, finishSend;
+  const sending = new Promise(resolve => { startedSend = resolve; });
+  const written = new Promise(resolve => { finishSend = resolve; });
+  let restarted = false;
+  const session = createCallRejoin({
+    core: fakeCore(), outbound, inbound, lifecycle: fakeLifecycle(),
+    sendProof: async () => { startedSend(); await written; },
+    onVerified: async () => { restarted = true; },
+  });
+  const beginning = session.begin();
+  await sending;
+  assert.equal(await session.acceptPeerProof(peerPayloadFor(new Uint8Array(32).fill(9))), true);
+  assert.equal(restarted, false);
+  finishSend();
+  assert.equal(await beginning, true);
+  assert.equal(restarted, true);
+  assert.equal(session.phase, 'verified');
+});
+
+test('closing during asynchronous audio restart does not report a verified reconnect', async () => {
+  const { createCallRejoin } = loadDriver();
+  const { outbound, inbound } = fakeSessions();
+  const statuses = [];
+  let beginRestart, finishRestart;
+  const restarting = new Promise(resolve => { beginRestart = resolve; });
+  const ready = new Promise(resolve => { finishRestart = resolve; });
+  const session = createCallRejoin({
+    core: fakeCore(), outbound, inbound, lifecycle: fakeLifecycle(),
+    sendProof: async () => {}, onStatus: label => statuses.push(label),
+    onVerified: async () => { beginRestart(); await ready; },
+  });
+  await session.begin();
+  const accepting = session.acceptPeerProof(peerPayloadFor(new Uint8Array(32).fill(9)));
+  await restarting;
+  session.close();
+  finishRestart();
+  assert.equal(await accepting, false);
+  assert.equal(session.phase, 'cancelled');
+  assert.ok(!statuses.some(label => label.startsWith('RECONNECT VERIFIED')));
+});
+
 test('malformed proofs and malformed core output are rejected, not coerced', async () => {
   const { createCallRejoin } = loadDriver();
   const { outbound, inbound } = fakeSessions();

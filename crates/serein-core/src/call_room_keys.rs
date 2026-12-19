@@ -321,9 +321,9 @@ pub(crate) fn seal_sender_keys(
         let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| RoomKeyError::InvalidInput)?;
         let ciphertext = cipher
             .encrypt(
-                (&*nonce).into(),
+                nonce.into(),
                 Payload {
-                    msg: &secret[..],
+                    msg: secret,
                     aad: &aad,
                 },
             )
@@ -831,6 +831,7 @@ mod tests {
         .unwrap();
         let verify = |value: &[u8]| {
             verify_group_frame(&public, value, &CALL, 1, &roster_digest, &SENDER, 1, 1, 1)
+                .map(|_| ())
         };
         assert!(verify(&[]).is_err());
         assert!(verify(&[ROOM_FRAME_VERSION]).is_err());
