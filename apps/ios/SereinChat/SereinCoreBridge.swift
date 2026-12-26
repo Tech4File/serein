@@ -70,17 +70,29 @@ enum SereinCoreBridge {
         init(callID: Data, membershipEpoch: UInt64, relayNonce: Data, mediaProfile: UInt16,
              initiatorDeviceID: Data, initiatorLayer1Public: Data, initiatorLayer2Public: Data,
              initiatorSigningPublicSEC1: Data, responderDeviceID: Data, responderLayer1Public: Data,
-             responderLayer2Public: Data, responderSigningPublicSEC1: Data) throws {
+             responderLayer2Public: Data, responderSigningPublicSEC1: Data,
+             roomCommitment: Data? = nil) throws {
             guard callID.count == 16, membershipEpoch > 0, relayNonce.count == 32, mediaProfile > 0,
                   initiatorDeviceID.count == 16, responderDeviceID.count == 16,
                   initiatorLayer1Public.count == 32, initiatorLayer2Public.count == 32,
                   responderLayer1Public.count == 32, responderLayer2Public.count == 32,
                   initiatorSigningPublicSEC1.count == 65, responderSigningPublicSEC1.count == 65 else { throw RatchetError.invalidInput }
-            handle = withCallBytePointers([callID, relayNonce, initiatorDeviceID, initiatorLayer1Public,
-                initiatorLayer2Public, initiatorSigningPublicSEC1, responderDeviceID, responderLayer1Public,
-                responderLayer2Public, responderSigningPublicSEC1]) { p in
-                serein_core_call_handshake_transcript_new(p[0], membershipEpoch, p[1], mediaProfile,
-                    p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9])
+            if let roomCommitment {
+                guard roomCommitment.count == 32 else { throw RatchetError.invalidInput }
+                handle = withCallBytePointers([callID, relayNonce, roomCommitment, initiatorDeviceID,
+                    initiatorLayer1Public, initiatorLayer2Public, initiatorSigningPublicSEC1,
+                    responderDeviceID, responderLayer1Public, responderLayer2Public,
+                    responderSigningPublicSEC1]) { p in
+                    serein_core_call_handshake_transcript_for_room(p[0], membershipEpoch, p[1],
+                        mediaProfile, p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10])
+                }
+            } else {
+                handle = withCallBytePointers([callID, relayNonce, initiatorDeviceID, initiatorLayer1Public,
+                    initiatorLayer2Public, initiatorSigningPublicSEC1, responderDeviceID, responderLayer1Public,
+                    responderLayer2Public, responderSigningPublicSEC1]) { p in
+                    serein_core_call_handshake_transcript_new(p[0], membershipEpoch, p[1], mediaProfile,
+                        p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9])
+                }
             }
             guard handle != nil else { throw RatchetError.operationFailed }
         }
@@ -162,6 +174,12 @@ enum SereinCoreBridge {
         private var handle: OpaquePointer?
         private let lock = NSLock()
         fileprivate init(handle: OpaquePointer) { self.handle = handle }
+
+        fileprivate func withLiveHandle<Result>(_ body: (OpaquePointer) throws -> Result) throws -> Result {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            return try body(handle)
+        }
 
         func makeKeyConfirmation() throws -> Data {
             lock.lock(); defer { lock.unlock() }; guard let handle else { throw RatchetError.unavailable }
@@ -842,6 +860,530 @@ enum SereinCoreBridge {
         }
 
         deinit { close() }
+    }
+
+    static func frameRoomMediaObjects(_ signedFrame: Data, firstObjectID: UInt64,
+                                      callID: UUID, epoch: UInt64, senderID: UUID,
+                                      mediaKind: UInt8, codecProfile: UInt16) throws -> [CallMediaObject] {
+        guard (mediaKind == 1 || mediaKind == 2), (codecProfile == 1 || codecProfile == 2),
+              epoch > 0, (128...(2 * 1024 * 1024)).contains(signedFrame.count) else { throw RatchetError.invalidInput }
+        let estimatedPackets = max(1, (signedFrame.count + 718) / 719 + 2)
+        let recordsCapacity = signedFrame.count + estimatedPackets * (21 + 72 + 88 + 10)
+        var records = Data(count: recordsCapacity)
+        let recordsWritten = signedFrame.withUnsafeBytes { frame in
+            records.withUnsafeMutableBytes { output in
+                serein_core_call_room_packetize(frame.bindMemory(to: UInt8.self).baseAddress!,
+                    signedFrame.count, firstObjectID,
+                    output.bindMemory(to: UInt8.self).baseAddress!, recordsCapacity)
+            }
+        }
+        guard recordsWritten > 0, recordsWritten <= recordsCapacity else {
+            records.resetBytes(in: 0..<records.count)
+            throw RatchetError.operationFailed
+        }
+        records.removeSubrange(Int(recordsWritten)..<records.count)
+        defer { records.resetBytes(in: 0..<records.count) }
+        var callUUID = callID.uuid, senderUUID = senderID.uuid
+        let call = withUnsafeBytes(of: &callUUID) { Data($0) }
+        let sender = withUnsafeBytes(of: &senderUUID) { Data($0) }
+        let objectCapacity = records.count + estimatedPackets * 48
+        var encoded = Data(count: objectCapacity)
+        let written = withCallBytePointers([records, call, sender]) { ptr in
+            encoded.withUnsafeMutableBytes { output in
+                serein_core_call_room_media_objects_encode(ptr[0], records.count, mediaKind, codecProfile,
+                    ptr[1], epoch, ptr[2], output.bindMemory(to: UInt8.self).baseAddress!, objectCapacity)
+            }
+        }
+        guard written > 0, written <= objectCapacity else {
+            encoded.resetBytes(in: 0..<encoded.count)
+            throw RatchetError.operationFailed
+        }
+        encoded.removeSubrange(Int(written)..<encoded.count)
+        var framed: [CallMediaObject] = []
+        var offset = 0
+        while offset < encoded.count {
+            guard offset + 10 <= encoded.count else { throw RatchetError.operationFailed }
+            let objectID = encoded[offset..<(offset + 8)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            offset += 8
+            let size = (Int(encoded[offset]) << 8) | Int(encoded[offset + 1])
+            offset += 2
+            guard (49...948).contains(size), offset + size <= encoded.count else { throw RatchetError.operationFailed }
+            framed.append(CallMediaObject(objectID: objectID, payload: encoded.subdata(in: offset..<(offset + size))))
+            offset += size
+        }
+        return framed
+    }
+
+    static func extractRoomMediaObject(_ object: Data, callID: UUID, epoch: UInt64, senderID: UUID,
+                                       mediaKind: UInt8, codecProfile: UInt16) throws -> Data {
+        guard (49...948).contains(object.count), epoch > 0,
+              (mediaKind == 1 || mediaKind == 2), (codecProfile == 1 || codecProfile == 2) else {
+            throw RatchetError.invalidInput
+        }
+        var callUUID = callID.uuid, senderUUID = senderID.uuid
+        let call = withUnsafeBytes(of: &callUUID) { Data($0) }
+        let sender = withUnsafeBytes(of: &senderUUID) { Data($0) }
+        var fragment = Data(count: 900)
+        let written = withCallBytePointers([object, call, sender]) { ptr in
+            fragment.withUnsafeMutableBytes { output in
+                serein_core_call_room_media_object_extract(ptr[0], object.count, mediaKind, codecProfile,
+                    ptr[1], epoch, ptr[2], output.bindMemory(to: UInt8.self).baseAddress!, 900)
+            }
+        }
+        guard written > 0, written <= 900 else {
+            fragment.resetBytes(in: 0..<fragment.count)
+            throw RatchetError.invalidInput
+        }
+        fragment.removeSubrange(Int(written)..<fragment.count)
+        return fragment
+    }
+
+    final class RoomPacketReassembler {
+        private var handle: OpaquePointer?
+        private let lock = NSLock()
+
+        init() throws {
+            guard let value = serein_core_call_room_packet_reassembler_new() else { throw RatchetError.unavailable }
+            handle = value
+        }
+
+        func push(_ object: CallMediaObject) throws -> Data? {
+            lock.lock(); defer { lock.unlock() }
+            let packet = object.payload
+            guard let handle, (118...900).contains(packet.count),
+                  packet.prefix(4) == Data("SRGP".utf8) else { throw RatchetError.invalidInput }
+            let declared = packet[16..<20].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            guard (128...(2 * 1024 * 1024)).contains(Int(declared)) else { throw RatchetError.invalidInput }
+            let frameCapacity = Int(declared)
+            var frame = Data(count: frameCapacity)
+            let now = DispatchTime.now().uptimeNanoseconds / 1_000_000
+            let written = packet.withUnsafeBytes { input in
+                frame.withUnsafeMutableBytes { output in
+                    serein_core_call_room_packet_reassembler_push(handle,
+                        input.bindMemory(to: UInt8.self).baseAddress!, packet.count,
+                        object.objectID, now, output.bindMemory(to: UInt8.self).baseAddress!, frameCapacity)
+                }
+            }
+            guard written >= 0, written <= frameCapacity else {
+                frame.resetBytes(in: 0..<frame.count)
+                throw RatchetError.operationFailed
+            }
+            guard written > 0 else { return nil }
+            frame.removeSubrange(Int(written)..<frame.count)
+            return frame
+        }
+
+        func close() {
+            lock.lock(); defer { lock.unlock() }
+            if let handle { serein_core_call_room_packet_reassembler_free(handle); self.handle = nil }
+        }
+
+        deinit { close() }
+    }
+
+    /// Platform DER P-256 signature -> fixed 64-byte r||s for room readiness proofs.
+    static func roomP256FixedSignature(_ der: Data) throws -> Data {
+        guard (8...72).contains(der.count) else { throw RatchetError.invalidInput }
+        var output = Data(count: 64)
+        let status = der.withUnsafeBytes { input in
+            output.withUnsafeMutableBytes { out in
+                serein_core_call_room_p256_fixed_signature(input.bindMemory(to: UInt8.self).baseAddress,
+                    der.count, out.bindMemory(to: UInt8.self).baseAddress!)
+            }
+        }
+        guard status == 1 else { output.resetBytes(in: 0..<output.count); throw RatchetError.operationFailed }
+        return output
+    }
+
+    /// Staged endpoint sender-key room runtime. Sender keys and call secrets never
+    /// cross this bridge; platform device signing keys stay in the Keychain.
+    final class RoomMediaRuntime {
+        private var handle: OpaquePointer?
+        private let lock = NSLock()
+        private init(handle: OpaquePointer) { self.handle = handle }
+
+        init(callID: Data, localDeviceID: Data, epoch: UInt64, commitment: Data) throws {
+            guard callID.count == 16, localDeviceID.count == 16, epoch > 0, commitment.count == 32 else {
+                throw RatchetError.invalidInput
+            }
+            handle = withCallBytePointers([callID, localDeviceID, commitment]) { p in
+                serein_core_call_room_new(p[0], p[1], epoch, p[2])
+            }
+            guard handle != nil else { throw RatchetError.operationFailed }
+        }
+
+        func tip() throws -> (epoch: UInt64, commitment: Data) {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            var epoch: UInt64 = 0
+            var commitment = Data(count: 32)
+            let status = commitment.withUnsafeMutableBytes { out in
+                serein_core_call_room_tip(handle, &epoch, out.bindMemory(to: UInt8.self).baseAddress!)
+            }
+            guard status == 1 else { throw RatchetError.operationFailed }
+            return (epoch, commitment)
+        }
+
+        func stage(candidateBody: Data, pins: Data, localLayer1: Data, localLayer2: Data) throws -> (epoch: UInt64, commitment: Data) {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle, (1...8192).contains(candidateBody.count), !pins.isEmpty,
+                  localLayer1.count == 32, localLayer2.count == 32 else { throw RatchetError.invalidInput }
+            var epoch: UInt64 = 0
+            var commitment = Data(count: 32)
+            let status = withCallBytePointers([candidateBody, pins, localLayer1, localLayer2]) { p in
+                commitment.withUnsafeMutableBytes { out in
+                    serein_core_call_room_stage(handle, p[0], candidateBody.count, p[1], pins.count,
+                        p[2], p[3], &epoch, out.bindMemory(to: UInt8.self).baseAddress!)
+                }
+            }
+            guard status == 1 else { throw RatchetError.operationFailed }
+            return (epoch, commitment)
+        }
+
+        func wrapFor(peerDeviceID: Data, pair: EstablishedCallHandshake, nonce1: Data, nonce2: Data) throws -> Data {
+            guard peerDeviceID.count == 16, nonce1.count == 12, nonce2.count == 12 else { throw RatchetError.invalidInput }
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            var envelope = Data(count: 177)
+            let written = try pair.withLiveHandle { pairHandle in
+                withCallBytePointers([peerDeviceID, nonce1, nonce2]) { p in
+                    envelope.withUnsafeMutableBytes { out in
+                        serein_core_call_room_wrap_for(handle, p[0], pairHandle, p[1], p[2],
+                            out.bindMemory(to: UInt8.self).baseAddress!, envelope.count)
+                    }
+                }
+            }
+            guard written == envelope.count else { envelope.resetBytes(in: 0..<envelope.count); throw RatchetError.operationFailed }
+            return envelope
+        }
+
+        func installFrom(peerDeviceID: Data, pair: EstablishedCallHandshake, envelope: Data) throws {
+            guard peerDeviceID.count == 16, envelope.count == 177 else { throw RatchetError.invalidInput }
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            let status = try pair.withLiveHandle { pairHandle in
+                withCallBytePointers([peerDeviceID, envelope]) { p in
+                    serein_core_call_room_install_from(handle, p[0], pairHandle, p[1], envelope.count)
+                }
+            }
+            guard status == 1 else { throw RatchetError.operationFailed }
+        }
+
+        func readySigningBytes() throws -> Data {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            var output = Data(count: 256)
+            let written = output.withUnsafeMutableBytes { out in
+                serein_core_call_room_ready_signing_bytes(handle, out.bindMemory(to: UInt8.self).baseAddress!, output.count)
+            }
+            guard written > 0, written <= output.count else { output.resetBytes(in: 0..<output.count); throw RatchetError.operationFailed }
+            output.removeSubrange(written..<output.count)
+            return output
+        }
+
+        func abort(epoch: UInt64, commitment: Data) throws -> Bool {
+            guard commitment.count == 32 else { throw RatchetError.invalidInput }
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            return commitment.withUnsafeBytes {
+                serein_core_call_room_abort(handle, epoch, $0.bindMemory(to: UInt8.self).baseAddress!) == 1
+            }
+        }
+
+        func commit(epoch: UInt64, commitment: Data, proofs: Data) throws {
+            guard commitment.count == 32, !proofs.isEmpty, proofs.count <= 641 else { throw RatchetError.invalidInput }
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            let status = withCallBytePointers([commitment, proofs]) { p in
+                serein_core_call_room_commit(handle, epoch, p[0], p[1], proofs.count)
+            }
+            guard status == 1 else { throw RatchetError.operationFailed }
+        }
+
+        /// Returns `(sealedFrame, signingBytes)`. Sign `signingBytes` with the local
+        /// device signing key (SHA-256 ECDSA, DER) and pass both to `attachSignature`.
+        func sealForSignature(mediaKind: UInt8, codecProfile: UInt16, frame: Data) throws -> (sealedFrame: Data, signingBytes: Data) {
+            guard [1, 2].contains(mediaKind), [1, 2].contains(codecProfile), !frame.isEmpty, frame.count <= 2 * 1024 * 1024 else {
+                throw RatchetError.invalidInput
+            }
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            let sealedCapacity = frame.count + 88 + 32
+            var sealed = Data(count: sealedCapacity)
+            var signing = Data(count: 146)
+            let written = frame.withUnsafeBytes { clear in
+                sealed.withUnsafeMutableBytes { sealedOut in
+                    signing.withUnsafeMutableBytes { signingOut in
+                        serein_core_call_room_seal_for_signature(handle, mediaKind, codecProfile,
+                            clear.bindMemory(to: UInt8.self).baseAddress!, frame.count,
+                            sealedOut.bindMemory(to: UInt8.self).baseAddress!, sealedCapacity,
+                            signingOut.bindMemory(to: UInt8.self).baseAddress!, signing.count)
+                    }
+                }
+            }
+            guard written > 0, written <= sealedCapacity else {
+                sealed.resetBytes(in: 0..<sealed.count); signing.resetBytes(in: 0..<signing.count)
+                throw RatchetError.operationFailed
+            }
+            sealed.removeSubrange(Int(written)..<sealed.count)
+            return (sealed, signing)
+        }
+
+        func attachSignature(sealedFrame: Data, signatureDER: Data) throws -> Data {
+            guard !sealedFrame.isEmpty, (8...72).contains(signatureDER.count) else { throw RatchetError.invalidInput }
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            var output = Data(count: sealedFrame.count + signatureDER.count + 2)
+            let written = withCallBytePointers([sealedFrame, signatureDER]) { p in
+                output.withUnsafeMutableBytes { out in
+                    serein_core_call_room_attach_signature(handle, p[0], sealedFrame.count, p[1],
+                        signatureDER.count, out.bindMemory(to: UInt8.self).baseAddress!, output.count)
+                }
+            }
+            guard written > 0, written <= output.count else { output.resetBytes(in: 0..<output.count); throw RatchetError.operationFailed }
+            output.removeSubrange(Int(written)..<output.count)
+            return output
+        }
+
+        func open(mediaKind: UInt8, codecProfile: UInt16, senderDeviceID: Data, frame: Data) throws -> Data {
+            guard [1, 2].contains(mediaKind), [1, 2].contains(codecProfile), senderDeviceID.count == 16,
+                  frame.count >= 90, frame.count <= 2 * 1024 * 1024 else { throw RatchetError.invalidInput }
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            let bytes = [UInt8](frame)
+            let signatureLength = Int(bytes[1])
+            guard 2 + signatureLength + 88 <= bytes.count else { throw RatchetError.invalidInput }
+            let header = 2 + signatureLength
+            let declared = (Int(bytes[header + 84]) << 24) | (Int(bytes[header + 85]) << 16)
+                | (Int(bytes[header + 86]) << 8) | Int(bytes[header + 87])
+            guard declared > 0, declared <= 2 * 1024 * 1024 else { throw RatchetError.invalidInput }
+            var output = Data(count: declared)
+            let written = withCallBytePointers([senderDeviceID, frame]) { p in
+                output.withUnsafeMutableBytes { out in
+                    serein_core_call_room_open(handle, mediaKind, codecProfile, p[0], p[1], frame.count,
+                        out.bindMemory(to: UInt8.self).baseAddress!, declared)
+                }
+            }
+            guard written >= 0, written <= declared else { output.resetBytes(in: 0..<output.count); throw RatchetError.operationFailed }
+            output.removeSubrange(Int(written)..<output.count)
+            return output
+        }
+
+        func close() { lock.lock(); defer { lock.unlock() }; if let handle { serein_core_call_room_free(handle); self.handle = nil } }
+        deinit { close() }
+    }
+
+    // Room-control wire helpers mirror the packed blocks documented in serein_core.h.
+    static func encodeRoomCandidate(predecessorEpoch: UInt64, predecessorCommitment: Data, targetEpoch: UInt64,
+                                    rosterBlock: Data, routeBlock: Data) throws -> Data {
+        guard predecessorEpoch > 0, targetEpoch > predecessorEpoch, predecessorCommitment.count == 32,
+              !rosterBlock.isEmpty, !routeBlock.isEmpty else { throw RatchetError.invalidInput }
+        var output = Data(count: 8192)
+        let written = withCallBytePointers([predecessorCommitment, rosterBlock, routeBlock]) { p in
+            output.withUnsafeMutableBytes { out in
+                serein_core_call_room_candidate_encode(predecessorEpoch, p[0], targetEpoch,
+                    p[1], rosterBlock.count, p[2], routeBlock.count,
+                    out.bindMemory(to: UInt8.self).baseAddress!, output.count)
+            }
+        }
+        guard written > 0, written <= output.count else { output.resetBytes(in: 0..<output.count); throw RatchetError.operationFailed }
+        output.removeSubrange(Int(written)..<output.count)
+        return output
+    }
+
+    static func roomBootstrapCommitment(callID: Data, epoch: UInt64, rosterBlock: Data) throws -> Data {
+        guard callID.count == 16, epoch > 0, !rosterBlock.isEmpty else { throw RatchetError.invalidInput }
+        var output = Data(count: 32)
+        let status = withCallBytePointers([callID, rosterBlock]) { p in
+            output.withUnsafeMutableBytes { out in
+                serein_core_call_room_bootstrap_commitment(p[0], epoch, p[1], rosterBlock.count,
+                    out.bindMemory(to: UInt8.self).baseAddress!)
+            }
+        }
+        guard status == 1 else { output.resetBytes(in: 0..<output.count); throw RatchetError.operationFailed }
+        return output
+    }
+
+    static func encodeRoomKeyEnvelope(targetEpoch: UInt64, commitment: Data, senderDeviceID: Data,
+                                      sealedEnvelope: Data) throws -> Data {
+        guard targetEpoch > 0, commitment.count == 32, senderDeviceID.count == 16, sealedEnvelope.count == 177 else {
+            throw RatchetError.invalidInput
+        }
+        var output = Data(count: 256)
+        let written = withCallBytePointers([commitment, senderDeviceID, sealedEnvelope]) { p in
+            output.withUnsafeMutableBytes { out in
+                serein_core_call_room_key_envelope_encode(targetEpoch, p[0], p[1], p[2],
+                    out.bindMemory(to: UInt8.self).baseAddress!, output.count)
+            }
+        }
+        guard written > 0, written <= output.count else { output.resetBytes(in: 0..<output.count); throw RatchetError.operationFailed }
+        output.removeSubrange(Int(written)..<output.count)
+        return output
+    }
+
+    static func encodeRoomReady(targetEpoch: UInt64, commitment: Data, signatureFixed: Data) throws -> Data {
+        guard targetEpoch > 0, commitment.count == 32, signatureFixed.count == 64 else { throw RatchetError.invalidInput }
+        var output = Data(count: 128)
+        let written = withCallBytePointers([commitment, signatureFixed]) { p in
+            output.withUnsafeMutableBytes { out in
+                serein_core_call_room_ready_encode(targetEpoch, p[0], p[1],
+                    out.bindMemory(to: UInt8.self).baseAddress!, output.count)
+            }
+        }
+        guard written > 0, written <= output.count else { output.resetBytes(in: 0..<output.count); throw RatchetError.operationFailed }
+        output.removeSubrange(Int(written)..<output.count)
+        return output
+    }
+
+    static func encodeRoomCommit(predecessorEpoch: UInt64, predecessorCommitment: Data,
+                                 targetEpoch: UInt64, targetCommitment: Data) throws -> Data {
+        guard predecessorEpoch > 0, targetEpoch > predecessorEpoch,
+              predecessorCommitment.count == 32, targetCommitment.count == 32 else { throw RatchetError.invalidInput }
+        var output = Data(count: 128)
+        let written = withCallBytePointers([predecessorCommitment, targetCommitment]) { p in
+            output.withUnsafeMutableBytes { out in
+                serein_core_call_room_commit_encode(predecessorEpoch, p[0], targetEpoch, p[1],
+                    out.bindMemory(to: UInt8.self).baseAddress!, output.count)
+            }
+        }
+        guard written > 0, written <= output.count else { output.resetBytes(in: 0..<output.count); throw RatchetError.operationFailed }
+        output.removeSubrange(Int(written)..<output.count)
+        return output
+    }
+
+    static func roomControlPhase(_ body: Data) -> Int32 {
+        guard !body.isEmpty, body.count <= 8192 else { return -1 }
+        return body.withUnsafeBytes {
+            serein_core_call_room_control_phase($0.bindMemory(to: UInt8.self).baseAddress!, body.count)
+        }
+    }
+
+    struct RoomCandidate {
+        let targetEpoch: UInt64
+        let predecessorEpoch: UInt64
+        let predecessorCommitment: Data
+        let roster: [RoomMemberPin]
+        let routes: [RoomRoute]
+    }
+    struct RoomMemberPin {
+        let accountID: Data
+        let deviceID: Data
+        let signingFingerprint: Data
+    }
+    struct RoomRoute {
+        let senderDeviceID: Data
+        let mediaKind: UInt8
+        let codecProfile: UInt16
+        let recipients: [Data]
+    }
+
+    static func decodeRoomCandidate(_ body: Data) throws -> RoomCandidate {
+        guard !body.isEmpty, body.count <= 8192 else { throw RatchetError.invalidInput }
+        var targetEpoch: UInt64 = 0, predecessorEpoch: UInt64 = 0
+        var predecessorCommitment = Data(count: 32)
+        var rosterCount: UInt8 = 0, routeCount: UInt8 = 0
+        let status = withCallBytePointers([body]) { p in
+            predecessorCommitment.withUnsafeMutableBytes { commit in
+                serein_core_call_room_candidate_inspect(p[0], body.count, &targetEpoch,
+                    &predecessorEpoch, commit.bindMemory(to: UInt8.self).baseAddress!, &rosterCount, &routeCount)
+            }
+        }
+        guard status == 1 else { throw RatchetError.operationFailed }
+        var roster: [RoomMemberPin] = []
+        for index in 0..<Int(rosterCount) {
+            var account = Data(count: 16), device = Data(count: 16), fingerprint = Data(count: 32)
+            let ok = withCallBytePointers([body]) { p in
+                account.withUnsafeMutableBytes { a in
+                    device.withUnsafeMutableBytes { d in
+                        fingerprint.withUnsafeMutableBytes { f in
+                            serein_core_call_room_candidate_roster_copy(p[0], body.count, UInt8(index),
+                                a.bindMemory(to: UInt8.self).baseAddress!, d.bindMemory(to: UInt8.self).baseAddress!,
+                                f.bindMemory(to: UInt8.self).baseAddress!)
+                        }
+                    }
+                }
+            }
+            guard ok == 1 else { throw RatchetError.operationFailed }
+            roster.append(RoomMemberPin(accountID: account, deviceID: device, signingFingerprint: fingerprint))
+        }
+        var routes: [RoomRoute] = []
+        for routeIndex in 0..<Int(routeCount) {
+            var sender = Data(count: 16)
+            var kind: UInt8 = 0, recipientsCount: UInt8 = 0
+            var profile: UInt16 = 0
+            let metaOK = withCallBytePointers([body]) { p in
+                sender.withUnsafeMutableBytes { s in
+                    serein_core_call_room_candidate_route_meta(p[0], body.count, UInt8(routeIndex),
+                        s.bindMemory(to: UInt8.self).baseAddress!, &kind, &profile, &recipientsCount)
+                }
+            }
+            guard metaOK == 1 else { throw RatchetError.operationFailed }
+            var recipients: [Data] = []
+            for recipientIndex in 0..<Int(recipientsCount) {
+                var device = Data(count: 16)
+                let recipientOK = withCallBytePointers([body]) { p in
+                    device.withUnsafeMutableBytes { d in
+                        serein_core_call_room_candidate_route_recipient_copy(p[0], body.count,
+                            UInt8(routeIndex), UInt8(recipientIndex), d.bindMemory(to: UInt8.self).baseAddress!)
+                    }
+                }
+                guard recipientOK == 1 else { throw RatchetError.operationFailed }
+                recipients.append(device)
+            }
+            routes.append(RoomRoute(senderDeviceID: sender, mediaKind: kind, codecProfile: profile, recipients: recipients))
+        }
+        return RoomCandidate(targetEpoch: targetEpoch, predecessorEpoch: predecessorEpoch,
+            predecessorCommitment: predecessorCommitment, roster: roster, routes: routes)
+    }
+
+    static func decodeRoomKeyEnvelope(_ body: Data) throws -> (targetEpoch: UInt64, commitment: Data, senderDeviceID: Data) {
+        guard !body.isEmpty, body.count <= 8192 else { throw RatchetError.invalidInput }
+        var epoch: UInt64 = 0
+        var commitment = Data(count: 32), sender = Data(count: 16)
+        let status = withCallBytePointers([body]) { p in
+            commitment.withUnsafeMutableBytes { c in
+                sender.withUnsafeMutableBytes { s in
+                    serein_core_call_room_key_envelope_inspect(p[0], body.count, &epoch,
+                        c.bindMemory(to: UInt8.self).baseAddress!, s.bindMemory(to: UInt8.self).baseAddress!)
+                }
+            }
+        }
+        guard status == 1 else { throw RatchetError.operationFailed }
+        return (epoch, commitment, sender)
+    }
+
+    static func decodeRoomReady(_ body: Data) throws -> (targetEpoch: UInt64, commitment: Data, signatureFixed: Data) {
+        guard !body.isEmpty, body.count <= 8192 else { throw RatchetError.invalidInput }
+        var epoch: UInt64 = 0
+        var commitment = Data(count: 32), signature = Data(count: 64)
+        let status = withCallBytePointers([body]) { p in
+            commitment.withUnsafeMutableBytes { c in
+                signature.withUnsafeMutableBytes { s in
+                    serein_core_call_room_ready_inspect(p[0], body.count, &epoch,
+                        c.bindMemory(to: UInt8.self).baseAddress!, s.bindMemory(to: UInt8.self).baseAddress!)
+                }
+            }
+        }
+        guard status == 1 else { throw RatchetError.operationFailed }
+        return (epoch, commitment, signature)
+    }
+
+    static func decodeRoomCommit(_ body: Data) throws -> (predecessorEpoch: UInt64, predecessorCommitment: Data,
+                                                          targetEpoch: UInt64, targetCommitment: Data) {
+        guard !body.isEmpty, body.count <= 8192 else { throw RatchetError.invalidInput }
+        var predecessorEpoch: UInt64 = 0, targetEpoch: UInt64 = 0
+        var predecessorCommitment = Data(count: 32), targetCommitment = Data(count: 32)
+        let status = withCallBytePointers([body]) { p in
+            predecessorCommitment.withUnsafeMutableBytes { pc in
+                targetCommitment.withUnsafeMutableBytes { tc in
+                    serein_core_call_room_commit_inspect(p[0], body.count, &predecessorEpoch,
+                        pc.bindMemory(to: UInt8.self).baseAddress!, &targetEpoch,
+                        tc.bindMemory(to: UInt8.self).baseAddress!)
+                }
+            }
+        }
+        guard status == 1 else { throw RatchetError.operationFailed }
+        return (predecessorEpoch, predecessorCommitment, targetEpoch, targetCommitment)
     }
 
     final class Ratchet {

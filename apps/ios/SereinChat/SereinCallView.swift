@@ -122,11 +122,15 @@ struct SereinCallOverlay: View {
                 Text(calls.peerName).font(.system(size: 24, weight: .semibold, design: .rounded)).lineLimit(1)
                 Text(calls.mediaMode == 2 ? "Video call · encrypted H.264 + audio" : "Audio call · QUIC/MOQT")
                     .font(.system(size: 12, weight: .medium, relativeTo: .body)).foregroundStyle(.secondary)
-                if let elapsed = calls.connectedElapsed {
-                    Text(Self.clock(elapsed))
-                        .font(.system(size: 20, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(SereinPalette.green)
-                        .accessibilityLabel("Connected call duration")
+                if calls.phase == .connected {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        if let elapsed = calls.connectedElapsed {
+                            Text(Self.clock(elapsed))
+                                .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(SereinPalette.green)
+                                .accessibilityLabel("Connected call duration")
+                        }
+                    }
                 }
                 Text(phaseLabel.uppercased())
                     .font(.system(size: 11, weight: .bold, relativeTo: .body)).tracking(1.2)
@@ -157,6 +161,8 @@ struct SereinCallOverlay: View {
         .accessibilityLabel("\(calls.peerName) call, \(phaseLabel)")
     }
 
+    @State private var showAddPersonPicker = false
+
     private var readinessSummary: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label(calls.transportState == .transportReady ? "Authenticated QUIC/MOQT session open" : "Authenticated session not open",
@@ -167,6 +173,18 @@ struct SereinCallOverlay: View {
                   systemImage: calls.mediaConnected ? "waveform.circle.fill" : "waveform")
             Label("Raw PCM16 16 kHz audio, encrypted twice before QUIC/MOQT relay",
                   systemImage: "lock.shield")
+            if calls.isGroupCall {
+                let joined = calls.roomParticipants.filter(\.joined)
+                Label("Group call · \(joined.count) joined participant\(joined.count == 1 ? "" : "s")",
+                      systemImage: "person.3.fill")
+                if !joined.isEmpty {
+                    Text(joined.map { calls.displayName(for: $0.userID) }.joined(separator: ", "))
+                        .font(.system(size: 11, relativeTo: .body)).foregroundStyle(.secondary)
+                }
+            }
+            if !calls.groupAddStatus.isEmpty {
+                Text(calls.groupAddStatus).font(.system(size: 11, relativeTo: .body)).foregroundStyle(.secondary)
+            }
             if calls.mediaMode == 2 {
                 Label(calls.remoteVideoVisible ? "Remote video decoded and rendering" : "Remote video not yet decoded",
                       systemImage: calls.remoteVideoVisible ? "video.fill" : "video.slash")
@@ -181,18 +199,62 @@ struct SereinCallOverlay: View {
         .padding(12)
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .padding(.horizontal, 24)
+        .sheet(isPresented: $showAddPersonPicker) {
+            NavigationView {
+                List {
+                    let candidates = calls.availableContactsForInvite()
+                    if candidates.isEmpty {
+                        Text("No accepted contacts are available to invite.")
+                            .font(.system(size: 12, relativeTo: .body)).foregroundStyle(.secondary)
+                    }
+                    ForEach(candidates, id: \.contact.user_id) { entry in
+                        Button {
+                            showAddPersonPicker = false
+                            Task { await calls.addMember(contact: entry.contact) }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.contact.display_name)
+                                        .font(.system(size: 14, weight: .semibold, relativeTo: .body))
+                                    Text(entry.inRoom
+                                         ? "Already in this call"
+                                         : (entry.hasPinnedDevice
+                                            ? "@\(entry.contact.username) · pinned device ready"
+                                            : "@\(entry.contact.username) · open chat to pin key first"))
+                                        .font(.system(size: 11, relativeTo: .body)).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if entry.inRoom {
+                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.secondary)
+                                } else if entry.hasPinnedDevice {
+                                    Image(systemName: "person.badge.plus").foregroundStyle(SereinPalette.green)
+                                }
+                            }
+                        }
+                        .disabled(entry.inRoom || !entry.hasPinnedDevice)
+                    }
+                }
+                .navigationTitle("Add person to call")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { showAddPersonPicker = false }
+                    }
+                }
+            }
+        }
     }
 
     @ViewBuilder
     private var controls: some View {
-        HStack(spacing: 22) {
+        HStack(spacing: 18) {
             if calls.phase == .ringing {
                 Button {
                     Task { await calls.declineIncoming(); dismiss() }
                 } label: {
                     callButtonLabel(title: "Decline", systemImage: "phone.down.fill", color: .red)
                 }.buttonStyle(.plain)
-                if calls.mediaMode == 2 {
+                if calls.mediaMode == 2 && !calls.incomingIsGroup {
                     Button {
                         calls.requestIncomingAnswer(withVideo: false)
                     } label: {
@@ -200,20 +262,16 @@ struct SereinCallOverlay: View {
                     }.buttonStyle(.plain)
                 }
                 Button {
-                    calls.requestIncomingAnswer(withVideo: true)
+                    calls.requestIncomingAnswer(withVideo: !calls.incomingIsGroup)
                 } label: {
-                    // A group invitation cannot be joined: the control stays visible but
-                    // inert with the reason, instead of faking an answer.
-                    callButtonLabel(title: calls.incomingIsGroup ? "Group calls unavailable" : "Answer",
+                    callButtonLabel(title: calls.incomingIsGroup ? "Join group" : "Answer",
                                     systemImage: "phone.fill",
-                                    color: calls.incomingIsGroup ? .secondary : SereinPalette.green)
-                        .opacity(calls.incomingIsGroup ? 0.55 : 1)
+                                    color: SereinPalette.green)
                 }
                 .buttonStyle(.plain)
-                .disabled(calls.incomingIsGroup)
                 .accessibilityHint(calls.incomingIsGroup
-                    ? "Group calls need the group key protocol, which this build does not implement."
-                    : "Answer this call with audio.")
+                    ? "Join this group audio call after pinned sender-key verification."
+                    : "Answer this call.")
             } else if calls.phase.isBusy {
                 if calls.phase == .connected {
                     Button { calls.toggleMute() } label: {
@@ -225,6 +283,9 @@ struct SereinCallOverlay: View {
                         callButtonLabel(title: calls.speakerEnabled ? "Earpiece" : "Speaker",
                                         systemImage: calls.speakerEnabled ? "speaker.wave.3.fill" : "speaker.fill",
                                         color: calls.speakerEnabled ? SereinPalette.green : .secondary)
+                    }.buttonStyle(.plain)
+                    Button { showAddPersonPicker = true } label: {
+                        callButtonLabel(title: "Add", systemImage: "person.badge.plus", color: .secondary)
                     }.buttonStyle(.plain)
                 }
                 if calls.mediaMode == 2, calls.video != nil, calls.phase == .connected {

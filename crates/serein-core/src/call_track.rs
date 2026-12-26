@@ -91,6 +91,89 @@ impl CallTrack {
     }
 }
 
+/// Sender-scoped room track for endpoint sender-key group media. This is
+/// deliberately a different namespace from the recipient-bound 1:1 `calls`
+/// track: one signed group frame is uploaded once and fanned out unchanged to
+/// every authorized subscriber for that sender/kind/profile in the epoch.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RoomCallTrack {
+    pub call_id: [u8; 16],
+    pub membership_epoch: u64,
+    pub sender_device_id: [u8; 16],
+    pub media_kind: CallMediaKind,
+    /// Codec profile in the indicated media kind (1 = Opus/VP8, 2 = PCM16/H.264).
+    pub codec_profile: u16,
+}
+
+impl RoomCallTrack {
+    pub fn new(
+        call_id: [u8; 16],
+        membership_epoch: u64,
+        sender_device_id: [u8; 16],
+        media_kind: CallMediaKind,
+        codec_profile: u16,
+    ) -> Result<Self, CallTrackError> {
+        if call_id.iter().all(|byte| *byte == 0) || sender_device_id.iter().all(|byte| *byte == 0) {
+            return Err(CallTrackError::InvalidIdentity);
+        }
+        if membership_epoch == 0 {
+            return Err(CallTrackError::InvalidEpoch);
+        }
+        if !matches!(codec_profile, 1 | 2) {
+            return Err(CallTrackError::InvalidName);
+        }
+        Ok(Self { call_id, membership_epoch, sender_device_id, media_kind, codec_profile })
+    }
+
+    pub fn to_full_track_name(self) -> Result<FullTrackName, CallTrackError> {
+        let kind = match self.media_kind {
+            CallMediaKind::Audio => "audio",
+            CallMediaKind::Video => "video",
+        };
+        FullTrackName::new(
+            vec![
+                b"serein".to_vec(),
+                b"rooms".to_vec(),
+                uuid_text(self.call_id).into_bytes(),
+                self.membership_epoch.to_string().into_bytes(),
+                uuid_text(self.sender_device_id).into_bytes(),
+            ],
+            format!("{kind}/{}", self.codec_profile).into_bytes(),
+        )
+        .map_err(|_| CallTrackError::InvalidMoqtName)
+    }
+
+    pub fn from_full_track_name(name: &FullTrackName) -> Result<Self, CallTrackError> {
+        if name.namespace.len() != 5
+            || name.namespace[0].as_slice() != b"serein"
+            || name.namespace[1].as_slice() != b"rooms"
+        {
+            return Err(CallTrackError::InvalidName);
+        }
+        let call_id = parse_uuid(&name.namespace[2]).ok_or(CallTrackError::InvalidName)?;
+        let epoch_text =
+            core::str::from_utf8(&name.namespace[3]).map_err(|_| CallTrackError::InvalidName)?;
+        let membership_epoch = epoch_text
+            .parse::<u64>()
+            .map_err(|_| CallTrackError::InvalidEpoch)?;
+        if membership_epoch == 0 || membership_epoch.to_string() != epoch_text {
+            return Err(CallTrackError::InvalidEpoch);
+        }
+        let sender_device_id = parse_uuid(&name.namespace[4]).ok_or(CallTrackError::InvalidName)?;
+        let (kind, profile) = match name.name.as_slice() {
+            value if value.starts_with(b"audio/") => (CallMediaKind::Audio, &value[6..]),
+            value if value.starts_with(b"video/") => (CallMediaKind::Video, &value[6..]),
+            _ => return Err(CallTrackError::InvalidName),
+        };
+        let codec_profile = match profile {
+            b"1" => 1,
+            b"2" => 2,
+            _ => return Err(CallTrackError::InvalidName),
+        };
+        Self::new(call_id, membership_epoch, sender_device_id, kind, codec_profile)
+    }
+}
+
 fn uuid_text(bytes: [u8; 16]) -> String {
     let mut output = String::with_capacity(36);
     for (index, byte) in bytes.iter().enumerate() {

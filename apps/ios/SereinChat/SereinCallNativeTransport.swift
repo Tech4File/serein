@@ -45,9 +45,27 @@ final class SereinCallNativeTransport: @unchecked Sendable {
         guard result == 0 else { throw SereinCoreBridge.RatchetError.operationFailed }
     }
 
+    func requestRoomTrack(operation: UInt8, callID: UUID, membershipEpoch: UInt64, trackDeviceID: UUID,
+                          mediaKind: UInt8, codecProfile: UInt16, trackAlias: UInt64 = 0) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard let handle, operation == 1 || operation == 2, membershipEpoch > 0,
+              (mediaKind == 1 || mediaKind == 2), (codecProfile == 1 || codecProfile == 2) else {
+            throw SereinCoreBridge.RatchetError.invalidInput
+        }
+        var call = Self.uuidBytes(callID), track = Self.uuidBytes(trackDeviceID)
+        defer { call.resetBytes(in: 0..<call.count); track.resetBytes(in: 0..<track.count) }
+        let result = call.withUnsafeBytes { callRaw in track.withUnsafeBytes { trackRaw in
+            serein_call_client_send_room_track_request(handle, operation,
+                callRaw.baseAddress?.assumingMemoryBound(to: UInt8.self), callRaw.count,
+                membershipEpoch, trackRaw.baseAddress?.assumingMemoryBound(to: UInt8.self), trackRaw.count,
+                mediaKind, codecProfile, trackAlias)
+        } }
+        guard result == 0 else { throw SereinCoreBridge.RatchetError.operationFailed }
+    }
+
     func sendMediaObject(trackAlias: UInt64, membershipEpoch: UInt64, objectID: UInt64, encryptedFragment: Data) throws {
         lock.lock(); defer { lock.unlock() }
-        guard let handle, trackAlias > 0, membershipEpoch > 0, !encryptedFragment.isEmpty, encryptedFragment.count <= 946 else { throw SereinCoreBridge.RatchetError.invalidInput }
+        guard let handle, trackAlias > 0, membershipEpoch > 0, !encryptedFragment.isEmpty, encryptedFragment.count <= 948 else { throw SereinCoreBridge.RatchetError.invalidInput }
         let result = encryptedFragment.withUnsafeBytes { raw in
             serein_call_client_send_media_object(handle, trackAlias, membershipEpoch, objectID,
                 raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count)

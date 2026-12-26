@@ -425,6 +425,7 @@ impl CallEphemeralKeys {
             room_commitment: transcript.room_commitment,
             initiator_device_id: transcript.initiator_device_id,
             responder_device_id: transcript.responder_device_id,
+            signing_fingerprints: [transcript.initiator_signing_fingerprint, transcript.responder_signing_fingerprint],
             media_profile: transcript.media_profile,
             local_role: role,
             peer_confirmed: false,
@@ -447,6 +448,7 @@ pub struct EstablishedCallHandshake {
     room_commitment: Option<[u8; 32]>,
     initiator_device_id: [u8; 16],
     responder_device_id: [u8; 16],
+    signing_fingerprints: [[u8; 32]; 2],
     media_profile: u16,
     local_role: CallHandshakeRole,
     peer_confirmed: bool,
@@ -466,6 +468,24 @@ impl EstablishedCallHandshake {
             CallHandshakeRole::Initiator => (self.initiator_device_id, self.responder_device_id),
             CallHandshakeRole::Responder => (self.responder_device_id, self.initiator_device_id),
         })
+    }
+
+    pub(crate) fn matches_room_pair(
+        &self,
+        call: &[u8; 16],
+        epoch: u64,
+        commitment: &[u8; 32],
+        local: &crate::call_room_candidate::RoomMember,
+        peer: &crate::call_room_candidate::RoomMember,
+    ) -> bool {
+        let local_index = match self.local_role {
+            CallHandshakeRole::Initiator => 0,
+            CallHandshakeRole::Responder => 1,
+        };
+        self.call_id == *call
+            && self.room_pair(epoch, commitment) == Ok((local.device, peer.device))
+            && self.signing_fingerprints[local_index] == local.signing_fingerprint
+            && self.signing_fingerprints[1 - local_index] == peer.signing_fingerprint
     }
 
     /// Wrap local sender secrets using a confirmed pair for this exact epoch.
@@ -787,6 +807,76 @@ pub unsafe extern "C" fn serein_core_call_handshake_transcript_new(
         responder_layer2_public,
         &responder_signing_public_sec1,
     ) {
+        Ok(transcript) => Box::into_raw(Box::new(transcript)),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Construct a canonical room-scoped pairwise transcript bound to the staged
+/// candidate epoch commitment. Required for `serein_core_call_room_wrap_for` and
+/// `serein_core_call_room_install_from`. Return null if any input is invalid.
+/// # Safety
+/// All input pointers must be readable for their documented fixed byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_handshake_transcript_for_room(
+    call_id: *const u8,
+    membership_epoch: u64,
+    relay_nonce: *const u8,
+    media_profile: u16,
+    room_commitment: *const u8,
+    initiator_device_id: *const u8,
+    initiator_layer1_public: *const u8,
+    initiator_layer2_public: *const u8,
+    initiator_signing_public_sec1: *const u8,
+    responder_device_id: *const u8,
+    responder_layer1_public: *const u8,
+    responder_layer2_public: *const u8,
+    responder_signing_public_sec1: *const u8,
+) -> *mut CallHandshakeTranscript {
+    let (
+        Some(call_id),
+        Some(relay_nonce),
+        Some(room_commitment),
+        Some(initiator_device_id),
+        Some(initiator_layer1_public),
+        Some(initiator_layer2_public),
+        Some(initiator_signing_public_sec1),
+        Some(responder_device_id),
+        Some(responder_layer1_public),
+        Some(responder_layer2_public),
+        Some(responder_signing_public_sec1),
+    ) = (
+        unsafe { ffi_read_array::<16>(call_id) },
+        unsafe { ffi_read_array::<32>(relay_nonce) },
+        unsafe { ffi_read_array::<32>(room_commitment) },
+        unsafe { ffi_read_array::<16>(initiator_device_id) },
+        unsafe { ffi_read_array::<32>(initiator_layer1_public) },
+        unsafe { ffi_read_array::<32>(initiator_layer2_public) },
+        unsafe { ffi_read_array::<65>(initiator_signing_public_sec1) },
+        unsafe { ffi_read_array::<16>(responder_device_id) },
+        unsafe { ffi_read_array::<32>(responder_layer1_public) },
+        unsafe { ffi_read_array::<32>(responder_layer2_public) },
+        unsafe { ffi_read_array::<65>(responder_signing_public_sec1) },
+    )
+    else {
+        return core::ptr::null_mut();
+    };
+    match CallHandshakeTranscript::new(
+        call_id,
+        membership_epoch,
+        relay_nonce,
+        media_profile,
+        initiator_device_id,
+        initiator_layer1_public,
+        initiator_layer2_public,
+        &initiator_signing_public_sec1,
+        responder_device_id,
+        responder_layer1_public,
+        responder_layer2_public,
+        &responder_signing_public_sec1,
+    )
+    .and_then(|transcript| transcript.for_room(room_commitment))
+    {
         Ok(transcript) => Box::into_raw(Box::new(transcript)),
         Err(_) => core::ptr::null_mut(),
     }

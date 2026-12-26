@@ -443,6 +443,7 @@
       const link = await createPeerLink({
         core, handshake, transport: peer.transport, reassembler: peer.reassembler,
         membershipEpoch, callId, localDeviceId,
+        peerDeviceId: peer.peerDeviceId || id,
         // Each peer link publishes under its own sender identity when the room supplies one;
         // otherwise every link would claim to be the same device on the wire.
         ...(peer.localDeviceId ? { localDeviceId: peer.localDeviceId } : {}),

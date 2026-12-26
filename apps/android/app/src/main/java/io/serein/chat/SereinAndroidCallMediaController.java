@@ -31,13 +31,21 @@ final class SereinAndroidCallMediaController implements AutoCloseable {
             SereinCoreNative.CallMediaHandle outboundAudio, SereinCoreNative.CallMediaHandle inboundAudio,
             UUID callId, UUID localDeviceId, UUID peerDeviceId, long membershipEpoch, int audioProfile,
             SereinCoreNative.CallLifecycle lifecycle, Listener listener, boolean resuming) {
+        this(context, transport, outboundAudio, inboundAudio, callId, localDeviceId, peerDeviceId,
+                membershipEpoch, audioProfile, 1L, lifecycle, listener, resuming);
+    }
+
+    SereinAndroidCallMediaController(Context context, SereinCallNativeTransport transport,
+            SereinCoreNative.CallMediaHandle outboundAudio, SereinCoreNative.CallMediaHandle inboundAudio,
+            UUID callId, UUID localDeviceId, UUID peerDeviceId, long membershipEpoch, int audioProfile,
+            long initialObjectId, SereinCoreNative.CallLifecycle lifecycle, Listener listener, boolean resuming) {
         if (context == null || transport == null || lifecycle == null || listener == null)
             throw new IllegalArgumentException("Authenticated Android call media dependencies are required.");
         this.lifecycle = lifecycle;
         this.listener = listener;
         this.resuming = resuming;
         this.media = new SereinAndroidCallMediaSession(transport, outboundAudio, inboundAudio, callId,
-                localDeviceId, peerDeviceId, membershipEpoch, context, audioProfile, new SereinAndroidCallMediaSession.Listener() {
+                localDeviceId, peerDeviceId, membershipEpoch, context, audioProfile, initialObjectId, new SereinAndroidCallMediaSession.Listener() {
                     @Override public void onStatus(String message) { SereinAndroidCallMediaController.this.listener.onStatus(message); }
                     @Override public void onFailure(String message) {
                         SereinAndroidCallMediaController.this.listener.onFailure(message);
@@ -78,6 +86,7 @@ final class SereinAndroidCallMediaController implements AutoCloseable {
     boolean isSpeakerphoneEnabled() { return media.isSpeakerphoneEnabled(); }
 
     /** True when this leg exists only to reattach audio after a verified reconnect. */
+    long nextObjectId() { return media.nextObjectId(); }
     boolean isResuming() { return resuming; }
 
     @Override public void close() { closeWithReason(1); }

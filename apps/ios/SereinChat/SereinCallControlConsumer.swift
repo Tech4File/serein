@@ -90,8 +90,17 @@ final class SereinCallControlConsumer {
             pinnedFingerprint: pinned.signingFingerprint)
         guard envelope.callID == Self.uuidBytes(callID), envelope.membershipEpoch == event.membershipEpoch,
               envelope.senderDeviceID == Self.uuidBytes(senderDeviceID),
-              envelope.recipientDeviceID == localDeviceBytes,
-              SereinCoreBridge.isCallSetupKind(envelope.kind) else { throw RatchetError.operationFailed }
+              envelope.recipientDeviceID == localDeviceBytes else { throw RatchetError.operationFailed }
+        if envelope.kind == 3 {
+            guard (2...8192).contains(envelope.body.count),
+                  envelope.body[envelope.body.startIndex] == 1 else { throw RatchetError.invalidInput }
+            let phase = envelope.body[envelope.body.startIndex + 1]
+            guard (1...4).contains(phase) else { throw RatchetError.invalidInput }
+            return SereinVerifiedCallSetupControl(callID: callID, membershipEpoch: event.membershipEpoch,
+                senderUserID: senderUserID, senderDeviceID: senderDeviceID, recipientDeviceID: localDeviceID,
+                kind: 3, phase: phase, payload: envelope.body)
+        }
+        guard SereinCoreBridge.isCallSetupKind(envelope.kind) else { throw RatchetError.operationFailed }
         let setup = try SereinCoreBridge.decodeCallSetupBody(kind: envelope.kind, body: envelope.body)
         guard (envelope.kind == 1 && (setup.phase == 1 || setup.phase == 2))
                 || (envelope.kind == 2 && setup.phase == 1)

@@ -50,8 +50,13 @@ final class SereinCallCoordinator: ObservableObject {
     /// Elapsed connected time preserved across a reconnect so the timer resumes,
     /// it never restarts from zero and never runs while not Connected.
     @Published private(set) var pausedElapsed: TimeInterval = 0
-    /// True when the ringing invitation belongs to a group call this build cannot join.
+    /// True when the ringing invitation belongs to a group call.
     @Published private(set) var incomingIsGroup = false
+    @Published private(set) var isGroupCall = false
+    @Published private(set) var roomParticipants: [SereinCallParticipant] = []
+    @Published private(set) var roomAudioProfile: UInt16 = 2
+    @Published private(set) var roomVideoProfile: UInt16 = 0
+    @Published private(set) var groupAddStatus = ""
     @Published private(set) var hubMemberJoined = false
     // The hub may admit a peer before this actor completes the pinned handshake.
     // Hold the new epoch until the local setup transcript is initialized.
@@ -101,9 +106,11 @@ final class SereinCallCoordinator: ObservableObject {
         resumeAudioOnSystemActivation = true
         mutedBeforeAudioDeactivation = muted
         if phase == .connected {
+            pausedElapsed = connectedElapsed ?? pausedElapsed
             statusText = "iOS deactivated the call audio session. Encrypted audio is paused until the system permits it again."
         }
         stopVideo()
+        stopRoomAudio()
         audio?.stop()
         audio = nil
         mediaConnected = false
@@ -130,6 +137,29 @@ final class SereinCallCoordinator: ObservableObject {
     private var handshake: SereinCallHandshakeCoordinator?
     private var lifecycle: SereinCoreBridge.CallLifecycle?
     private var audio: SereinCallAudioMedia?
+    private var roomSession: SereinCallRoomSession?
+    private var roomRelayNonce: Data?
+    private var isGroupInvitee = false
+    private var roomAudioEngine: AVAudioEngine?
+    private var roomConverter: AVAudioConverter?
+    private var roomPlayerNodes: [String: AVAudioPlayerNode] = [:]
+    private var roomTapInstalled = false
+    private var roomAudioStarted = false
+    private var roomAudioLock = NSRecursiveLock()
+    private var roomCaptureBuffer = Data()
+    private var roomQueuedFrames: [Data] = []
+    private var roomDraining = false
+    private var roomPublishAlias: UInt64 = 10
+    private var roomPublishReady = false
+    private var roomSubscribeAliases: [UInt64: UUID] = [:]
+    private var roomSubscribedDevices: Set<UUID> = []
+    private var roomNextObjectID: UInt64 = 1
+    private var roomSentAny = false
+    private var roomReceivedAny = false
+    private var roomScheduledFrames: [String: Int] = [:]
+    private var roomPlaybackGeneration: UInt64 = 0
+    private var roomTrackTimeoutTask: Task<Void, Never>?
+    private var roomMemberNames: [String: String] = [:]
     private var connectedAt: Date?
     private var deferredControls: [SereinVerifiedCallSetupControl] = []
     private var readiness: SereinCoreBridge.MediaReadiness?
@@ -173,6 +203,7 @@ final class SereinCallCoordinator: ObservableObject {
         guard data.count <= 128 * 1024,
               let batch = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
         for raw in batch {
+            if roomSession != nil, raw["namespace"] as? String == "rooms", handleRoomMediaEvent(raw) { continue }
             if let video, video.handle(raw) { continue }
             if let media = audio, media.handle(raw) { continue }
             guard let event = try? SereinCallSessionControl.decodeHubEvent(raw) else { continue }
@@ -199,6 +230,67 @@ final class SereinCallCoordinator: ObservableObject {
 
     func cancelOutgoingPreview() { outgoingPreview = nil }
 
+    /// Returns accepted non-read-only contacts for the live call Add Person picker.
+    func availableContactsForInvite() -> [(contact: SereinContact, inRoom: Bool, hasPinnedDevice: Bool)] {
+        guard let api, let engine else { return [] }
+        let present = Set(roomParticipants.map { $0.userID.uuidString.lowercased() })
+        let peerID = engine.callPeerUserID?.uuidString.lowercased()
+        let selfID = localUserID?.uuidString.lowercased()
+        return api.contacts.filter { !$0.isReadOnly && $0.user_id.lowercased() != selfID }.map { contact in
+            let uid = contact.user_id.lowercased()
+            let inRoom = present.contains(uid) || uid == peerID
+            let pinned = UUID(uuidString: contact.user_id).map { userUUID in
+                contact.devices.contains { device in
+                    guard let devUUID = UUID(uuidString: device.id) else { return false }
+                    return (try? engine.resolveLocallyPinnedCallDevice(userID: userUUID, deviceID: devUUID)?.isPinned) == true
+                }
+            } ?? false
+            return (contact: contact, inRoom: inRoom, hasPinnedDevice: pinned)
+        }
+    }
+
+    func displayName(for userID: UUID) -> String {
+        let key = userID.uuidString.lowercased()
+        if key == localUserID?.uuidString.lowercased() { return "You" }
+        if key == engine?.callPeerUserID?.uuidString.lowercased() { return peerName }
+        if let cached = roomMemberNames[key] { return cached }
+        if let match = api?.contacts.first(where: { $0.user_id.lowercased() == key }) {
+            return match.display_name
+        }
+        return "Member"
+    }
+
+    /// Invites an accepted contact into the current live call room via kind-10 `add_member`.
+    /// Per backend `CallControlKind::AddMember`, `recipientDeviceID` on the signed envelope
+    /// must be one of the invited contact's eligible devices (never an existing peer's device).
+    func addMember(contact: SereinContact) async {
+        guard phase == .connected, let callID, let control = sessionControl,
+              let targetUserID = UUID(uuidString: contact.user_id) else {
+            groupAddStatus = "Wait until the current call is connected before adding someone."
+            return
+        }
+        guard !roomParticipants.contains(where: { $0.userID == targetUserID }) else {
+            groupAddStatus = "\(contact.display_name) is already in this call."
+            return
+        }
+        guard let targetDeviceID = contact.devices.compactMap({ device -> UUID? in
+            guard let devUUID = UUID(uuidString: device.id) else { return nil }
+            let pinned = (try? engine?.resolveLocallyPinnedCallDevice(userID: targetUserID, deviceID: devUUID)?.isPinned) == true
+            return pinned ? devUUID : nil
+        }).sorted(by: { $0.uuidString.lowercased() < $1.uuidString.lowercased() }).first else {
+            groupAddStatus = "Open a chat with \(contact.display_name) first to pin a device key before inviting them."
+            return
+        }
+        do {
+            try control.addMember(callID: callID, membershipEpoch: membershipEpoch,
+                                  targetUserID: targetUserID, recipientDeviceID: targetDeviceID)
+            roomMemberNames[targetUserID.uuidString.lowercased()] = contact.display_name
+            groupAddStatus = "Invitation sent to \(contact.display_name)…"
+            statusText = "Inviting \(contact.display_name) into this call; current audio continues."
+        } catch {
+            groupAddStatus = "Could not invite \(contact.display_name): \(Self.describe(error))"
+        }
+    }
     /// Picture-in-Picture is offered only while a decoded remote frame is rendering.
     func startPictureInPicture() { video?.startPictureInPicture() }
     func setVideoRenderingAllowed(_ allowed: Bool) { video?.setRenderingAllowed(allowed) }
@@ -241,6 +333,10 @@ final class SereinCallCoordinator: ObservableObject {
         rejoinDriver = nil
         pausedElapsed = 0
         incomingIsGroup = false
+        isGroupCall = false
+        isGroupInvitee = false
+        roomParticipants = []
+        groupAddStatus = ""
 
         let allowed = await Self.requestCallPermissions(video: mediaMode == 2)
         guard callGeneration == generation, phase == .preparing else { return }
@@ -298,16 +394,11 @@ final class SereinCallCoordinator: ObservableObject {
     func acceptIncoming(withVideo: Bool = true) async {
         guard phase == .ringing, callKitActionAllowed, let invite = incomingInvite,
               let control = sessionControl, let localDeviceID else { return }
-        guard !incomingIsGroup else {
-            // Group calls need the group key/epoch-rekey protocol: never fake a join.
-            await declineIncoming(message: "Group calling is not implemented in this iOS build.")
-            return
-        }
         generation += 1
         let callGeneration = generation
         phase = .connecting
         statusText = "Checking call permissions…"
-        let videoRequested = invite.mediaModeByte == 2 && withVideo && Self.nativeVideoAvailable
+        let videoRequested = !incomingIsGroup && invite.mediaModeByte == 2 && withVideo && Self.nativeVideoAvailable
         let allowed = await Self.requestCallPermissions(video: videoRequested)
         guard callGeneration == generation, phase == .connecting, incomingInvite?.callID == invite.callID else { return }
         guard allowed else {
@@ -317,7 +408,9 @@ final class SereinCallCoordinator: ObservableObject {
         cameraConsent = videoRequested
         cameraEnabled = videoRequested
         mediaMode = videoRequested ? 2 : 1
-        statusText = "Answering over the authenticated QUIC/MOQT session…"
+        statusText = incomingIsGroup
+            ? "Answering group call over the authenticated QUIC/MOQT session…"
+            : "Answering over the authenticated QUIC/MOQT session…"
         do {
             if !SereinCallKitRinger.shared.hasActiveCall, !audioSessionActive {
                 let session = AVAudioSession.sharedInstance()
@@ -326,6 +419,12 @@ final class SereinCallCoordinator: ObservableObject {
                 try session.setActive(true)
                 ownsAudioSession = true
                 audioSessionActive = true
+            }
+            if incomingIsGroup {
+                isGroupCall = true
+                isGroupInvitee = true
+                roomRelayNonce = invite.relayNonce
+                roomParticipants = invite.participants
             }
             try control.answerInvite(invite, acceptVideo: videoRequested)
             let callBytes = Self.uuidBytes(invite.callID)
@@ -337,7 +436,9 @@ final class SereinCallCoordinator: ObservableObject {
             }
             peerDeviceID = invite.callerDeviceID
             incomingInvite = nil
-            statusText = "Waiting for authenticated endpoint key setup…"
+            statusText = incomingIsGroup
+                ? "Waiting for sender-key room candidate and pinned verification…"
+                : "Waiting for authenticated endpoint key setup…"
             startDeadline(seconds: Self.setupDeadlineSeconds, generation: callGeneration) {
                 "Endpoint setup did not finish within \(Self.setupDeadlineSeconds) seconds."
             }
@@ -353,7 +454,7 @@ final class SereinCallCoordinator: ObservableObject {
 
     /// In-app and lock-screen answers both go through CallKit audio activation.
     func requestIncomingAnswer(withVideo: Bool) {
-        guard phase == .ringing, !incomingIsGroup, callKitActionAllowed,
+        guard phase == .ringing, callKitActionAllowed,
               requestedCallKitVideo == nil, let callID else { return }
         requestedCallKitVideo = withVideo
         let submitted = SereinCallKitRinger.shared.requestAnswer { [weak self] in
@@ -428,6 +529,7 @@ final class SereinCallCoordinator: ObservableObject {
     // MARK: - Hub events
 
     private func handle(_ event: SereinCallHubEvent) {
+        let callContinues = establishedRoomContinues(event)
         switch event.kind {
         case "invite":
             receiveInvite(event)
@@ -436,9 +538,44 @@ final class SereinCallCoordinator: ObservableObject {
             inviteDelivered = true
             statusText = "Ringing on \(peerName)'s pinned device…"
         case "participant_connecting":
+            if event.callID == callID {
+                roomParticipants = event.participants
+                roomRelayNonce = event.relayNonce
+            }
+            if isGroupInvitee {
+                do { try ensureRoomSession(for: event) }
+                catch { fail(generation, message: "Group room initialization failed: \(Self.describe(error))") }
+                return
+            }
+            if (phase == .connected || phase == .reconnecting || isGroupCall || roomSession != nil),
+               event.callID == callID,
+               event.participants.filter({ $0.joined }).count >= 2 {
+                statusText = "A new participant accepted. Waiting for their hub admission to upgrade the room…"
+                return
+            }
             Task { await beginEndpointSetup(with: event) }
         case "participant_joined":
-            guard event.callID == callID, phase == .ringing || phase == .dialing || phase == .connecting else { return }
+            guard event.callID == callID else { return }
+            roomParticipants = event.participants
+            roomRelayNonce = event.relayNonce
+            let joinedCount = event.participants.filter { $0.joined }.count
+            if isGroupInvitee || isGroupCall || roomSession != nil || joinedCount > 2 {
+                guard event.membershipEpoch >= membershipEpoch else { return }
+                let previousEpoch = membershipEpoch
+                membershipEpoch = event.membershipEpoch
+                hubMemberJoined = true
+                if isGroupInvitee {
+                    do { try ensureRoomSession(for: event) }
+                    catch { fail(generation, message: "Group room initialization failed: \(Self.describe(error))") }
+                    statusText = "Joined the hub room; awaiting sender-key epoch transition…"
+                    return
+                }
+                if event.membershipEpoch > previousEpoch || roomSession != nil {
+                    startGroupRoomUpgradeIfLeader(for: event)
+                }
+                return
+            }
+            guard phase == .ringing || phase == .dialing || phase == .connecting else { return }
             guard event.membershipEpoch > membershipEpoch else { return }
             guard !hubMemberJoined, pendingJoinedEvent == nil,
                   event.membershipEpoch - membershipEpoch == 1 else {
@@ -458,15 +595,35 @@ final class SereinCallCoordinator: ObservableObject {
         case "control":
             Task { await acceptRelayedControl(event) }
         case "declined":
-            finishUnexpected(event, message: "\(peerName) declined the call.")
+            if callContinues {
+                roomSession?.abortStage()
+                roomParticipants = event.participants
+                groupAddStatus = "An invited contact declined."
+                statusText = "An invited contact declined. The existing call continues."
+            } else { finishUnexpected(event, message: "\(peerName) declined the call.") }
         case "setup_failed":
-            finishUnexpected(event, message: "Endpoint key setup failed. The call was terminated.")
+            if callContinues {
+                roomSession?.abortStage()
+                roomParticipants = event.participants
+                groupAddStatus = "An invited contact could not complete setup."
+                statusText = "An invited contact could not complete endpoint setup. The existing call continues."
+            } else { finishUnexpected(event, message: "Endpoint key setup failed. The call was terminated.") }
         case "participant_left":
-            finishUnexpected(event, message: "\(peerName) left the call.")
+            if callContinues {
+                roomSession?.abortStage()
+                roomParticipants = event.participants
+                groupAddStatus = "A participant left the call."
+                statusText = "A participant left. The remaining participants stay connected."
+            } else { finishUnexpected(event, message: "\(peerName) left the call.") }
         case "ended":
             finishUnexpected(event, message: "The call was ended.")
         case "expired":
-            finishUnexpected(event, message: "The call invitation expired before it was answered.")
+            if callContinues {
+                roomSession?.abortStage()
+                roomParticipants = event.participants
+                groupAddStatus = "A pending invitation expired."
+                statusText = "A pending invitation expired. The existing call continues."
+            } else { finishUnexpected(event, message: "The call invitation expired before it was answered.") }
         case "security_ended":
             // The hub destroyed the room: nothing may continue on it.
             finishUnexpected(event, message: "The hub ended this call for security reasons. Start a new call with fresh keys.")
@@ -474,6 +631,12 @@ final class SereinCallCoordinator: ObservableObject {
             if let mine = localDeviceID, event.senderDeviceID == mine { return }
             finishUnexpected(event, message: "This call was answered on another of your devices. One account holds one seat per call.")
         case "call_refused":
+            if callContinues {
+                roomSession?.abortStage()
+                groupAddStatus = "That account is already in another call."
+                statusText = "That account is already in another call. The existing call continues."
+                return
+            }
             // `senderUserID` names the account that is already inside another call.
             let localUserID = engine?.callLocalUserID
             let busyIsSelf = localUserID != nil && event.senderUserID != nil && event.senderUserID == localUserID
@@ -483,14 +646,43 @@ final class SereinCallCoordinator: ObservableObject {
         case "invite_withdrawn":
             finishUnexpected(event, message: "This invitation was withdrawn because the account joined another call. One account holds one active call across all of its devices.")
         case "participant_reconnecting":
-            statusText = "The other device is reconnecting; media is paused and readiness must be re-proven."
+            if phase == .connected, event.callID == callID {
+                beginPeerReconnectGrace()
+            } else if phase == .reconnecting {
+                if rejoinDriver == nil { startPeerReconnectProof() }
+                statusText = "The other device is reconnecting; media is paused and readiness must be re-proven."
+            }
         case "participant_reconnected":
-            statusText = "The other device reconnected. The call is not Connected until the endpoints re-run the handshake and mutual media readiness."
+            if phase == .reconnecting {
+                if rejoinDriver == nil { startPeerReconnectProof() }
+                statusText = "The other device reconnected. Waiting for the signed key proof and media readiness before Connected."
+            } else if phase == .connected, event.callID == callID, mediaConnected {
+                // The loss event can be coalesced or missed; the return event is still
+                // evidence the peer's transport dropped and came back. Require a fresh
+                // proof rather than leaving Connected over the gap.
+                beginPeerReconnectGrace()
+            } else {
+                statusText = "The other device reconnected. The call is not Connected until the endpoints re-run the handshake and mutual media readiness."
+            }
         case "participant_invited":
-            statusText = "Another member invited a contact. Group join is not implemented in this build."
+            if event.callID == callID {
+                roomParticipants = event.participants
+                groupAddStatus = "Invitation pending…"
+                statusText = "Another contact was invited into this call; current audio continues."
+            }
         default:
             break
         }
+    }
+
+    /// A late invitee's decline, expiry, failed setup or departure is a member
+    /// event, never a room teardown while two joined devices (including this
+    /// device) remain in the hub's post-event roster.
+    private func establishedRoomContinues(_ event: SereinCallHubEvent) -> Bool {
+        guard event.callID == callID, phase == .connected || phase == .reconnecting,
+              let localUser = engine?.callLocalUserID, let localDeviceID else { return false }
+        let joined = event.participants.filter { $0.joined }
+        return joined.count >= 2 && joined.contains { $0.userID == localUser && $0.deviceID == localDeviceID }
     }
 
     /// Offer an invitation that arrived through a wake-up claim rather than the live hub.
@@ -549,8 +741,8 @@ final class SereinCallCoordinator: ObservableObject {
         guard event.callerDeviceID != localDeviceID,
               event.participants.contains(where: { $0.userID == localUserID && $0.deviceID == localDeviceID }) else { return }
         guard event.callerUserID == engine.callPeerUserID else { return }
-        // A group invitation still rings and still offers Decline: refusing silently
-        // would leave the peer ringing for two minutes. Joining stays unavailable.
+        // A group invitation still rings and offers Answer + Decline; joining stays
+        // audio-only PCM16 until pinned sender-key room verification succeeds.
         let groupInvite = event.isGroup
         let videoInvite = event.mediaMode == "video" && Self.nativeVideoAvailable && !groupInvite
         guard let connection = controller, connection.state == .transportReady else {
@@ -577,13 +769,16 @@ final class SereinCallCoordinator: ObservableObject {
         pendingJoinedEvent = nil
         incomingInvite = event
         incomingIsGroup = groupInvite
+        isGroupCall = groupInvite
+        roomParticipants = event.participants
+        roomRelayNonce = event.relayNonce
         callID = event.callID
         membershipEpoch = event.membershipEpoch
         peerDeviceID = event.callerDeviceID
         mediaMode = videoInvite ? 2 : 1
         peerName = engine.peerDisplayName
         statusText = groupInvite
-            ? "Incoming group call from \(peerName) · joining is unavailable in this build; declining affects only this invitation."
+            ? "Incoming group audio call from \(peerName) · Answer verifies pinned sender keys before joining."
             : videoInvite ? "Incoming video call from \(peerName)" : "Incoming call from \(peerName) · audio answer available"
         // iOS owns the ringtone, vibration, and call UI; Serein only supplies the
         // handle plus the answer/decline callbacks.
@@ -700,6 +895,36 @@ final class SereinCallCoordinator: ObservableObject {
         do {
             let verified = try consumer.consume(routed)
             guard let verified else { return }
+            if verified.kind == 3 {
+                do {
+                    if roomSession == nil {
+                        try ensureRoomSession(for: event)
+                    }
+                    try roomSession?.acceptRoomControl(verified, control: control)
+                } catch {
+                    if phase == .connected || phase == .reconnecting {
+                        roomSession?.abortStage()
+                        groupAddStatus = "Group room update failed verification; existing call continues."
+                        statusText = "Group upgrade failed endpoint verification (\(Self.describe(error))); existing call continues."
+                    } else {
+                        fail(generation, message: "Group room control failed endpoint verification: \(Self.describe(error))")
+                    }
+                }
+                return
+            }
+            if let room = roomSession, room.isStaging, (verified.kind == 1 || verified.kind == 2) {
+                do { try room.acceptPairControl(verified, control: control) }
+                catch {
+                    if phase == .connected || phase == .reconnecting {
+                        room.abortStage()
+                        groupAddStatus = "Group handshake failed; existing call continues."
+                        statusText = "Group handshake failed (\(Self.describe(error))); existing call continues."
+                    } else {
+                        fail(generation, message: "Group handshake failed endpoint verification: \(Self.describe(error))")
+                    }
+                }
+                return
+            }
             if verified.kind == SereinCallRejoinDriver.controlKindRejoinProof {
                 guard verified.callID == callID, verified.senderDeviceID == peerDeviceID,
                       verified.senderUserID == engine?.callPeerUserID, verified.recipientDeviceID == localDeviceID,
@@ -964,19 +1189,451 @@ final class SereinCallCoordinator: ObservableObject {
     }
 
     func toggleMute() {
-        guard let audio else { return }
-        audio.setMuted(!audio.isMuted)
-        muted = audio.isMuted
+        if let audio {
+            audio.setMuted(!audio.isMuted)
+            muted = audio.isMuted
+            return
+        }
+        if roomAudioStarted {
+            muted.toggle()
+        }
     }
 
     func toggleSpeaker() {
-        guard let audio else { return }
-        do {
-            try audio.setSpeakerEnabled(!audio.isSpeakerEnabled)
-            speakerEnabled = audio.isSpeakerEnabled
-        } catch {
-            statusText = (error as NSError).localizedDescription
+        if let audio {
+            do {
+                try audio.setSpeakerEnabled(!audio.isSpeakerEnabled)
+                speakerEnabled = audio.isSpeakerEnabled
+            } catch {
+                statusText = (error as NSError).localizedDescription
+            }
+            return
         }
+        if roomAudioStarted {
+            let next = !speakerEnabled
+            do {
+                try AVAudioSession.sharedInstance().overrideOutputAudioPort(next ? .speaker : .none)
+                speakerEnabled = next
+            } catch {
+                statusText = "The iOS audio route could not be changed for this call."
+            }
+        }
+    }
+
+    // MARK: - Group room media plane (PCM16 sender-key tracks)
+
+    private func ensureRoomSession(for event: SereinCallHubEvent) throws {
+        if roomSession != nil { return }
+        guard let engine, let localUserID, let localDeviceID, let callID,
+              let signingKey = try? engine.callSigningKey() else {
+            throw SereinCoreBridge.RatchetError.unavailable
+        }
+        let relayNonce = roomRelayNonce ?? event.relayNonce
+        let joined = event.participants.filter { $0.joined && $0.deviceID != nil }
+        let rosterSource = joined.count >= 2 ? joined : event.participants.filter { $0.deviceID != nil }
+        var members: [SereinCallRoomSession.MemberPin] = []
+        for entry in rosterSource {
+            guard let devID = entry.deviceID else { continue }
+            if devID == localDeviceID {
+                let sec1 = SereinDeviceCrypto.signingPublicSEC1(signingKey)
+                members.append(SereinCallRoomSession.MemberPin(
+                    accountID: localUserID, deviceID: localDeviceID,
+                    signingPublicSEC1: sec1, signingFingerprint: Data(SHA256.hash(data: sec1))))
+            } else {
+                guard let pin = try engine.resolveLocallyPinnedCallDevice(userID: entry.userID, deviceID: devID),
+                      pin.isPinned else {
+                    throw CallError.unpinnedPeer
+                }
+                members.append(SereinCallRoomSession.MemberPin(
+                    accountID: entry.userID, deviceID: devID,
+                    signingPublicSEC1: pin.signingPublicSEC1, signingFingerprint: pin.signingFingerprint))
+            }
+        }
+        guard members.count >= 2 else { throw SereinCoreBridge.RatchetError.invalidInput }
+        let initialEpoch = isGroupInvitee ? event.membershipEpoch : membershipEpoch
+        let session = try SereinCallRoomSession(
+            callID: callID, localUserID: localUserID, localDeviceID: localDeviceID,
+            relayNonce: relayNonce, localSigningKey: signingKey,
+            initialEpoch: initialEpoch, initialRoster: members,
+            resolvePin: { [weak engine] user, device in
+                try engine?.resolveLocallyPinnedCallDevice(userID: user, deviceID: device)
+            },
+            onCommit: { [weak self] info in
+                Task { @MainActor in self?.handleRoomCommitted(info) }
+            },
+            onStatus: { [weak self] text in
+                Task { @MainActor in self?.statusText = text }
+            },
+            onFailure: { [weak self] message in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if self.phase == .connected || self.phase == .reconnecting {
+                        self.roomSession?.abortStage()
+                        self.groupAddStatus = message
+                    } else {
+                        self.fail(self.generation, message: message)
+                    }
+                }
+            })
+        roomSession = session
+        roomRelayNonce = relayNonce
+    }
+
+    private func startGroupRoomUpgradeIfLeader(for event: SereinCallHubEvent) {
+        guard let control = sessionControl, let engine, let localUserID, let localDeviceID,
+              let signingKey = try? engine.callSigningKey() else { return }
+        let joined = event.participants.filter { $0.joined && $0.deviceID != nil }
+        guard joined.count >= 2 else { return }
+        let sorted = joined.sorted {
+            ($0.deviceID?.uuidString.lowercased() ?? "") < ($1.deviceID?.uuidString.lowercased() ?? "")
+        }
+        guard sorted.first?.deviceID == localDeviceID else {
+            // Non-leader prepares volatile runtime and waits for leader's Candidate.
+            try? ensureRoomSession(for: event)
+            return
+        }
+        do {
+            try ensureRoomSession(for: event)
+            guard let roomSession, !roomSession.isStaging else { return }
+            var members: [SereinCallRoomSession.MemberPin] = []
+            for entry in sorted {
+                guard let devID = entry.deviceID else { continue }
+                if devID == localDeviceID {
+                    let sec1 = SereinDeviceCrypto.signingPublicSEC1(signingKey)
+                    members.append(SereinCallRoomSession.MemberPin(
+                        accountID: localUserID, deviceID: localDeviceID,
+                        signingPublicSEC1: sec1, signingFingerprint: Data(SHA256.hash(data: sec1))))
+                } else {
+                    guard let pin = try engine.resolveLocallyPinnedCallDevice(userID: entry.userID, deviceID: devID),
+                          pin.isPinned else {
+                        groupAddStatus = "Could not verify pinned device key for invited member; existing call continues."
+                        return
+                    }
+                    members.append(SereinCallRoomSession.MemberPin(
+                        accountID: entry.userID, deviceID: devID,
+                        signingPublicSEC1: pin.signingPublicSEC1, signingFingerprint: pin.signingFingerprint))
+                }
+            }
+            // Any room containing iOS uses PCM16 (profile 2); group video remains disabled on Release iOS.
+            try roomSession.proposeCandidate(members: members, audioProfile: 2, videoProfile: 0, control: control)
+        } catch {
+            groupAddStatus = "Group room staging failed (\(Self.describe(error))); existing call continues."
+            statusText = groupAddStatus
+        }
+    }
+
+    private func handleRoomCommitted(_ info: SereinCallRoomSession.CommitInfo) {
+        guard info.audioProfile == 2 else {
+            fail(generation, message: "Group audio requires PCM16 when an iOS device participates.")
+            return
+        }
+        if phase == .connected {
+            pausedElapsed = connectedElapsed ?? pausedElapsed
+        }
+        isGroupCall = true
+        roomAudioProfile = info.audioProfile
+        roomVideoProfile = info.videoProfile
+        membershipEpoch = info.epoch
+        keysConfirmed = true
+        hubMemberJoined = true
+        stopVideo()
+        audio?.stop()
+        audio = nil
+        resetMediaReadiness()
+        stopRoomAudio()
+        groupAddStatus = "Group room active (\(info.roster.count) participants, epoch \(info.epoch))."
+        statusText = "Group sender keys committed for epoch \(info.epoch). Starting encrypted PCM16 room audio…"
+        startRoomAudioTracks(info)
+    }
+
+    private func startRoomAudioTracks(_ info: SereinCallRoomSession.CommitInfo) {
+        guard let controller, let callID, let localDeviceID, audioSessionActive else {
+            statusText = "Group keys committed; waiting for iOS audio session activation."
+            return
+        }
+        roomPublishAlias &+= 1
+        let publishAlias = roomPublishAlias
+        roomPublishReady = false
+        roomSubscribeAliases.removeAll()
+        roomSubscribedDevices.removeAll()
+        roomSentAny = false
+        roomReceivedAny = false
+        roomAudioStarted = true
+        let callGeneration = generation
+        let epoch = info.epoch
+        let peers = info.roster.map(\.deviceID).filter { $0 != localDeviceID }
+        roomTrackTimeoutTask?.cancel()
+        roomTrackTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, let self, self.generation == callGeneration, self.roomAudioStarted else { return }
+            if !self.roomPublishReady || self.roomSubscribedDevices.count < peers.count {
+                self.groupAddStatus = "Some group audio tracks were not authorized yet."
+            }
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await controller.requestRoomTrack(operation: 1, callID: callID, membershipEpoch: epoch,
+                    trackDeviceID: localDeviceID, mediaKind: 1, codecProfile: 2, trackAlias: publishAlias)
+                for peer in peers {
+                    try await controller.requestRoomTrack(operation: 2, callID: callID, membershipEpoch: epoch,
+                        trackDeviceID: peer, mediaKind: 1, codecProfile: 2, trackAlias: 0)
+                }
+                self.startRoomAudioEngineIfAuthorized()
+            } catch {
+                guard self.generation == callGeneration else { return }
+                self.fail(callGeneration, message: "Group room audio track setup failed: \(Self.describe(error))")
+            }
+        }
+    }
+
+    private func startRoomAudioEngineIfAuthorized() {
+        guard roomAudioStarted, roomPublishReady, roomAudioEngine == nil else { return }
+        guard AVAudioSession.sharedInstance().recordPermission == .granted else {
+            fail(generation, message: "Microphone access was not granted for group audio.")
+            return
+        }
+        guard let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000,
+                                               channels: 1, interleaved: true) else { return }
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let inputFormat = input.inputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
+            fail(generation, message: "Could not initialize iOS audio capture converter for group call.")
+            return
+        }
+        roomAudioEngine = engine
+        roomConverter = converter
+        input.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { [weak self] buffer, _ in
+            guard self != nil else { return }
+            let ratio = outputFormat.sampleRate / buffer.format.sampleRate
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+            guard capacity > 0, let converted = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else { return }
+            var consumed = false
+            var error: NSError?
+            let status = converter.convert(to: converted, error: &error) { _, outStatus in
+                if consumed { outStatus.pointee = .noDataNow; return nil }
+                consumed = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            guard status != .error, converted.frameLength > 0,
+                  let samples = converted.int16ChannelData?[0] else { return }
+            let pcm = Data(bytes: samples, count: Int(converted.frameLength) * MemoryLayout<Int16>.size)
+            DispatchQueue.main.async { [weak self] in self?.ingestRoomPCM(pcm) }
+        }
+        roomTapInstalled = true
+        do {
+            engine.prepare()
+            try engine.start()
+        } catch {
+            stopRoomAudio()
+            fail(generation, message: "Could not start iOS group audio engine: \(Self.describe(error))")
+        }
+    }
+
+    private func ingestRoomPCM(_ pcm: Data) {
+        guard roomAudioStarted, roomSession != nil else { return }
+        roomAudioLock.lock(); defer { roomAudioLock.unlock() }
+        roomCaptureBuffer.append(pcm)
+        while roomCaptureBuffer.count >= 640 {
+            let frame = Data(roomCaptureBuffer.prefix(640))
+            roomCaptureBuffer.removeFirst(640)
+            if roomQueuedFrames.count >= 8 {
+                var stale = roomQueuedFrames.removeFirst()
+                stale.resetBytes(in: 0..<stale.count)
+            }
+            roomQueuedFrames.append(frame)
+        }
+        if roomCaptureBuffer.count > 2560 {
+            roomCaptureBuffer.resetBytes(in: 0..<roomCaptureBuffer.count)
+            roomCaptureBuffer.removeAll(keepingCapacity: true)
+        }
+        drainRoomOutbound()
+    }
+
+    private func drainRoomOutbound() {
+        guard !roomDraining, roomAudioStarted else { return }
+        roomDraining = true
+        Task { [weak self] in
+            while let self, self.roomAudioStarted {
+                self.roomAudioLock.lock()
+                let next = self.roomQueuedFrames.isEmpty ? nil : self.roomQueuedFrames.removeFirst()
+                self.roomAudioLock.unlock()
+                guard var frame = next else { break }
+                defer { frame.resetBytes(in: 0..<frame.count) }
+                guard let roomSession = self.roomSession, let controller = self.controller else { break }
+                let clear = self.muted ? Data(count: frame.count) : frame
+                do {
+                    let objects = try roomSession.sealAndFrame(mediaKind: 1, codecProfile: 2,
+                        plaintext: clear, firstObjectID: self.roomNextObjectID)
+                    var nextID = self.roomNextObjectID
+                    let epoch = roomSession.currentEpoch
+                    let alias = self.roomPublishAlias
+                    for object in objects {
+                        guard object.objectID == nextID else { throw SereinCoreBridge.RatchetError.operationFailed }
+                        try await controller.sendMediaObject(trackAlias: alias, membershipEpoch: epoch,
+                                                             objectID: object.objectID, encryptedFragment: object.payload)
+                        nextID += 1
+                    }
+                    self.roomNextObjectID = nextID
+                    if !self.roomSentAny {
+                        self.roomSentAny = true
+                        self.announceRoomConnectedIfReady()
+                    }
+                } catch {
+                    self.groupAddStatus = "Group audio publish error: \(Self.describe(error))"
+                    break
+                }
+            }
+            self?.roomDraining = false
+        }
+    }
+
+    private func handleRoomMediaEvent(_ event: [String: Any]) -> Bool {
+        guard let roomSession,
+              (event["media_kind"] as? NSNumber)?.uint8Value == 1,
+              (event["codec_profile"] as? NSNumber)?.uint16Value == 2,
+              let kind = event["kind"] as? String else { return false }
+        let eventEpoch = (event["membership_epoch"] as? NSNumber)?.uint64Value
+            ?? (event["group_id"] as? NSNumber)?.uint64Value ?? 0
+        switch kind {
+        case "publish_ok":
+            guard eventEpoch == roomSession.currentEpoch,
+                  (event["track_alias"] as? NSNumber)?.uint64Value == roomPublishAlias else { return false }
+            roomPublishReady = true
+            startRoomAudioEngineIfAuthorized()
+            return true
+        case "subscribe_ok":
+            guard eventEpoch == roomSession.currentEpoch,
+                  let alias = (event["track_alias"] as? NSNumber)?.uint64Value, alias > 0,
+                  let senderText = event["sender_device_id"] as? String ?? event["track_device_id"] as? String,
+                  let sender = UUID(uuidString: senderText) else { return false }
+            roomSubscribeAliases[alias] = sender
+            roomSubscribedDevices.insert(sender)
+            return true
+        case "object":
+            guard eventEpoch == roomSession.currentEpoch,
+                  let alias = (event["track_alias"] as? NSNumber)?.uint64Value,
+                  let sender = roomSubscribeAliases[alias],
+                  let objectID = (event["object_id"] as? NSNumber)?.uint64Value,
+                  let payloadText = event["payload_b64"] as? String else { return true }
+            do {
+                var packet = try Self.decodeCanonicalBase64URL(payloadText)
+                defer { packet.resetBytes(in: 0..<packet.count) }
+                guard var clear = try roomSession.receiveObject(senderDeviceID: sender, objectID: objectID,
+                    mediaKind: 1, codecProfile: 2, payload: packet) else { return true }
+                defer { clear.resetBytes(in: 0..<clear.count) }
+                playRoomPCM(clear, from: sender)
+                if !roomReceivedAny {
+                    roomReceivedAny = true
+                    announceRoomConnectedIfReady()
+                }
+            } catch {
+                // Isolate bad packet/sender frame instead of collapsing the whole room.
+                groupAddStatus = "Dropped unauthenticated room audio frame from a participant."
+            }
+            return true
+        case "request_error":
+            if let reason = event["reason"] as? String {
+                groupAddStatus = "Group audio track rejected: \(reason)"
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func playRoomPCM(_ pcm: Data, from sender: UUID) {
+        guard roomAudioStarted, let engine = roomAudioEngine, pcm.count >= 2, pcm.count % 2 == 0,
+              let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000,
+                                         channels: 1, interleaved: true) else { return }
+        let key = sender.uuidString.lowercased()
+        let node: AVAudioPlayerNode
+        if let existing = roomPlayerNodes[key] {
+            node = existing
+        } else {
+            let created = AVAudioPlayerNode()
+            engine.attach(created)
+            engine.connect(created, to: engine.mainMixerNode, format: format)
+            created.play()
+            roomPlayerNodes[key] = created
+            node = created
+        }
+        let frames = AVAudioFrameCount(pcm.count / 2)
+        let queued = roomScheduledFrames[key] ?? 0
+        guard queued + Int(frames) <= 6 * 320,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+              let dest = buffer.int16ChannelData?[0] else { return }
+        buffer.frameLength = frames
+        pcm.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            dest.update(from: base.assumingMemoryBound(to: Int16.self), count: Int(frames))
+        }
+        roomScheduledFrames[key] = queued + Int(frames)
+        let gen = roomPlaybackGeneration
+        node.scheduleBuffer(buffer) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.roomPlaybackGeneration == gen else { return }
+                self.roomScheduledFrames[key] = max(0, (self.roomScheduledFrames[key] ?? 0) - Int(frames))
+            }
+        }
+        if !node.isPlaying { node.play() }
+    }
+
+    private func announceRoomConnectedIfReady() {
+        guard roomAudioStarted, roomSentAny, roomReceivedAny else { return }
+        mediaConnected = true
+        phase = .connected
+        connectedAt = Date().addingTimeInterval(-pausedElapsed)
+        deadlineTask?.cancel()
+        deadlineTask = nil
+        statusText = "Connected to group call with encrypted PCM16 room audio (epoch \(membershipEpoch))."
+    }
+
+    private func stopRoomAudio() {
+        roomAudioStarted = false
+        roomTrackTimeoutTask?.cancel()
+        roomTrackTimeoutTask = nil
+        roomPlaybackGeneration &+= 1
+        roomScheduledFrames.removeAll()
+        roomAudioLock.lock()
+        for index in roomQueuedFrames.indices {
+            roomQueuedFrames[index].resetBytes(in: 0..<roomQueuedFrames[index].count)
+        }
+        roomQueuedFrames.removeAll()
+        roomCaptureBuffer.resetBytes(in: 0..<roomCaptureBuffer.count)
+        roomCaptureBuffer.removeAll(keepingCapacity: false)
+        roomAudioLock.unlock()
+        if let engine = roomAudioEngine {
+            if roomTapInstalled { engine.inputNode.removeTap(onBus: 0); roomTapInstalled = false }
+            for node in roomPlayerNodes.values { node.stop(); engine.detach(node) }
+            engine.stop()
+        }
+        roomPlayerNodes.removeAll()
+        roomAudioEngine = nil
+        roomConverter = nil
+        roomPublishReady = false
+        roomSubscribeAliases.removeAll()
+        roomSubscribedDevices.removeAll()
+        roomSentAny = false
+        roomReceivedAny = false
+    }
+
+    private static func decodeCanonicalBase64URL(_ value: String) throws -> Data {
+        guard !value.isEmpty, value.count <= 4_096, value.count % 4 != 1,
+              value.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else {
+            throw SereinCoreBridge.RatchetError.invalidInput
+        }
+        var standard = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        standard += String(repeating: "=", count: (4 - standard.count % 4) % 4)
+        guard let data = Data(base64Encoded: standard),
+              data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") == value else {
+            throw SereinCoreBridge.RatchetError.invalidInput
+        }
+        return data
     }
 
     // MARK: - Deadlines
@@ -985,6 +1642,71 @@ final class SereinCallCoordinator: ObservableObject {
     /// bounded reconnect handling instead of ending the call immediately. Audio is
     /// released, the timer pauses, and every gate is cleared by the core, so the UI
     /// can only return to Connected through a full revalidation.
+    /// The remote peer's authenticated transport dropped while this device's own
+    /// session stayed healthy. Pause local media, enter the shared reconnect phase
+    /// and prove both retained key layers over the *existing* control session.
+    private func beginPeerReconnectGrace() {
+        guard phase == .connected, mediaConnected, let lifecycle else { return }
+        do {
+            try lifecycle.beginReconnect()
+        } catch {
+            fail(generation, message: "The call could not enter reconnect handling: \(Self.describe(error))")
+            return
+        }
+        let callGeneration = generation
+        pausedElapsed = connectedElapsed ?? pausedElapsed
+        stopVideo()
+        audio?.stop()
+        audio = nil
+        resetMediaReadiness()
+        mediaConnected = false
+        connectedAt = nil
+        phase = .reconnecting
+        statusText = "The other device is reconnecting; media is paused and this is not Connected."
+        startDeadline(seconds: Self.reconnectGraceSeconds, generation: callGeneration) {
+            "The call could not be restored within \(Self.reconnectGraceSeconds) seconds and was ended."
+        }
+        startPeerReconnectProof()
+    }
+
+    /// Start the signed key proof over the still-healthy local control session.
+    /// Safe to call twice: only one reconnect driver may exist per window.
+    private func startPeerReconnectProof() {
+        guard phase == .reconnecting, rejoinDriver == nil,
+              let lifecycle, let control = sessionControl, let call = callID,
+              let peer = peerDeviceID, let handshake, let controller,
+              let outbound = try? handshake.mediaSession(direction: isCaller ? 0 : 1, mediaKind: 1),
+              let inbound = try? handshake.mediaSession(direction: isCaller ? 1 : 0, mediaKind: 1) else { return }
+        let proof = SereinCallRejoinDriver(
+            outbound: outbound, inbound: inbound, lifecycle: lifecycle,
+            timeout: TimeInterval(Self.reconnectGraceSeconds),
+            sendProof: { [weak self] body in
+                guard let epoch = self?.membershipEpoch else { throw SereinCoreBridge.RatchetError.unavailable }
+                try control.sendRejoinProof(callID: call, membershipEpoch: epoch, peerDeviceID: peer, body: body)
+            },
+            onVerified: { [weak self] in
+                guard let self else { return }
+                let lifecycle = try self.requireLifecycle()
+                try lifecycle.peerIdentityVerified()
+                try lifecycle.verifyMembershipEpoch(expected: self.membershipEpoch, peer: self.membershipEpoch)
+                try lifecycle.confirmLayer1()
+                try lifecycle.confirmLayer2()
+                try self.restartAudioAfterReconnect(controller: controller)
+            },
+            onExpired: { [weak self] reason in
+                guard let self else { return }
+                self.fail(callGeneration, message: "Reconnect failed: \(reason)")
+            })
+        rejoinDriver = proof
+        do {
+            try proof.begin()
+            statusText = "Reconnecting… this device proved it still holds both call key layers; waiting for the peer proof and for audio readiness."
+        } catch {
+            rejoinDriver = nil
+            fail(callGeneration, message: "Reconnect failed: the proof could not be sent over the current session (\(Self.describe(error))).")
+        }
+    }
+
     private func beginReconnectGrace(message: String) {
         guard mediaConnected, let lifecycle else {
             fail(generation, message: "The authenticated QUIC/MOQT session failed: \(message)")
@@ -1051,7 +1773,8 @@ final class SereinCallCoordinator: ObservableObject {
                     try self.restartAudioAfterReconnect(controller: replacement)
                 },
                 onExpired: { [weak self] reason in
-                    self?.statusText = "Reconnect failed: \(reason)"
+                    guard let self else { return }
+                    self.fail(callGeneration, message: "Reconnect failed: \(reason)")
                 })
             rejoinDriver = proof
             try proof.begin()
@@ -1059,7 +1782,7 @@ final class SereinCallCoordinator: ObservableObject {
         } catch {
             guard callGeneration == generation else { return }
             rejoinDriver = nil
-            statusText = "Reconnect failed: the authenticated session could not be re-established (\(Self.describe(error)))."
+            fail(callGeneration, message: "Reconnect failed: the authenticated session could not be re-established (\(Self.describe(error))).")
         }
     }
 
@@ -1097,9 +1820,11 @@ final class SereinCallCoordinator: ObservableObject {
                 onStatus: { [weak self] message in self?.statusText = message },
                 onReady: { [weak self] in self?.observeBidirectionalMedia() },
                 onFailure: { [weak self] message in
-                    self?.statusText = "Reconnect failed: audio could not be reattached (\(message))."
+                    guard let self else { return }
+                    self.fail(generation, message: "Reconnect failed: audio could not be reattached (\(message)).")
                 }))
         audio = media
+        media.setMuted(muted)
         try beginMediaReadiness()
         statusText = "Reconnect verified… reattaching encrypted audio before the call may be Connected again."
         Task { [weak self] in
@@ -1107,7 +1832,7 @@ final class SereinCallCoordinator: ObservableObject {
                 try await media.start()
             } catch {
                 guard let self, self.generation == generation else { return }
-                self.statusText = "Reconnect failed: audio could not be reattached (\(Self.describe(error)))."
+                self.fail(generation, message: "Reconnect failed: audio could not be reattached (\(Self.describe(error))).")
             }
         }
     }
@@ -1203,10 +1928,16 @@ final class SereinCallCoordinator: ObservableObject {
             }
         }
         guard !pins.isEmpty else { throw CallError.unpinnedPeer }
-        return SereinCallControlConsumer(localDeviceID: localDeviceID) { user, device in
-            guard let pinned = pins[device.uuidString.lowercased()],
-                  pinned.userID == user, pinned.isPinned else { return nil }
-            return pinned
+        return SereinCallControlConsumer(localDeviceID: localDeviceID) { [weak self, weak engine] user, device in
+            let key = device.uuidString.lowercased()
+            if let pinned = pins[key], pinned.userID == user, pinned.isPinned { return pinned }
+            // Group room controls from already-rostered members must still match local pins.
+            if let self, self.roomParticipants.contains(where: { $0.userID == user && $0.deviceID == device }),
+               let localPin = try engine?.resolveLocallyPinnedCallDevice(userID: user, deviceID: device),
+               localPin.isPinned {
+                return localPin
+            }
+            return nil
         }
     }
 
@@ -1251,6 +1982,17 @@ final class SereinCallCoordinator: ObservableObject {
         deferredControls.removeAll()
         resetMediaReadiness()
         stopVideo()
+        stopRoomAudio()
+        roomSession?.close()
+        roomSession = nil
+        if var nonce = roomRelayNonce { nonce.resetBytes(in: 0..<nonce.count); roomRelayNonce = nil }
+        isGroupInvitee = false
+        isGroupCall = false
+        roomParticipants = []
+        roomAudioProfile = 2
+        roomVideoProfile = 0
+        groupAddStatus = ""
+        roomMemberNames.removeAll()
         cameraConsent = false
         cameraEnabled = false
         videoStatus = ""
@@ -1284,6 +2026,10 @@ final class SereinCallCoordinator: ObservableObject {
         pendingJoinedEvent = nil
         incomingInvite = nil
         incomingIsGroup = false
+        isGroupCall = false
+        isGroupInvitee = false
+        roomParticipants = []
+        groupAddStatus = ""
         invitedDeviceIDs.removeAll()
         isCaller = false
         membershipEpoch = 1

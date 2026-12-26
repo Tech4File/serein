@@ -198,35 +198,58 @@
     });
   }
 
+  /** Remove a claimed/expired ring nonce from the service worker's transient store. */
+  function forgetRingNonce(nonce) {
+    if (!nonce || typeof global.indexedDB === 'undefined' || !global.indexedDB) return Promise.resolve();
+    return new Promise(resolve => {
+      let request;
+      try { request = global.indexedDB.open('serein-ring-nonces', 1); } catch { resolve(); return; }
+      request.onerror = () => resolve();
+      request.onsuccess = () => {
+        const db = request.result;
+        try {
+          if (!db.objectStoreNames.contains('nonces')) { db.close(); resolve(); return; }
+          const tx = db.transaction('nonces', 'readwrite');
+          tx.objectStore('nonces').delete(nonce);
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onerror = () => { db.close(); resolve(); };
+        } catch {
+          try { db.close(); } catch {}
+          resolve();
+        }
+      };
+    });
+  }
+
   /** Ask the account service which call this nonce belongs to. */
   async function claim({ nonce, apiBase = '', fetchImpl = global.fetch } = {}) {
     if (typeof nonce !== 'string' || !nonce) throw new TypeError('A ring nonce is required.');
-    const response = await fetchImpl(`${apiBase}${CLAIM_PATH}`, {
-      method: 'POST',
-      credentials: 'include',
-      cache: 'no-store',
-      redirect: 'error',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ nonce }),
-    });
-    if (response.status === 404) return null; // redeemed elsewhere, expired, or withdrawn
-    if (!response.ok) throw new Error(`The account service could not resolve this wake-up (HTTP ${response.status}).`);
-    const body = await response.json().catch(() => null);
-    if (!body || typeof body.call_id !== 'string' || !body.call_id) return null;
-    // `invitation` is the same hub event a connected tab would have received. A tab that was
-    // woken was asleep when the hub queued `invite`, so this is the only copy of it this page
-    // will ever see — without it the claim can prove a call exists but cannot show who is
-    // calling, and the user has nothing to answer.
-    const invitation = body.invitation && typeof body.invitation === 'object'
-      && body.invitation.kind === 'invite' && typeof body.invitation.call_id === 'string'
-      && body.invitation.call_id === body.call_id
-        ? Object.freeze({ ...body.invitation })
-        : null;
-    return Object.freeze({
-      callId: body.call_id,
-      mediaMode: body.media_mode === 'video' ? 'video' : 'audio',
-      invitation,
-    });
+    try {
+      const response = await fetchImpl(`${apiBase}${CLAIM_PATH}`, {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        redirect: 'error',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ nonce }),
+      });
+      if (response.status === 404) return null; // redeemed elsewhere, expired, or withdrawn
+      if (!response.ok) throw new Error(`The account service could not resolve this wake-up (HTTP ${response.status}).`);
+      const body = await response.json().catch(() => null);
+      if (!body || typeof body.call_id !== 'string' || !body.call_id) return null;
+      const invitation = body.invitation && typeof body.invitation === 'object'
+        && body.invitation.kind === 'invite' && typeof body.invitation.call_id === 'string'
+        && body.invitation.call_id === body.call_id
+          ? Object.freeze({ ...body.invitation })
+          : null;
+      return Object.freeze({
+        callId: body.call_id,
+        mediaMode: body.media_mode === 'video' ? 'video' : 'audio',
+        invitation,
+      });
+    } finally {
+      await forgetRingNonce(nonce);
+    }
   }
 
   async function readCapabilities(apiBase, fetchImpl) {

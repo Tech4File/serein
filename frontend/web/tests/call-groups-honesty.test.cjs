@@ -10,6 +10,8 @@ const webApp = read('frontend/web/app.js');
 const androidActivity = read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java');
 const iosCoordinator = read('apps/ios/SereinChat/SereinCallCoordinator.swift');
 const iosView = read('apps/ios/SereinChat/SereinCallView.swift');
+const apiMain = read('backend/src/main.rs');
+const hub = read('backend/src/call_hub.rs');
 
 test('a group invitation can never be accepted on any client', () => {
   // Web: detect the group by participant count and disable Answer with the reason.
@@ -47,8 +49,26 @@ test('the Web answer control is restored after any incoming dialog dismissal', (
 test('no client offers to place a group call it cannot complete', () => {
   // Web and Android placing a call always go through the one-to-one builder.
   assert.match(read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallController.java'),
-    /CompletableFuture<UUID> createOneToOne\(int mediaMode\)/);
+    /CompletableFuture<UUID> createCall\(int mediaMode\)|CompletableFuture<UUID> createOneToOne\(int mediaMode\)/);
   assert.doesNotMatch(androidActivity, /createGroupCall|createGroup\(/);
   assert.doesNotMatch(webApp, /createGroupCall/);
   assert.doesNotMatch(iosCoordinator, /createGroupCall/);
+});
+
+test('the production AddMember gate stays closed and does not promise group media', () => {
+  // The dispatcher validates an AddMember request and leaves the established
+  // room untouched until all clients can perform the sender-key cutover.
+  assert.match(apiMain, /CallControlKind::AddMember => \{[\s\S]*?Keep the invitation delivery gated until every client can complete[\s\S]*?Ok\(\(\)\)/);
+  assert.match(apiMain, /"group_from_live_call": "gated_off_group_key_cutover_transport_and_clients_pending"/);
+  assert.match(apiMain, /fn signed_call_wake_plan[\s\S]*?AddMember stays off the wake path until group clients can join the room/);
+  // Hub invitation bookkeeping and inviter-aware authorization still exist for
+  // the later connected cutover, but are test-gated off the production wire.
+  assert.match(hub, /pub fn authorization_pairs\(&self, call_id: Uuid\)/);
+  assert.match(hub, /invited_by: Some\(inviter_user_id\)/);
+  assert.match(hub, /#\[cfg\(test\)\]\s*#\[allow\(clippy::too_many_arguments\)\]\s*pub fn invite_to_active_call_from_device\(/);
+  assert.match(hub, /invited_by: Some\(inviter_user_id\),\s*seat_reoffer_used: false,/);
+  // A caller-only contact check would reject a valid group or keep it after the
+  // caller leaves; both authorization paths must use the per-inviter pairs.
+  assert.match(apiMain, /async fn directory_call_roster_is_authorized[\s\S]*?for \(inviter_user_id, member_user_id\) in pairs/);
+  assert.match(apiMain, /async fn call_roster_authorized\(&self, call_id: Uuid\)[\s\S]*?authorization_pairs/);
 });

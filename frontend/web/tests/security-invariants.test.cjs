@@ -84,7 +84,7 @@ test('the video capability is declared unavailable in every place that declares 
 test('the "add person" path cannot claim a group call works', () => {
   const addPerson = readWeb('call-add-person.js');
   assert.match(addPerson, /available: false/);
-  assert.match(addPerson, /VERIFIED-DEVICE KEY HAND-OFF NOT WIRED/);
+  assert.match(addPerson, /GROUP EPOCH CUTOVER NOT WIRED/);
   assert.match(addPerson, /Nobody has been invited/);
   const app = readWeb('app.js');
   assert.match(app, /groupCallsAvailable:\s*false/, 'the page must not hand the picker an enabled flow');

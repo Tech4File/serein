@@ -201,6 +201,26 @@ final class SereinChatEngine: ObservableObject {
                                       signingFingerprint: fingerprint, isPinned: true)
     }
 
+    /// Reads a locally pinned signing identity for any accepted contact device
+    /// (used for group room verification). Never auto-trusts unpinned directory keys.
+    func resolveLocallyPinnedCallDevice(userID: UUID, deviceID: UUID) throws -> SereinPinnedCallDevice? {
+        if userID.uuidString.lowercased() == contact.user_id.lowercased(),
+           let direct = try resolvePinnedCallDevice(userID: userID, deviceID: deviceID) {
+            return direct
+        }
+        guard let signer = local?.previousSigningPublicKey(userID: userID.uuidString.lowercased(),
+                                                           deviceID: deviceID.uuidString.lowercased()),
+              let xText = signer["x"] as? String, let yText = signer["y"] as? String,
+              let x = SereinDeviceCrypto.base64URLDecode(xText), let y = SereinDeviceCrypto.base64URLDecode(yText),
+              x.count == 32, y.count == 32 else { return nil }
+        let sec1 = Data([4]) + x + y
+        _ = try P256.Signing.PublicKey(x963Representation: sec1)
+        let fingerprint = Data(SHA256.hash(data: sec1))
+        guard fingerprint.count == 32 else { throw ChatError.keyDirectoryMismatch }
+        return SereinPinnedCallDevice(userID: userID, deviceID: deviceID, signingPublicSEC1: sec1,
+                                      signingFingerprint: fingerprint, isPinned: true)
+    }
+
     var peerStatus: String {
         if activeDevices.isEmpty { return "No active recipient devices are available." }
         if peerKeys.count < activeDevices.count { return "\(activeDevices.count - peerKeys.count) active device(s) have not published a key." }

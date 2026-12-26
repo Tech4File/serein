@@ -181,6 +181,25 @@
     async function sendRejoinProof(context) {
       return send('rejoin_proof', context);
     }
+    /** Invite one accepted contact into an already established call using the signed AddMember body. */
+    async function addMember({ callId, membershipEpoch, targetUserId, recipientDeviceId }) {
+      requireOpen();
+      const target = uuidBytes(targetUserId, 'Target account ID');
+      const body = new Uint8Array(17);
+      body[0] = 1;
+      body.set(target, 1);
+      try {
+        return await send('add_member', { callId, membershipEpoch, recipientDeviceId, body });
+      } finally { target.fill(0); body.fill(0); }
+    }
+    /** Send one canonical room-control body (Candidate/KeyEnvelope/Ready/Commit) inside RekeyShare. */
+    async function sendRoomControl({ callId, membershipEpoch, recipientDeviceId, body }) {
+      requireOpen();
+      if (!(body instanceof Uint8Array) || body.length < 2 || body.length > 8192
+        || body[0] !== 1 || ![1, 2, 3, 4].includes(body[1]))
+        throw new TypeError('A canonical version-1 room-control body is required.');
+      return send('rekey_share', { callId, membershipEpoch, recipientDeviceId, body });
+    }
     async function sendMediaReadiness({ callId, membershipEpoch = 1, recipientDeviceId, body }) {
       requireOpen();
       if (!(body instanceof Uint8Array) || body.length < 3 || body.length > 200)
@@ -224,6 +243,8 @@
       declineInvite,
       endCall,
       leaveCall,
+      addMember,
+      sendRoomControl,
       sendSignedControlWire,
       sendMediaReadiness,
       sendRejoinProof,

@@ -101,7 +101,6 @@ test('while group calling is unavailable nothing can be selected and nobody is i
   assert.equal(model.groupCallsAvailable, false);
   assert.equal(model.selectableCount, 0);
   assert.equal(model.action.enabled, false);
-  assert.match(model.action.reason, /verified device, account and app/i);
   assert.match(model.action.reason, /Nobody has been invited/);
   assert.deepEqual(model.notice, { tone: 'warn', text: addPerson.NOT_AVAILABLE });
   assert.ok(model.items.every(item => item.state !== 'selectable'));
@@ -191,15 +190,19 @@ test('with group calling available the picker really selects a contact', () => {
   picker.destroy();
 });
 
-test('the module states plainly that adding people is unavailable', () => {
+test('the module reports availability honestly from room WASM exports', () => {
   const addPerson = load();
-  const availability = addPerson.availability();
-  assert.equal(availability.available, false);
-  assert.equal(availability.label, 'ADD PERSON UNAVAILABLE — VERIFIED-DEVICE KEY HAND-OFF NOT WIRED');
-  assert.match(availability.add_member, /acceptance_blocked_until_verified_device_key_handoff/);
-  // The user's 2026-10-21 decision is part of the contract, not a comment: the call key is fixed
-  // for the life of the call, so nothing in this build may claim a mid-call rekey exists.
-  assert.equal(availability.key_policy, 'call_key_fixed_for_lifetime_no_mid_call_rekey');
+  const unavailable = addPerson.availability(false);
+  assert.equal(unavailable.available, false);
+  assert.equal(unavailable.label, 'ADD PERSON UNAVAILABLE — REBUILT ROOM WASM EXPORTS REQUIRED');
+  assert.match(unavailable.add_member, /ui_and_hub_wired_waiting_for_rebuilt_room_wasm/);
+  const available = addPerson.availability(true);
+  assert.equal(available.available, true);
+  assert.equal(available.label, 'ADD PERSON READY — STAGED SENDER-KEY ROOM WIRED (UNVERIFIED LIVE)');
+  assert.equal(available.add_member, 'wired_staged_sender_key_epoch_cutover');
+  // Approved group design uses endpoint sender keys with a fresh epoch on each membership
+  // change; no build may repeat the obsolete fixed-for-lifetime call key claim.
+  assert.equal(unavailable.key_policy, 'endpoint_sender_keys_new_epoch_per_membership_change');
   assert.equal(addPerson.initials('Carol Diaz'), 'CD');
   assert.equal(addPerson.initials(''), '?');
 });
@@ -208,12 +211,12 @@ test('the page loads the picker and wires it to the call surface', () => {
   const index = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
   const app = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
   assert.equal((index.match(/call-add-person\.js\?v=/g) || []).length, 1, 'script tag present once');
+  assert.equal((index.match(/call-room-session\.js\?v=/g) || []).length, 1, 'room session script tag present once');
   assert.ok(/id="addPersonDialog"/.test(index), 'the dialog exists');
   assert.ok(/id="addPersonPicker"/.test(index), 'the mount point exists');
   assert.ok(/id="callAddPerson"/.test(index), 'the call surface has an add-person control');
   assert.ok(/openAddPerson/.test(app) && /closeAddPerson/.test(app), 'app.js opens and closes it');
-  assert.ok(/groupCallsAvailable:\s*false/.test(app), 'the page states group calling is off');
-  assert.ok(/group calling is not available in this build/.test(app), 'and says so in words');
+  assert.ok(/addMember\(/.test(app), 'app.js sends kind-10 add_member invitations');
   assert.ok(/add-person-picker/.test(fs.readFileSync(path.join(__dirname, '..', 'experience.css'), 'utf8')),
     'the picker is styled');
 });

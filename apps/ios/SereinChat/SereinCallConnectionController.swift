@@ -92,6 +92,15 @@ final class SereinCallConnectionController {
         }.value
     }
 
+    func requestRoomTrack(operation: UInt8, callID: UUID, membershipEpoch: UInt64, trackDeviceID: UUID,
+                          mediaKind: UInt8, codecProfile: UInt16, trackAlias: UInt64 = 0) async throws {
+        guard state == .transportReady, let transport else { throw SereinCoreBridge.RatchetError.unavailable }
+        try await Task.detached(priority: .userInitiated) {
+            try transport.requestRoomTrack(operation: operation, callID: callID, membershipEpoch: membershipEpoch,
+                trackDeviceID: trackDeviceID, mediaKind: mediaKind, codecProfile: codecProfile, trackAlias: trackAlias)
+        }.value
+    }
+
     func sendMediaObject(trackAlias: UInt64, membershipEpoch: UInt64, objectID: UInt64, encryptedFragment: Data) async throws {
         guard state == .transportReady, let transport else { throw SereinCoreBridge.RatchetError.unavailable }
         try await Task.detached(priority: .userInitiated) {

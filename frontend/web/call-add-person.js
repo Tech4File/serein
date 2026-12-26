@@ -1,18 +1,18 @@
 /*
  * SereinAddPerson — the "add person" picker for a live call.
  *
- * The product flow is: a 1:1 call is connected, the caller opens "add person", and the picker
- * lists their accepted contacts. Contacts already in the room are greyed out and not clickable;
+ * The product flow is: a connected call grows in the same room, and the picker lists the
+ * inviter's accepted contacts. Contacts already in the room are greyed out and not clickable;
  * everyone else can be selected, and the hub invites the selected contact's own devices.
  *
  * Two halves, same as the video stage: `plan()` is pure and testable, `createPicker()` renders it.
  *
- * The honest part: the whole flow is built, but selecting someone cannot add them to a room yet.
- * The call key never changes mid-call (user decision, 2026-10-21: no rekey while a call is live),
- * so a late joiner would have to be handed the *current* call key. That hand-off may only happen to
- * a device, account and app verified as genuine, and that path is not wired. So the picker refuses
- * *before* an invitation is sent, and says why. Sending a ring nobody can answer would be a worse
- * lie than a disabled button.
+ * The honest part: session selection is built, but a selected contact cannot be admitted yet.
+ * Group membership requires the approved endpoint sender-key protocol: fresh pairwise wrapping
+ * for every member on a new staged epoch, an authenticated commit barrier, per-sender group
+ * media framing/fan-out, and multi-peer client controllers on all three platforms. Those paths
+ * are not complete, so the picker refuses before an invitation is sent and says why instead of
+ * ringing a room the invitee cannot join.
  */
 (function (global) {
   'use strict';
@@ -20,7 +20,7 @@
   var MAX_ITEMS = 200;
 
   var NOT_AVAILABLE =
-    'Adding people to a live call is not available yet — the call key never changes while a call is live, so a new device has to be handed the current key, and that hand-off only happens to a verified device, account and app. That path is not wired yet. Nobody has been invited.';
+    'Adding people to a live call requires the rebuilt shared WASM core with staged sender-key room exports. Nobody has been invited.';
 
   function text(value) {
     return value === null || value === undefined ? '' : String(value);
@@ -227,12 +227,19 @@
     initials: initials,
     plan: plan,
     createPicker: createPicker,
-    availability: function () {
+    availability: function (roomCoreAvailable) {
+      var available = roomCoreAvailable !== undefined
+        ? !!roomCoreAvailable
+        : !!(global.SereinCore && global.SereinCore.roomCallAvailable);
       return {
-        available: false,
-        label: 'ADD PERSON UNAVAILABLE — VERIFIED-DEVICE KEY HAND-OFF NOT WIRED',
-        add_member: 'ui_and_hub_control_wired_acceptance_blocked_until_verified_device_key_handoff',
-        key_policy: 'call_key_fixed_for_lifetime_no_mid_call_rekey'
+        available: available,
+        label: available
+          ? 'ADD PERSON READY — STAGED SENDER-KEY ROOM WIRED (UNVERIFIED LIVE)'
+          : 'ADD PERSON UNAVAILABLE — REBUILT ROOM WASM EXPORTS REQUIRED',
+        add_member: available
+          ? 'wired_staged_sender_key_epoch_cutover'
+          : 'ui_and_hub_wired_waiting_for_rebuilt_room_wasm',
+        key_policy: 'endpoint_sender_keys_new_epoch_per_membership_change'
       };
     }
   };

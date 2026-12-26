@@ -14,6 +14,8 @@ final class SereinCallHandshakeCoordinator {
     private let localDeviceID: UUID
     private let peerDeviceID: UUID
     private let membershipEpoch: UInt64
+    private let envelopeMembershipEpoch: UInt64
+    private var roomCommitment: Data?
     private(set) var videoProfile: UInt16
     private var mediaProfile: UInt16
     private let initiator: Bool
@@ -43,18 +45,26 @@ final class SereinCallHandshakeCoordinator {
     init(callID: UUID, localDeviceID: UUID, peerDeviceID: UUID, membershipEpoch: UInt64,
          mediaMode: UInt8, mediaProfile: UInt16 = 2, initiator: Bool, relayNonce: Data,
          localSigningKey: P256.Signing.PrivateKey, pinnedPeerSigningSEC1: Data,
-         localPlatform: UInt8 = 0, peerPlatform: UInt8 = 0, localVideoCapabilities: UInt8 = 0) throws {
-        guard localDeviceID != peerDeviceID, membershipEpoch > 0, (mediaMode == 1 || mediaMode == 2),
+         localPlatform: UInt8 = 0, peerPlatform: UInt8 = 0, localVideoCapabilities: UInt8 = 0,
+         envelopeMembershipEpoch: UInt64? = nil, roomCommitment: Data? = nil) throws {
+        let envelopeEpoch = envelopeMembershipEpoch ?? membershipEpoch
+        guard localDeviceID != peerDeviceID, membershipEpoch > 0, envelopeEpoch > 0, (mediaMode == 1 || mediaMode == 2),
               localPlatform <= 3, peerPlatform <= 3, localVideoCapabilities <= 3, mediaMode == 2 || localVideoCapabilities == 0,
               mediaProfile > 0, relayNonce.count == 32, relayNonce.contains(where: { $0 != 0 }), pinnedPeerSigningSEC1.count == 65 else {
             throw RatchetError.invalidInput
+        }
+        if let roomCommitment {
+            guard roomCommitment.count == 32 else { throw RatchetError.invalidInput }
         }
         self.callID = callID; self.localDeviceID = localDeviceID; self.peerDeviceID = peerDeviceID
         let video = SereinCoreBridge.callMediaVideoProfile(mediaProfile)
         guard SereinCoreBridge.callMediaAudioProfile(mediaProfile) != 0, mediaMode == 2 || video == 0 else {
             throw RatchetError.invalidInput
         }
-        self.membershipEpoch = membershipEpoch; self.videoProfile = video; self.mediaProfile = mediaProfile
+        self.membershipEpoch = membershipEpoch
+        self.envelopeMembershipEpoch = envelopeEpoch
+        self.roomCommitment = roomCommitment
+        self.videoProfile = video; self.mediaProfile = mediaProfile
         self.initiator = initiator
         self.localPlatform = localPlatform
         self.peerPlatform = peerPlatform
@@ -82,7 +92,7 @@ final class SereinCallHandshakeCoordinator {
     func accept(_ control: SereinVerifiedCallSetupControl) throws -> Result {
         lock.lock(); defer { lock.unlock() }
         try requireOpen()
-        guard control.callID == callID, control.membershipEpoch == membershipEpoch,
+        guard control.callID == callID, control.membershipEpoch == envelopeMembershipEpoch,
               control.senderDeviceID == peerDeviceID, control.recipientDeviceID == localDeviceID else {
             throw RatchetError.operationFailed
         }
@@ -137,11 +147,19 @@ final class SereinCallHandshakeCoordinator {
         if control.kind == 2 && control.phase == 1 {
             guard let established, confirmationSent, control.payload.count == 64 else { throw RatchetError.operationFailed }
             guard try established.verifyPeerKeyConfirmation(control.payload) else { throw RatchetError.operationFailed }
-            try createMediaSessions(established)
+            if roomCommitment == nil {
+                try createMediaSessions(established)
+            }
             mediaReady = true
             return Result(outboundControl: nil, mediaReady: true)
         }
         throw RatchetError.invalidInput
+    }
+
+    var establishedHandshake: SereinCoreBridge.EstablishedCallHandshake? {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed, mediaReady else { return nil }
+        return established
     }
 
     func mediaSession(direction: UInt8, mediaKind: UInt8) throws -> SereinCoreBridge.CallMediaSession {
@@ -163,7 +181,8 @@ final class SereinCallHandshakeCoordinator {
             initiatorSigningPublicSEC1: initiator ? localSigningPublic : peerSigningPublic,
             responderDeviceID: responderID, responderLayer1Public: initiator ? peerLayer1 : localLayer1,
             responderLayer2Public: initiator ? peerLayer2 : localLayer2,
-            responderSigningPublicSEC1: initiator ? peerSigningPublic : localSigningPublic)
+            responderSigningPublicSEC1: initiator ? peerSigningPublic : localSigningPublic,
+            roomCommitment: roomCommitment)
     }
 
     private func signControl(kind: UInt8, body: Data) throws -> Data {
@@ -172,14 +191,14 @@ final class SereinCallHandshakeCoordinator {
         guard randomStatus == errSecSuccess else { nonce.resetBytes(in: 0..<nonce.count); throw RatchetError.unavailable }
         defer { nonce.resetBytes(in: 0..<nonce.count) }
         var signingBytes = try SereinCoreBridge.callControlSigningBytes(kind: kind,
-            callID: Self.uuidBytes(callID), membershipEpoch: membershipEpoch,
+            callID: Self.uuidBytes(callID), membershipEpoch: envelopeMembershipEpoch,
             senderDeviceID: Self.uuidBytes(localDeviceID), recipientDeviceID: Self.uuidBytes(peerDeviceID),
             nonce: nonce, body: body)
         defer { signingBytes.resetBytes(in: 0..<signingBytes.count) }
         var signature = try SereinDeviceCrypto.signCallHandshakeTranscript(localSigningKey, canonicalTranscript: signingBytes)
         defer { signature.resetBytes(in: 0..<signature.count) }
         return try SereinCoreBridge.encodeSignedCallControl(kind: kind, callID: Self.uuidBytes(callID),
-            membershipEpoch: membershipEpoch, senderDeviceID: Self.uuidBytes(localDeviceID),
+            membershipEpoch: envelopeMembershipEpoch, senderDeviceID: Self.uuidBytes(localDeviceID),
             recipientDeviceID: Self.uuidBytes(peerDeviceID), nonce: nonce, body: body, signatureDER: signature)
     }
 
@@ -212,8 +231,12 @@ final class SereinCallHandshakeCoordinator {
         for session in sessions.values { session.close() }
         sessions.removeAll()
         established?.close(); transcript?.close(); ephemeral?.close()
-        peerLayer1?.resetBytes(in: 0..<peerLayer1!.count); peerLayer2?.resetBytes(in: 0..<peerLayer2!.count)
-        localSignature?.resetBytes(in: 0..<localSignature!.count); peerSignature?.resetBytes(in: 0..<peerSignature!.count)
+        established = nil; transcript = nil; ephemeral = nil
+        if var value = peerLayer1 { value.resetBytes(in: 0..<value.count); peerLayer1 = nil }
+        if var value = peerLayer2 { value.resetBytes(in: 0..<value.count); peerLayer2 = nil }
+        if var value = localSignature { value.resetBytes(in: 0..<value.count); localSignature = nil }
+        if var value = peerSignature { value.resetBytes(in: 0..<value.count); peerSignature = nil }
+        if var value = roomCommitment { value.resetBytes(in: 0..<value.count); roomCommitment = nil }
     }
 
     deinit { close() }

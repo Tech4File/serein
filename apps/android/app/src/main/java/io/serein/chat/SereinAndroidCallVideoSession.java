@@ -46,8 +46,15 @@ final class SereinAndroidCallVideoSession implements AutoCloseable {
     SereinAndroidCallVideoSession(Context context, SereinCallNativeTransport transport, SereinCallSessionControl controls,
             SereinCoreNative.CallMediaHandle outbound, SereinCoreNative.CallMediaHandle inbound,
             UUID callId, UUID localDevice, UUID peerDevice, long epoch, Listener listener) {
+        this(context, transport, controls, outbound, inbound, callId, localDevice, peerDevice, epoch, 1L, listener);
+    }
+
+    SereinAndroidCallVideoSession(Context context, SereinCallNativeTransport transport, SereinCallSessionControl controls,
+            SereinCoreNative.CallMediaHandle outbound, SereinCoreNative.CallMediaHandle inbound,
+            UUID callId, UUID localDevice, UUID peerDevice, long epoch, long initialObjectId, Listener listener) {
         this.transport = transport; this.controls = controls; this.outbound = outbound; this.inbound = inbound;
         this.callId = callId; this.localDevice = localDevice; this.peerDevice = peerDevice; this.epoch = epoch;
+        this.nextObjectId = Math.max(1L, initialObjectId);
         this.listener = listener;
         try { packets = new SereinCoreNative.CallPacketReassembler(); }
         catch (RuntimeException failed) { gate.close(); worker.shutdownNow(); throw failed; }
@@ -83,6 +90,7 @@ final class SereinAndroidCallVideoSession implements AutoCloseable {
         }, 1, 1, TimeUnit.SECONDS);
     }
 
+    synchronized long nextObjectId() { return nextObjectId; }
     private boolean authorized() { return !closed.get() && publishReady && remoteAlias > 0; }
     private void requestTrack(int op) {
         if (closed.get() || (op == 1 ? publishReady : remoteAlias > 0)) return;

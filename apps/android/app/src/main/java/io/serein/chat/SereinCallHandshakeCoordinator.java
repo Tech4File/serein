@@ -25,6 +25,8 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
     private final UUID localDeviceId;
     private final UUID peerDeviceId;
     private final long membershipEpoch;
+    private final long envelopeMembershipEpoch;
+    private final byte[] roomCommitment;
     private int videoProfile;
     private int mediaProfile;
     private final int localVideoCapabilities;
@@ -63,8 +65,20 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
             byte[] relayNonce, byte[] localSigningPublicSec1,
             PrivateKey localSigningPrivateKey, byte[] peerSigningPublicSec1,
             int localPlatform, int peerPlatform, int localVideoCapabilities) {
+        this(callId, localDeviceId, peerDeviceId, membershipEpoch, membershipEpoch, null, mediaMode,
+                mediaProfile, initiator, relayNonce, localSigningPublicSec1, localSigningPrivateKey,
+                peerSigningPublicSec1, localPlatform, peerPlatform, localVideoCapabilities);
+    }
+
+    SereinCallHandshakeCoordinator(UUID callId, UUID localDeviceId, UUID peerDeviceId,
+            long membershipEpoch, long envelopeMembershipEpoch, byte[] roomCommitment,
+            int mediaMode, int mediaProfile, boolean initiator,
+            byte[] relayNonce, byte[] localSigningPublicSec1,
+            PrivateKey localSigningPrivateKey, byte[] peerSigningPublicSec1,
+            int localPlatform, int peerPlatform, int localVideoCapabilities) {
         if (callId == null || localDeviceId == null || peerDeviceId == null || localDeviceId.equals(peerDeviceId)
-                || membershipEpoch <= 0 || (mediaMode != 1 && mediaMode != 2)
+                || membershipEpoch <= 0 || envelopeMembershipEpoch <= 0 || (mediaMode != 1 && mediaMode != 2)
+                || (roomCommitment != null && (roomCommitment.length != 32 || allZero(roomCommitment)))
                 || mediaProfile <= 0 || mediaProfile > 65535
                 || relayNonce == null || relayNonce.length != 32 || allZero(relayNonce)
                 || localSigningPublicSec1 == null || localSigningPublicSec1.length != 65
@@ -78,6 +92,8 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         this.localDeviceId = localDeviceId;
         this.peerDeviceId = peerDeviceId;
         this.membershipEpoch = membershipEpoch;
+        this.envelopeMembershipEpoch = envelopeMembershipEpoch;
+        this.roomCommitment = roomCommitment == null ? null : roomCommitment.clone();
         this.videoProfile = SereinCoreNative.callMediaVideoProfile(mediaProfile);
         if (SereinCoreNative.callMediaAudioProfile(mediaProfile) == 0 || (mediaMode == 1 && videoProfile != 0))
             throw new IllegalArgumentException("Call media profile is not canonical for this mode.");
@@ -115,7 +131,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
      */
     synchronized Result accept(SereinCallControlConsumer.VerifiedControl control) {
         requireOpen();
-        if (control == null || !callId.equals(control.callId) || control.membershipEpoch != membershipEpoch
+        if (control == null || !callId.equals(control.callId) || control.membershipEpoch != envelopeMembershipEpoch
                 || !peerDeviceId.equals(control.senderDeviceId) || !localDeviceId.equals(control.recipientDeviceId)) {
             throw new SecurityException("Authenticated setup event does not match this call endpoint.");
         }
@@ -182,7 +198,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
                 throw new SecurityException("Peer key confirmation arrived before transcript authentication.");
             if (!established.verifyPeerKeyConfirmation(control.payload))
                 throw new SecurityException("Peer failed two-layer call key confirmation.");
-            createMediaSessions();
+            if (roomCommitment == null) createMediaSessions();
             ready = true;
             return new Result(null, true);
         }
@@ -206,6 +222,9 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         return handle;
     }
 
+    synchronized SereinCoreNative.EstablishedCallHandshake establishedHandshake() {
+        return !closed && ready ? established : null;
+    }
     synchronized int videoProfile() { return isReady() ? videoProfile : 0; }
     synchronized boolean isReady() { return !closed && ready; }
     synchronized long membershipEpoch() { return membershipEpoch; }
@@ -220,11 +239,17 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         byte[] initiatorL2 = initiator ? localLayer2 : peerLayer2;
         byte[] responderL1 = initiator ? peerLayer1 : localLayer1;
         byte[] responderL2 = initiator ? peerLayer2 : localLayer2;
-        transcript = SereinCoreNative.createCallHandshakeTranscript(callIdBytes, membershipEpoch, relayNonce, mediaProfile,
-                initiatorId, initiatorL1, initiatorL2,
-                initiator ? localSigningPublicSec1 : peerSigningPublicSec1,
-                responderId, responderL1, responderL2,
-                initiator ? peerSigningPublicSec1 : localSigningPublicSec1);
+        transcript = roomCommitment != null
+                ? SereinCoreNative.createCallHandshakeTranscriptForRoom(callIdBytes, membershipEpoch, relayNonce, mediaProfile, roomCommitment,
+                    initiatorId, initiatorL1, initiatorL2,
+                    initiator ? localSigningPublicSec1 : peerSigningPublicSec1,
+                    responderId, responderL1, responderL2,
+                    initiator ? peerSigningPublicSec1 : localSigningPublicSec1)
+                : SereinCoreNative.createCallHandshakeTranscript(callIdBytes, membershipEpoch, relayNonce, mediaProfile,
+                    initiatorId, initiatorL1, initiatorL2,
+                    initiator ? localSigningPublicSec1 : peerSigningPublicSec1,
+                    responderId, responderL1, responderL2,
+                    initiator ? peerSigningPublicSec1 : localSigningPublicSec1);
         Arrays.fill(initiatorId, (byte) 0); Arrays.fill(responderId, (byte) 0);
     }
 
@@ -254,9 +279,9 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         try {
             SereinDeviceCrypto.secureRandomBytes(nonce);
             signingBytes = SereinCoreNative.callControlSigningBytes(kind, callIdBytes,
-                    membershipEpoch, localDeviceBytes, peerDeviceBytes, nonce, body);
+                    envelopeMembershipEpoch, localDeviceBytes, peerDeviceBytes, nonce, body);
             signature = SereinDeviceCrypto.signCallHandshakeTranscript(localSigningPrivateKey, signingBytes);
-            return SereinCoreNative.encodeSignedCallControl(kind, callIdBytes, membershipEpoch,
+            return SereinCoreNative.encodeSignedCallControl(kind, callIdBytes, envelopeMembershipEpoch,
                     localDeviceBytes, peerDeviceBytes, nonce, body, signature);
         } catch (Exception error) { throw new IllegalStateException("Could not sign outbound call setup control.", error); }
         finally {
@@ -275,7 +300,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         if (established != null) established.close();
         if (transcript != null) transcript.close();
         if (ephemeral != null) ephemeral.close();
-        for (byte[] value : new byte[][] { relayNonce, callIdBytes, localDeviceBytes, peerDeviceBytes,
+        for (byte[] value : new byte[][] { relayNonce, roomCommitment, callIdBytes, localDeviceBytes, peerDeviceBytes,
                 localSigningPublicSec1, peerSigningPublicSec1, localLayer1, localLayer2, peerLayer1,
                 peerLayer2, localTranscriptSignature, peerTranscriptSignature }) {
             if (value != null) Arrays.fill(value, (byte) 0);

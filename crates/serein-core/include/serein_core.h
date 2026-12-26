@@ -267,6 +267,14 @@ SereinCallHandshakeTranscript *serein_core_call_handshake_transcript_new(
     const uint8_t initiator_signing_public_sec1[65], const uint8_t responder_device_id[16],
     const uint8_t responder_layer1_public[32], const uint8_t responder_layer2_public[32],
     const uint8_t responder_signing_public_sec1[65]);
+SereinCallHandshakeTranscript *serein_core_call_handshake_transcript_for_room(
+    const uint8_t call_id[16], uint64_t membership_epoch, const uint8_t relay_nonce[32],
+    uint16_t media_profile, const uint8_t room_commitment[32],
+    const uint8_t initiator_device_id[16],
+    const uint8_t initiator_layer1_public[32], const uint8_t initiator_layer2_public[32],
+    const uint8_t initiator_signing_public_sec1[65], const uint8_t responder_device_id[16],
+    const uint8_t responder_layer1_public[32], const uint8_t responder_layer2_public[32],
+    const uint8_t responder_signing_public_sec1[65]);
 size_t serein_core_call_handshake_transcript_len(const SereinCallHandshakeTranscript *handle);
 intptr_t serein_core_call_handshake_transcript_copy(const SereinCallHandshakeTranscript *handle,
     uint8_t *output, size_t capacity);
@@ -385,6 +393,128 @@ intptr_t serein_core_call_packet_reassembler_push(SereinCallPacketReassembler *h
     uint8_t *frame_out, size_t frame_capacity);
 void serein_core_call_packet_reassembler_free(SereinCallPacketReassembler *handle);
 
+/* Staged endpoint sender-key room runtime. Handles are volatile and never expose
+ * raw sender keys or call secrets. Candidate/commit bodies are canonical room-control
+ * encodings. Key envelopes are produced by the confirmed pairwise room handshake.
+ * Negative error codes: -1 null/invalid argument, -2 invalid state, -3 malformed or
+ * oversized input, -4 wrong pair/duplicate/unpinned key, -5 invalid candidate or proof
+ * set, -6 unauthorized track, -7 media context/authentication, -8 output too small,
+ * -9 replay, -10 invalid signature, -11 sequence exhausted. */
+#define SEREIN_CALL_ROOM_SEALED_KEYS_BYTES 177
+#define SEREIN_CALL_ROOM_MAX_DEVICES 8
+#define SEREIN_CALL_ROOM_SIGNING_BYTES 146
+#define SEREIN_CALL_ROOM_FRAME_HEADER_BYTES 88
+#define SEREIN_CALL_ROOM_FRAME_TAG_BYTES 16
+#define SEREIN_CALL_ROOM_FRAME_SIGNATURE_MAX_BYTES 72
+typedef struct SereinRoomMediaRuntime SereinRoomMediaRuntime;
+SereinRoomMediaRuntime *serein_core_call_room_new(const uint8_t call_id[16],
+    const uint8_t local_device_id[16], uint64_t epoch, const uint8_t commitment[32]);
+int32_t serein_core_call_room_tip(const SereinRoomMediaRuntime *handle,
+    uint64_t *epoch_out, uint8_t commitment_out[32]);
+/* pin_block: u8 count || count * (device_id[16] || signing_public_sec1[65]).
+ * Candidate body is canonical room-candidate wire bytes with the pinned fingerprints.
+ * local layers are fresh CSPRNG sender-key layers copied into zeroizing core storage. */
+int32_t serein_core_call_room_stage(SereinRoomMediaRuntime *handle,
+    const uint8_t *candidate_body, size_t candidate_body_len,
+    const uint8_t *pin_block, size_t pin_block_len,
+    const uint8_t local_layer1_private[32], const uint8_t local_layer2_private[32],
+    uint64_t *target_epoch_out, uint8_t target_commitment_out[32]);
+intptr_t serein_core_call_room_wrap_for(SereinRoomMediaRuntime *handle,
+    const uint8_t peer_device_id[16], const SereinEstablishedCallHandshake *pair,
+    const uint8_t nonce1[12], const uint8_t nonce2[12],
+    uint8_t *envelope_out, size_t envelope_capacity);
+int32_t serein_core_call_room_install_from(SereinRoomMediaRuntime *handle,
+    const uint8_t peer_device_id[16], const SereinEstablishedCallHandshake *pair,
+    const uint8_t *envelope, size_t envelope_len);
+intptr_t serein_core_call_room_ready_signing_bytes(const SereinRoomMediaRuntime *handle,
+    uint8_t *output, size_t capacity);
+int32_t serein_core_call_room_abort(SereinRoomMediaRuntime *handle,
+    uint64_t target_epoch, const uint8_t target_commitment[32]);
+/* signatures: u8 count || count * (device_id[16] || fixed_p256_signature[64]). */
+int32_t serein_core_call_room_commit(SereinRoomMediaRuntime *handle,
+    uint64_t target_epoch, const uint8_t target_commitment[32],
+    const uint8_t *signatures, size_t signatures_len);
+/* Converts platform-produced DER ECDSA to fixed 64-byte r||s for readiness proofs. */
+int32_t serein_core_call_room_p256_fixed_signature(const uint8_t *der, size_t der_len,
+    uint8_t fixed_out[64]);
+/* Seals an already-encoded frame but leaves it unsigned: returns the sealed frame
+ * length, writes exact signing bytes (SEREIN_CALL_ROOM_SIGNING_BYTES) for the local
+ * pinned device key, and consumes the media sequence even if signing is abandoned. */
+intptr_t serein_core_call_room_seal_for_signature(SereinRoomMediaRuntime *handle,
+    uint8_t media_kind, uint16_t codec_profile,
+    const uint8_t *plaintext, size_t plaintext_len,
+    uint8_t *sealed_out, size_t sealed_capacity,
+    uint8_t *signing_out, size_t signing_capacity);
+intptr_t serein_core_call_room_attach_signature(const SereinRoomMediaRuntime *handle,
+    const uint8_t *sealed_frame, size_t sealed_frame_len,
+    const uint8_t *signature_der, size_t signature_len,
+    uint8_t *output, size_t output_capacity);
+intptr_t serein_core_call_room_open(SereinRoomMediaRuntime *handle,
+    uint8_t media_kind, uint16_t codec_profile, const uint8_t sender_device_id[16],
+    const uint8_t *frame, size_t frame_len,
+    uint8_t *plaintext_out, size_t plaintext_capacity);
+void serein_core_call_room_free(SereinRoomMediaRuntime *handle);
+
+/* Sender-key room packetization and public SRGM track header helpers. */
+#define SEREIN_CALL_ROOM_MEDIA_OBJECT_HEADER_BYTES 48
+#define SEREIN_CALL_ROOM_MEDIA_OBJECT_MAX_BYTES 948
+#define SEREIN_CALL_ROOM_PACKET_OBJECT_MAX_BYTES 900
+typedef struct SereinRoomPacketReassembler SereinRoomPacketReassembler;
+intptr_t serein_core_call_room_packetize(const uint8_t *signed_frame, size_t frame_len,
+    uint64_t first_object_id, uint8_t *records_out, size_t records_capacity);
+intptr_t serein_core_call_room_media_objects_encode(const uint8_t *records, size_t records_len,
+    uint8_t media_kind, uint16_t codec_profile, const uint8_t call_id[16], uint64_t epoch,
+    const uint8_t sender_id[16], uint8_t *output, size_t capacity);
+intptr_t serein_core_call_room_media_object_extract(const uint8_t *object, size_t object_len,
+    uint8_t media_kind, uint16_t codec_profile, const uint8_t call_id[16], uint64_t epoch,
+    const uint8_t sender_id[16], uint8_t *output, size_t capacity);
+SereinRoomPacketReassembler *serein_core_call_room_packet_reassembler_new(void);
+intptr_t serein_core_call_room_packet_reassembler_push(SereinRoomPacketReassembler *handle,
+    const uint8_t *packet, size_t packet_len, uint64_t object_id, uint64_t monotonic_ms,
+    uint8_t *frame_out, size_t frame_capacity);
+void serein_core_call_room_packet_reassembler_free(SereinRoomPacketReassembler *handle);
+
+/* Room-control wire helpers. Canonical bodies have version || phase prefix.
+ * roster_block: u8 count || count * (account[16] || device[16] || fingerprint[32]).
+ * route_block: u8 count || count * (sender[16] || kind || profile_be16 ||
+ *   recipient_count || recipients[recipient_count][16]). */
+intptr_t serein_core_call_room_candidate_encode(uint64_t predecessor_epoch,
+    const uint8_t predecessor_commitment[32], uint64_t target_epoch,
+    const uint8_t *roster_block, size_t roster_block_len,
+    const uint8_t *route_block, size_t route_block_len,
+    uint8_t *output, size_t output_capacity);
+int32_t serein_core_call_room_bootstrap_commitment(const uint8_t call_id[16], uint64_t epoch,
+    const uint8_t *roster_block, size_t roster_block_len, uint8_t commitment_out[32]);
+intptr_t serein_core_call_room_key_envelope_encode(uint64_t target_epoch,
+    const uint8_t commitment[32], const uint8_t sender_device_id[16],
+    const uint8_t sealed_envelope[SEREIN_CALL_ROOM_SEALED_KEYS_BYTES],
+    uint8_t *output, size_t output_capacity);
+intptr_t serein_core_call_room_ready_encode(uint64_t target_epoch,
+    const uint8_t commitment[32], const uint8_t signature_fixed[64],
+    uint8_t *output, size_t output_capacity);
+intptr_t serein_core_call_room_commit_encode(uint64_t predecessor_epoch,
+    const uint8_t predecessor_commitment[32], uint64_t target_epoch,
+    const uint8_t target_commitment[32], uint8_t *output, size_t output_capacity);
+/* Returns 1 candidate, 2 key envelope, 3 ready, 4 commit, or a negative error. */
+int32_t serein_core_call_room_control_phase(const uint8_t *body, size_t body_len);
+int32_t serein_core_call_room_candidate_inspect(const uint8_t *body, size_t body_len,
+    uint64_t *target_epoch_out, uint64_t *predecessor_epoch_out,
+    uint8_t predecessor_commitment_out[32], uint8_t *roster_count_out, uint8_t *route_count_out);
+int32_t serein_core_call_room_candidate_roster_copy(const uint8_t *body, size_t body_len,
+    uint8_t index, uint8_t account_out[16], uint8_t device_out[16], uint8_t fingerprint_out[32]);
+int32_t serein_core_call_room_candidate_route_meta(const uint8_t *body, size_t body_len,
+    uint8_t index, uint8_t sender_out[16], uint8_t *kind_out, uint16_t *profile_out,
+    uint8_t *recipients_count_out);
+int32_t serein_core_call_room_candidate_route_recipient_copy(const uint8_t *body, size_t body_len,
+    uint8_t route_index, uint8_t recipient_index, uint8_t device_out[16]);
+int32_t serein_core_call_room_key_envelope_inspect(const uint8_t *body, size_t body_len,
+    uint64_t *target_epoch_out, uint8_t commitment_out[32], uint8_t sender_device_id_out[16]);
+int32_t serein_core_call_room_ready_inspect(const uint8_t *body, size_t body_len,
+    uint64_t *target_epoch_out, uint8_t commitment_out[32], uint8_t signature_out[64]);
+int32_t serein_core_call_room_commit_inspect(const uint8_t *body, size_t body_len,
+    uint64_t *predecessor_epoch_out, uint8_t predecessor_commitment_out[32],
+    uint64_t *target_epoch_out, uint8_t target_commitment_out[32]);
+
 /* Server identity trust operations. Bootstrap is permitted only after the caller
  * validates platform HTTPS to the configured origin. Pin is a 94-byte opaque record. */
 #define SEREIN_SERVER_IDENTITY_PIN_LEN 94
@@ -427,6 +557,10 @@ int32_t serein_call_client_send_track_request(SereinCallClientHandle *handle, ui
     const uint8_t *track_device_id, size_t track_device_id_len,
     const uint8_t *peer_device_id, size_t peer_device_id_len,
     uint8_t media_kind, uint64_t track_alias);
+int32_t serein_call_client_send_room_track_request(SereinCallClientHandle *handle, uint8_t operation,
+    const uint8_t *call_id, size_t call_id_len, uint64_t membership_epoch,
+    const uint8_t *track_device_id, size_t track_device_id_len,
+    uint8_t media_kind, uint16_t codec_profile, uint64_t track_alias);
 int32_t serein_call_client_clear_call_tracks(SereinCallClientHandle *handle, const uint8_t *call_id, size_t call_id_len);
 /* Send one validated, already two-layer encrypted SCMP fragment on a published alias. */
 int32_t serein_call_client_send_media_object(SereinCallClientHandle *handle, uint64_t track_alias,

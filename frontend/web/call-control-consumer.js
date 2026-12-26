@@ -83,8 +83,24 @@
         || verified.recipientDeviceId.some((byte, index) => byte !== localId[index])) {
         throw new Error('Signed call-control envelope does not match the routed event context.');
       }
-      if (!['key_share', 'key_confirmation', 'rejoin_proof', 'media_ready', 'keyframe_request'].includes(verified.kind))
+      if (!['key_share', 'key_confirmation', 'rekey_share', 'rejoin_proof', 'media_ready', 'keyframe_request'].includes(verified.kind))
         throw new Error('Unexpected call-control kind in setup event.');
+      if (verified.kind === 'rekey_share') {
+        if (!verified.body || verified.body.length < 2 || verified.body.length > 8192
+          || verified.body[0] !== 1 || ![1, 2, 3, 4].includes(verified.body[1]))
+          throw new Error('Unsupported room-control version, phase, or size.');
+        await onControl(Object.freeze({
+          callId: event.call_id,
+          membershipEpoch: event.membership_epoch,
+          senderUserId: event.sender_user_id,
+          senderDeviceId: event.sender_device_id,
+          recipientDeviceId: localDeviceId,
+          kind: verified.kind,
+          phase: verified.body[1],
+          payload: verified.body.slice(),
+        }));
+        return true;
+      }
       if (verified.kind === 'media_ready' && (!Number.isInteger(verified.body?.[1])
         || ![1, 2].includes(verified.body[1]) || verified.body.length > 200))
         throw new Error('Media-readiness control has an invalid phase or size.');

@@ -73,7 +73,7 @@ function decodeWakeUp(data) {
   return { nonce: base64Url(nonce) };
 }
 
-/** Store the nonce so a page that wakes later can claim it. Best effort by design. */
+/** Store the nonce briefly so a page that wakes later can claim it, pruning expired entries. */
 function rememberNonce(nonce) {
   if (typeof indexedDB === 'undefined' || !indexedDB) {
     memoryNonces.push(nonce);
@@ -97,13 +97,56 @@ function rememberNonce(nonce) {
       var db = request.result;
       try {
         var tx = db.transaction('nonces', 'readwrite');
-        // Keyed by the nonce itself: a redelivered wake-up overwrites rather than accumulating,
-        // and a redeemed nonce is deleted by the page's own claim, not kept as history.
-        tx.objectStore('nonces').put({ at: Date.now() }, nonce);
+        var store = tx.objectStore('nonces');
+        var now = Date.now();
+        // Prune nonces past the 120-second invitation window so nothing lingers as history.
+        if (typeof store.openCursor === 'function') {
+          var cursorReq = store.openCursor();
+          cursorReq.onsuccess = function () {
+            var cursor = cursorReq.result;
+            if (!cursor) return;
+            var record = cursor.value;
+            if (!record || typeof record.at !== 'number' || now - record.at > 120000) {
+              cursor.delete();
+            }
+            cursor.continue();
+          };
+        }
+        store.put({ at: now }, nonce);
         tx.oncomplete = function () { db.close(); resolve(); };
         tx.onerror = function () { db.close(); memoryNonces.push(nonce); resolve(); };
       } catch (error) {
         memoryNonces.push(nonce);
+        resolve();
+      }
+    };
+  });
+}
+
+/** Delete a ring nonce once handed to the page or clicked so no wake-up history remains. */
+function forgetNonce(nonce) {
+  if (!nonce) return Promise.resolve();
+  memoryNonces = memoryNonces.filter(function (entry) { return entry !== nonce; });
+  if (typeof indexedDB === 'undefined' || !indexedDB) return Promise.resolve();
+  return new Promise(function (resolve) {
+    var request;
+    try {
+      request = indexedDB.open(NONCE_STORE, 1);
+    } catch (error) {
+      resolve();
+      return;
+    }
+    request.onerror = function () { resolve(); };
+    request.onsuccess = function () {
+      var db = request.result;
+      try {
+        if (!db.objectStoreNames.contains('nonces')) { db.close(); resolve(); return; }
+        var tx = db.transaction('nonces', 'readwrite');
+        tx.objectStore('nonces').delete(nonce);
+        tx.oncomplete = function () { db.close(); resolve(); };
+        tx.onerror = function () { db.close(); resolve(); };
+      } catch (error) {
+        db.close();
         resolve();
       }
     };
@@ -180,7 +223,7 @@ self.addEventListener('notificationclick', function (event) {
   event.notification.close();
   var scope = self.registration.scope;
   var href = scope + (scope.indexOf('?') === -1 ? '?' : '&') + 'ring=' + encodeURIComponent(data.nonce || '');
-  event.waitUntil(focusOrOpen({ href: href, nonce: data.nonce }));
+  event.waitUntil(forgetNonce(data.nonce).then(function () { return focusOrOpen({ href: href, nonce: data.nonce }); }));
 });
 
 self.addEventListener('pushsubscriptionchange', function (event) {

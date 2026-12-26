@@ -161,6 +161,19 @@ test('a reconnecting call is only resumed after the transport and audio are real
   // The poll loop must not tear the call down while reconnect owns recovery.
   assert.match(androidController, /if \(current != transport \|\| reconnectWindow != null\) return;[\s\S]*?handleCallTransportLoss\(safeMessage\(failure\)\);[\s\S]*?if \(reconnectWindow != null\) return;/);
 
+  // Survivor reconnect: when the remote peer's transport drops while this device's
+  // session stays alive, media pauses, the lifecycle enters reconnect, and the same
+  // signed proof exchange starts over the existing control session — no socket rebuild.
+  assert.match(androidController, /if \("participant_reconnecting"\.equals\(kind\) \|\| "participant_reconnected"\.equals\(kind\)\) \{\s*handlePeerReconnectEvent\(eventCallId, "participant_reconnected"\.equals\(kind\)\);/);
+  assert.match(androidController, /private void handlePeerReconnectEvent\(UUID eventCallId, boolean returned\)/);
+  assert.match(androidController, /if \(!window\.transportReady\(outbound, inbound\)\)/);
+  assert.match(app, /event\.kind === 'participant_reconnecting'[\s\S]{0,3000}startCallRejoinProof\(call, callSessionControl\)/);
+  assert.match(app, /if \(callRejoinSession && \['sending-proof', 'awaiting-peer', 'resuming'\]\.includes\(callRejoinSession\.phase\)\) return true;/);
+  assert.match(iosCoordinator, /case "participant_reconnecting":\s*if phase == \.connected, event\.callID == callID \{\s*beginPeerReconnectGrace\(\)/);
+  assert.match(iosCoordinator, /private func beginPeerReconnectGrace\(\)/);
+  assert.match(iosCoordinator, /private func startPeerReconnectProof\(\)/);
+  assert.match(iosCoordinator, /if rejoinDriver == nil \{ startPeerReconnectProof\(\) \}/);
+
   // iOS ordering mirrors it, and the timer continues instead of restarting.
   assert.match(iosCoordinator, /private func reaestablishSession\(generation callGeneration: Int\) async/);
   assert.match(iosCoordinator, /sessionControl = nil\s*controller\?\.close\(\)\s*controller = nil/);

@@ -78,7 +78,7 @@ public final class SereinConversationActivity extends Activity {
     private ImageButton send, attach, emojiToggle;
     private ImageButton audioCallButton, videoCallButton;
     private LinearLayout callActionRow;
-    private Button muteCallButton, speakerCallButton;
+    private Button muteCallButton, speakerCallButton, addPersonCallButton, endCallButton;
     private SereinAndroidCallController callController;
     private SereinCallRinger callRinger;
     private long callConnectedAtMs;
@@ -330,7 +330,7 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
                 ? "Group call from "+contact.optString("display_name","contact")
                 : "Incoming "+mode+" call from "+contact.optString("display_name","contact");
             String message=groupInvite
-                ? "This invitation belongs to a group call with "+(invitedMembers.length()-1)+" other members. Group calls need the group key and epoch-rekey protocol, which this build does not implement, so joining is unavailable. Declining affects only your invitation and never ends an established one-to-one call."
+                ? "This invitation belongs to a group call with "+(invitedMembers.length()-1)+" other members. Answering stages sender keys for the new epoch. Declining affects only your invitation and never ends an established call."
                 : canAnswerVideo ? "Choose video or audio only. Permissions are checked before sending your answer."
                 : videoInvite ? "This device can answer with encrypted audio only. No camera access will be requested."
                 : "Microphone access is checked before answering. No capture starts until encrypted audio tracks are authorized.";
@@ -338,7 +338,7 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
                 .setMessage(message)
                 .setNegativeButton("Decline",(dialog,which)->declineAndroidInvite())
                 .setNeutralButton(canAnswerVideo?"Audio only":null,canAnswerVideo?(dialog,which)->acceptAndroidInvite():null)
-                .setPositiveButton(groupInvite?null:canAnswerVideo?"Answer with video":"Answer",groupInvite?null:(dialog,which)->{
+                .setPositiveButton(canAnswerVideo?"Answer with video":"Answer",(dialog,which)->{
                     if(canAnswerVideo)answerAndroidInviteWithVideo();else acceptAndroidInvite();
                 }).create();
             incomingCallDialog.setOnCancelListener(dialog->declineAndroidInvite());
@@ -374,7 +374,8 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             }
             if("participant_connecting".equals(kind)&&pendingIncomingCall!=null&&pendingIncomingCall.optString("call_id").equals(callId)){
                 JSONArray participants=event.optJSONArray("participants");
-                for(int i=0;participants!=null&&i<participants.length();i++){JSONObject p=participants.optJSONObject(i);if(p!=null&&peerUser.equals(p.optString("user_id"))&&p.has("device_id")&&!p.isNull("device_id")&&!engine.localDeviceId().equals(p.optString("device_id"))){
+                String selfUser=engine.localUserId();
+                for(int i=0;participants!=null&&i<participants.length();i++){JSONObject p=participants.optJSONObject(i);if(p!=null&&selfUser!=null&&selfUser.equals(p.optString("user_id"))&&p.has("device_id")&&!p.isNull("device_id")&&!engine.localDeviceId().equals(p.optString("device_id"))){
                     cancelAndroidCallDeadline(UUID.fromString(callId));stopIncomingCallRing("answered_elsewhere");pendingIncomingCall=null;if(incomingCallDialog!=null&&incomingCallDialog.isShowing())incomingCallDialog.dismiss();incomingCallDialog=null;setCallStatus("Answered on another device.");break;
                 }}
             }
@@ -389,18 +390,39 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
                 for(int i=0;participants!=null&&i<participants.length();i++){JSONObject p=participants.optJSONObject(i);if(p!=null&&peerUser.equals(p.optString("user_id"))&&!p.isNull("device_id"))activeControlPeerDeviceId=p.optString("device_id");}
                 setCallStatus("Recipient accepted · awaiting authenticated endpoint setup. No call is Connected until bidirectional media is verified.");break;
             case "participant_joined": setCallStatus("Hub reports endpoint setup completion only; this is not media readiness. NOT CONNECTED.");break;
-            case "setup_failed": finishAndroidCallControl("Endpoint setup failed or expired; no media was active.");break;
-            case "declined": finishAndroidCallControl("Call invitation declined.");break;
-            case "ended": case "expired": case "participant_left": finishAndroidCallControl("Call-control session ended; no media was active.");break;
+            case "setup_failed": if(establishedRoomContinues(event)){setCallStatus("An invited contact could not complete endpoint setup. The existing call continues.");break;} finishAndroidCallControl("Endpoint setup failed or expired; no media was active.");break;
+            case "declined": if(establishedRoomContinues(event)){setCallStatus("An invited contact declined. The existing call continues.");break;} finishAndroidCallControl("Call invitation declined.");break;
+            case "expired": if(establishedRoomContinues(event)){setCallStatus("A pending invitation expired. The existing call continues.");break;} finishAndroidCallControl("Call invitation expired; no media was active.");break;
+            case "participant_left": if(establishedRoomContinues(event)){setCallStatus("An invited participant left. The remaining participants stay connected.");break;} finishAndroidCallControl("Call-control session ended; no media was active.");break;
+            case "ended": finishAndroidCallControl("Call-control session ended; no media was active.");break;
             case "security_ended": finishAndroidCallControl("The hub ended this call for security reasons. Start a new call with fresh keys.");break;
             case "seat_taken": finishAndroidCallControl("This call\u2019s seat was claimed by another of your devices.");break;
-            case "call_refused": finishAndroidCallControl("This call was not placed: one of the accounts is already in another call on another device.");break;
-            case "invite_withdrawn": finishAndroidCallControl("The invited account joined another call, so this call could not be placed. One account holds one active call across all of its devices.");break;
-            case "participant_reconnecting": setCallStatus("The other device lost its authenticated QUIC session. The hub holds the room for a bounded grace window; Connected and mutual media readiness must be proven again if it returns.");break;
-            case "participant_reconnected": setCallStatus("The other device came back inside the grace window. Readiness was cleared by the reconnect, so this call is not Connected until the endpoints re-run the handshake and mutual media readiness.");break;
-            case "participant_invited": setCallStatus("Another member invited a contact. Group join needs the group key and epoch-rekey protocol, which this build does not implement, so that contact cannot be admitted.");break;
+            case "call_refused": if(callController!=null)callController.stopActiveCallLocally(); finishAndroidCallControl("This call was not placed: one of the accounts is already in another call on another device.");break;
+            case "invite_withdrawn": if(callController!=null)callController.stopActiveCallLocally(); finishAndroidCallControl("The invited account joined another call, so this call could not be placed. One account holds one active call across all of its devices.");break;
+            case "participant_reconnecting":
+                if(!callReconnecting)setCallStatus("The other device is reconnecting. The hub holds its seat for a bounded grace window; Connected and mutual media readiness must be proven again.");
+                break;
+            case "participant_reconnected":
+                setCallStatus("The other device reconnected. The call stays not Connected until the endpoints re-prove the call keys and mutual media readiness.");break;
+            case "participant_invited": setCallStatus("A contact was invited into this call. Existing participants stay connected while they answer and stage keys.");break;
             default: break;
         }
+    }
+
+    /** A late invitee's failure/decline/leave is not a teardown while another joined pair remains. */
+    private boolean establishedRoomContinues(JSONObject event){
+        if(event==null||engine==null||activeControlCallId==null||(!callMediaConnected&&!callReconnecting))return false;
+        JSONArray participants=event.optJSONArray("participants");
+        if(participants==null)return false;
+        int joined=0;boolean self=false;
+        for(int i=0;i<participants.length();i++){
+            JSONObject p=participants.optJSONObject(i);
+            if(p==null||!p.optBoolean("joined"))continue;
+            joined++;
+            if(engine.localUserId()!=null&&engine.localUserId().equals(p.optString("user_id"))
+                    &&engine.localDeviceId().equals(p.optString("device_id")))self=true;
+        }
+        return joined>=2&&self;
     }
     private void acceptAndroidInvite(){
         JSONObject invite=pendingIncomingCall;if(invite==null||callController==null)return;
@@ -577,7 +599,8 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
     private void startIncomingCallRing(){
         try{
             if(callRinger==null)callRinger=new SereinCallRinger(this);
-            callRinger.start(contact.optString("display_name","contact"),false);
+            boolean videoInvite=pendingIncomingCall!=null&&"video".equals(pendingIncomingCall.optString("media_mode"));
+            callRinger.start(contact.optString("display_name","contact"),videoInvite);
         }catch(RuntimeException ignored){}
     }
     private void stopIncomingCallRing(String reason){
@@ -623,6 +646,51 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         }
         if(muteCallButton!=null){muteCallButton.setText(callMuted?"Unmute":"Mute");muteCallButton.setContentDescription(callMuted?"Unmute microphone":"Mute microphone");muteCallButton.setEnabled(visible);}
         if(speakerCallButton!=null){speakerCallButton.setText(callSpeakerphoneEnabled?"Earpiece":"Speaker");speakerCallButton.setContentDescription(callSpeakerphoneEnabled?"Route call audio away from speakerphone":"Route call audio to speakerphone");speakerCallButton.setEnabled(visible);}
+        if(addPersonCallButton!=null){addPersonCallButton.setEnabled(visible&&callController!=null);addPersonCallButton.setVisibility(visible?View.VISIBLE:View.GONE);}
+        if(endCallButton!=null){endCallButton.setEnabled(activeControlCallId!=null);endCallButton.setVisibility(activeControlCallId!=null?View.VISIBLE:View.GONE);}
+    }
+    private void showAddPersonPicker(){
+        if(callController==null||activeControlCallId==null||!callMediaConnected){toast("Connect the call before adding someone.");return;}
+        api.contacts((result,error)->runOnUiThread(()->{
+            if(isFinishing()||isDestroyed())return;
+            if(error!=null||!(result instanceof JSONArray)){toast("Could not load accepted contacts.");return;}
+            JSONArray rows=(JSONArray)result;
+            String selfUser=engine==null?"":engine.localUserId();
+            String currentPeer=contact==null?"":contact.optString("user_id","");
+            LinearLayout list=SereinUi.column(this);list.setPadding(dp(14),dp(10),dp(14),dp(10));
+            final Dialog picker=new Dialog(this);
+            picker.setTitle("Add person to call");
+            int added=0;
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.optJSONObject(i);
+                if(row==null||row.optBoolean("deleted")||row.optBoolean("blocked")||row.optBoolean("history_only"))continue;
+                String uid=row.optString("user_id","");
+                if(uid.isEmpty()||uid.equals(selfUser))continue;
+                String name=row.optString("display_name",row.optString("username","Contact"));
+                boolean inCall=uid.equals(currentPeer);
+                JSONArray devs=row.optJSONArray("devices");
+                java.util.List<String> devIds=new java.util.ArrayList<>();
+                for(int d=0;devs!=null&&d<devs.length();d++){
+                    JSONObject dev=devs.optJSONObject(d);
+                    if(dev!=null&&!dev.optString("id","").isEmpty()&&!dev.optString("id","").equals(engine.localDeviceId()))
+                        devIds.add(dev.optString("id"));
+                }
+                Button item=SereinUi.button(this,inCall?(name+" · In this call"):(devIds.isEmpty()?(name+" · Offline"):name),!inCall&&!devIds.isEmpty());
+                item.setEnabled(!inCall&&!devIds.isEmpty());
+                item.setOnClickListener(v->{
+                    picker.dismiss();
+                    // Only locally pinned identities are ever trusted by SereinCallRoomSession.
+                    callController.addMember(uid,devIds,null).whenComplete((ignored,err)->runOnUiThread(()->{
+                        if(err!=null)toast("Could not invite "+name+": "+safeError(err));
+                        else setCallStatus("Invited "+name+" into this call. Their device key must already be pinned; your call continues while they answer.");
+                    }));
+                });
+                list.addView(item,SereinUi.margin(this,-1,dp(44),0,3,0,3));
+                added++;
+            }
+            if(added==0)list.addView(SereinUi.text(this,"No accepted contacts to invite.",12,SereinUi.muted(this),false));
+            ScrollView sc=new ScrollView(this);sc.addView(list);picker.setContentView(sc);picker.show();
+        }));
     }
     private void setCallStatus(String value){callStatusText=value;if(status!=null)status.setText(value);}
     private int dp(float value){return (int)(value*getResources().getDisplayMetrics().density+0.5f);}
@@ -636,7 +704,9 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         callActionRow=SereinUi.row(this);callActionRow.setGravity(Gravity.CENTER);callActionRow.setPadding(dp(12),dp(4),dp(12),dp(4));callActionRow.setBackgroundColor(SereinUi.surface(this));
         muteCallButton=SereinUi.button(this,"Mute",false);muteCallButton.setOnClickListener(v->toggleCallMute());callActionRow.addView(muteCallButton,new LinearLayout.LayoutParams(0,dp(42),1));
         speakerCallButton=SereinUi.button(this,"Speaker",false);speakerCallButton.setOnClickListener(v->toggleCallSpeakerphone());callActionRow.addView(speakerCallButton,new LinearLayout.LayoutParams(0,dp(42),1));
+        addPersonCallButton=SereinUi.button(this,"Add +",false);addPersonCallButton.setContentDescription("Add an accepted contact to this call");addPersonCallButton.setOnClickListener(v->showAddPersonPicker());callActionRow.addView(addPersonCallButton,new LinearLayout.LayoutParams(0,dp(42),1));
         callCameraButton=SereinUi.button(this,"Camera off",false);callCameraButton.setVisibility(View.GONE);callCameraButton.setOnClickListener(v->toggleCallCamera());callActionRow.addView(callCameraButton,new LinearLayout.LayoutParams(0,dp(42),1));
+        endCallButton=SereinUi.button(this,"End",true);endCallButton.setContentDescription("End this call");endCallButton.setOnClickListener(v->endAndroidCallControl());callActionRow.addView(endCallButton,new LinearLayout.LayoutParams(0,dp(42),1));
         callActionRow.setVisibility(View.GONE);root.addView(callActionRow,new LinearLayout.LayoutParams(-1,-2));
         callVideoView=new android.view.TextureView(this);
         callVideoView.setVisibility(View.GONE);
@@ -780,7 +850,7 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         TextView title=SereinUi.text(this,name,21,SereinUi.text(this),true);title.setGravity(Gravity.CENTER);panel.addView(title);TextView handle=SereinUi.text(this,username.isEmpty()?"":("@"+username),13,SereinUi.muted(this),false);handle.setGravity(Gravity.CENTER);panel.addView(handle,SereinUi.margin(this,-1,-2,0,2,0,8));
         TextView verified=SereinUi.text(this,contact.optBoolean("email_verified")?"✓  Email verified":"Email not verified",11,contact.optBoolean("email_verified")?SereinUi.accent(this):SereinUi.muted(this),true);verified.setGravity(Gravity.CENTER);verified.setPadding(dp(10),dp(5),dp(10),dp(5));verified.setBackground(SereinUi.shape(this,SereinUi.isDark(this)?SereinTokens.ACCENT_SOFT_DARK:SereinTokens.ACCENT_SOFT_LIGHT,30));panel.addView(verified,SereinUi.margin(this,-2,-2,0,4,0,3));
         TextView presence=SereinUi.text(this,contact.optBoolean("online")?"●  Online":"●  Offline",11,contact.optBoolean("online")?SereinUi.accent(this):SereinUi.muted(this),false);presence.setGravity(Gravity.CENTER);panel.addView(presence,SereinUi.margin(this,-1,-2,0,3,0,6));
-        LinearLayout actions=SereinUi.row(this);actions.setGravity(Gravity.CENTER);actions.addView(profileActionButton(R.drawable.ic_action_message_24,"Message",!contact.optBoolean("deleted"),profile::dismiss),new LinearLayout.LayoutParams(0,dp(78),1));boolean audioEligible=callTransportReady&&callController!=null&&hasPinnedCallPeer()&&!contact.optBoolean("deleted")&&!contact.optBoolean("blocked")&&!contact.optBoolean("history_only");actions.addView(profileActionButton(R.drawable.ic_action_phone_24,"Encrypted QUIC/MOQT audio call",audioEligible,()->{profile.dismiss();startAndroidCall(1);}),new LinearLayout.LayoutParams(0,dp(78),1));actions.addView(profileActionButton(R.drawable.ic_media_video_24,"Video calling unavailable · Android video media is not implemented",false,null),new LinearLayout.LayoutParams(0,dp(78),1));panel.addView(actions,SereinUi.margin(this,-1,-2,0,0,0,11));
+        LinearLayout actions=SereinUi.row(this);actions.setGravity(Gravity.CENTER);actions.addView(profileActionButton(R.drawable.ic_action_message_24,"Message",!contact.optBoolean("deleted"),profile::dismiss),new LinearLayout.LayoutParams(0,dp(78),1));boolean audioEligible=callTransportReady&&callController!=null&&hasPinnedCallPeer()&&!contact.optBoolean("deleted")&&!contact.optBoolean("blocked")&&!contact.optBoolean("history_only");actions.addView(profileActionButton(R.drawable.ic_action_phone_24,"Encrypted QUIC/MOQT audio call",audioEligible,()->{profile.dismiss();startAndroidCall(1);}),new LinearLayout.LayoutParams(0,dp(78),1));boolean videoEligible=audioEligible&&callController.nativeVideoAvailable();actions.addView(profileActionButton(R.drawable.ic_media_video_24,videoEligible?"Encrypted H.264 video call":"Video calling unavailable on this device or build",videoEligible,()->{profile.dismiss();startAndroidCall(2);}),new LinearLayout.LayoutParams(0,dp(78),1));panel.addView(actions,SereinUi.margin(this,-1,-2,0,0,0,11));
         LinearLayout details=SereinUi.card(this);addProfileLine(details,"Username",username.isEmpty()?"—":"@"+username);addProfileLine(details,"Email verification",contact.has("email_verified")?(contact.optBoolean("email_verified")?"Verified":"Not verified"):"Not available");addProfileLine(details,"Active devices",String.valueOf(contact.optJSONArray("devices")==null?0:contact.optJSONArray("devices").length()));String since=contact.optString("connected_at","");if(!since.isEmpty())addProfileLine(details,"Friends since",formatEventDate(since));addProfileLine(details,"Email address","Private · not shared");panel.addView(details,SereinUi.margin(this,-1,-2,0,3,0,12));
         String favoriteKey="favorite_"+accountId+"_"+contact.optString("user_id");
         LinearLayout mediaCard=SereinUi.card(this);LinearLayout mediaHeading=SereinUi.row(this);TextView mediaTitle=SereinUi.text(this,"Shared media",14,SereinUi.text(this),true);mediaHeading.addView(mediaTitle,new LinearLayout.LayoutParams(0,-2,1));TextView mediaCount=SereinUi.text(this,attachments.size()+" · newest first",10,SereinUi.muted(this),false);mediaHeading.addView(mediaCount);mediaCard.addView(mediaHeading,SereinUi.margin(this,-1,-2,0,0,0,8));

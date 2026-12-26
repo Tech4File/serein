@@ -65,6 +65,10 @@ pub const ROOM_FRAME_PREFIX_BYTES: usize = 2;
 pub const ROOM_MAX_SIGNED_BYTES: usize = crate::call_media::CALL_MEDIA_MAX_VIDEO_FRAME_BYTES
     + crate::call_media::CALL_MEDIA_HEADER_LEN
     + 2 * crate::call_media::CALL_MEDIA_TAG_BYTES;
+/// Exact length of `group_frame_signing_bytes` output: domain +
+/// version(1) + call(16) + epoch(8) + roster(32) + sender(16) + kind(1) +
+/// profile(2) + sequence(8) + frame_len(4) + frame_hash(32).
+pub const ROOM_FRAME_SIGNING_BYTES: usize = FRAME_DOMAIN.len() + 120;
 
 const SEAL_DOMAIN: &[u8] = b"Serein/call-room/v1/seal\0";
 const AAD_DOMAIN: &[u8] = b"Serein/call-room/v1/aad\0";
@@ -454,7 +458,7 @@ pub fn group_frame_signing_bytes(
     {
         return Err(RoomKeyError::InvalidFrame);
     }
-    let mut bytes = Vec::with_capacity(FRAME_DOMAIN.len() + 89);
+    let mut bytes = Vec::with_capacity(ROOM_FRAME_SIGNING_BYTES);
     bytes.extend_from_slice(FRAME_DOMAIN);
     bytes.push(ROOM_FRAME_VERSION);
     bytes.extend_from_slice(call_id);

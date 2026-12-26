@@ -92,6 +92,7 @@ public final class MainActivity extends Activity {
         String body=SereinPushRegistration.pendingBody(this);
         if(body==null)return;
         api.registerPushSubscription(body).whenComplete((ignored,error)->runOnUiThread(()->{
+            if(error==null)SereinPushRegistration.clearPending(this);
             if("Settings".equals(activePage))renderMain("Settings");
         }));
     }

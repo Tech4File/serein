@@ -16,6 +16,7 @@
   let exports = null;
   const handshakeTranscriptHandles = new WeakMap();
   const handshakeEphemeralHandles = new WeakMap();
+  const handshakeEstablishedHandles = new WeakMap();
 
   function callString(name, value) {
     if (!exports) return fallbackUsername(value);
@@ -99,6 +100,30 @@
 
   function requireWasmRatchet() {
     if (!exports) throw new Error('The shared ratchet core is unavailable; encrypted sending is disabled.');
+  }
+  function requireRoomCore() {
+    requireWasmRatchet();
+    const requiredRoom = [
+      'serein_core_call_handshake_transcript_for_room',
+      'serein_core_call_room_new',
+      'serein_core_call_room_stage',
+      'serein_core_call_room_wrap_for',
+      'serein_core_call_room_install_from',
+      'serein_core_call_room_ready_signing_bytes',
+      'serein_core_call_room_commit',
+      'serein_core_call_room_seal_for_signature',
+      'serein_core_call_room_attach_signature',
+      'serein_core_call_room_open',
+      'serein_core_call_room_candidate_inspect',
+      'serein_core_call_room_packetize',
+      'serein_core_call_room_media_objects_encode',
+      'serein_core_call_room_media_object_extract',
+      'serein_core_call_room_packet_reassembler_new',
+      'serein_core_call_room_packet_reassembler_push',
+      'serein_core_call_room_packet_reassembler_free',
+    ];
+    if (!requiredRoom.every(name => typeof exports[name] === 'function'))
+      throw new Error('Updated shared WASM core is required for grouped sender-key calls.');
   }
   function alloc(length) {
     if (!length) return 0;
@@ -244,6 +269,247 @@
     });
   }
 
+  function encodeRoomRosterBlock(roster) {
+    if (!Array.isArray(roster) || roster.length < 2 || roster.length > 8)
+      throw new RangeError('Room roster must contain 2 to 8 pinned devices.');
+    const block = new Uint8Array(1 + roster.length * (16 + 16 + 32));
+    block[0] = roster.length;
+    let cursor = 1;
+    for (const member of roster) {
+      const account = bytes(member.accountId, 'roster account ID', 16);
+      const device = bytes(member.deviceId, 'roster device ID', 16);
+      const fingerprint = bytes(member.signingFingerprint, 'roster signing fingerprint', 32);
+      block.set(account, cursor); cursor += 16;
+      block.set(device, cursor); cursor += 16;
+      block.set(fingerprint, cursor); cursor += 32;
+    }
+    return block;
+  }
+
+  function encodeRoomRouteBlock(routes) {
+    if (!Array.isArray(routes) || routes.length < 1 || routes.length > 32)
+      throw new RangeError('Room routes must contain 1 to 32 entries.');
+    let size = 1;
+    for (const route of routes) {
+      if (!Array.isArray(route.recipients) || route.recipients.length < 1 || route.recipients.length > 7)
+        throw new RangeError('Each room route must name 1 to 7 recipients.');
+      size += 16 + 1 + 2 + 1 + route.recipients.length * 16;
+    }
+    const block = new Uint8Array(size);
+    let cursor = 1;
+    block[0] = routes.length;
+    for (const route of routes) {
+      block.set(bytes(route.senderDeviceId, 'route sender device ID', 16), cursor); cursor += 16;
+      if (![1, 2].includes(route.mediaKind)) throw new RangeError('Route media kind is invalid.');
+      if (![1, 2].includes(route.codecProfile)) throw new RangeError('Route codec profile is invalid.');
+      block[cursor++] = route.mediaKind;
+      block[cursor++] = (route.codecProfile >> 8) & 0xff;
+      block[cursor++] = route.codecProfile & 0xff;
+      block[cursor++] = route.recipients.length;
+      for (const recipient of route.recipients) {
+        block.set(bytes(recipient, 'route recipient device ID', 16), cursor); cursor += 16;
+      }
+    }
+    return block;
+  }
+
+  function wrapRoomMediaRuntime(rawHandle) {
+    let handle = rawHandle >>> 0;
+    function open() { if (!handle) throw new Error('Room media runtime is closed.'); requireRoomCore(); }
+    const api = Object.freeze({
+      tip() {
+        open();
+        const epochPtr = alloc(8), commitmentPtr = alloc(32);
+        try {
+          if (exports.serein_core_call_room_tip(handle, epochPtr, commitmentPtr) !== 1)
+            throw new Error('Room epoch tip could not be read.');
+          return Object.freeze({
+            epoch: new DataView(exports.memory.buffer, epochPtr, 8).getBigUint64(0, true),
+            commitment: copy(commitmentPtr, 32),
+          });
+        } finally { wipe(epochPtr, 8); wipe(commitmentPtr, 32); release(epochPtr, 8); release(commitmentPtr, 32); }
+      },
+      stage({ candidateBody, pins, localLayer1, localLayer2 }) {
+        open();
+        const body = bytes(candidateBody, 'room candidate body');
+        const rosterBlock = encodeRoomPinsBlock(pins);
+        const layer1 = bytes(localLayer1, 'local room layer 1', 32);
+        const layer2 = bytes(localLayer2, 'local room layer 2', 32);
+        const values = [body, rosterBlock, layer1, layer2];
+        const pointers = values.map(value => alloc(value.length));
+        const epochOut = alloc(8), commitmentOut = alloc(32);
+        try {
+          values.forEach((value, index) => write(pointers[index], value));
+          const status = exports.serein_core_call_room_stage(handle, pointers[0], body.length,
+            pointers[1], rosterBlock.length, pointers[2], pointers[3], epochOut, commitmentOut);
+          if (status !== 1) throw roomError('stage', status);
+          return Object.freeze({
+            epoch: new DataView(exports.memory.buffer, epochOut, 8).getBigUint64(0, true),
+            commitment: copy(commitmentOut, 32),
+          });
+        } finally {
+          values.forEach((value, index) => { wipe(pointers[index], value.length); release(pointers[index], value.length); });
+          wipe(epochOut, 8); wipe(commitmentOut, 32); release(epochOut, 8); release(commitmentOut, 32);
+        }
+      },
+      wrapFor({ peerDeviceId, pair, nonce1, nonce2 }) {
+        open();
+        const peer = bytes(peerDeviceId, 'peer device ID', 16);
+        const pairHandle = handshakeEstablishedHandles.get(pair)?.();
+        if (!pairHandle) throw new TypeError('A live confirmed room pair handshake is required.');
+        const n1 = bytes(nonce1, 'room wrap nonce 1', 12), n2 = bytes(nonce2, 'room wrap nonce 2', 12);
+        const peerPtr = alloc(16), nonce1Ptr = alloc(12), nonce2Ptr = alloc(12), outPtr = alloc(177);
+        try {
+          write(peerPtr, peer); write(nonce1Ptr, n1); write(nonce2Ptr, n2);
+          const written = exports.serein_core_call_room_wrap_for(handle, peerPtr, pairHandle,
+            nonce1Ptr, nonce2Ptr, outPtr, 177);
+          if (written !== 177) throw roomError('wrap', written);
+          return copy(outPtr, 177);
+        } finally {
+          wipe(peerPtr, 16); wipe(nonce1Ptr, 12); wipe(nonce2Ptr, 12); wipe(outPtr, 177);
+          release(peerPtr, 16); release(nonce1Ptr, 12); release(nonce2Ptr, 12); release(outPtr, 177);
+        }
+      },
+      installFrom({ peerDeviceId, pair, envelope: envelopeValue }) {
+        open();
+        const peer = bytes(peerDeviceId, 'peer device ID', 16);
+        const pairHandle = handshakeEstablishedHandles.get(pair)?.();
+        if (!pairHandle) throw new TypeError('A live confirmed room pair handshake is required.');
+        const envelope = bytes(envelopeValue, 'room key envelope', 177);
+        const peerPtr = alloc(16), envPtr = alloc(177);
+        try {
+          write(peerPtr, peer); write(envPtr, envelope);
+          const status = exports.serein_core_call_room_install_from(handle, peerPtr, pairHandle, envPtr, 177);
+          if (status !== 1) throw roomError('installFrom', status);
+        } finally { wipe(peerPtr, 16); wipe(envPtr, 177); release(peerPtr, 16); release(envPtr, 177); }
+      },
+      readySigningBytes() {
+        open();
+        const outPtr = alloc(256);
+        try {
+          const written = exports.serein_core_call_room_ready_signing_bytes(handle, outPtr, 256);
+          if (written <= 0) throw roomError('readySigningBytes', written);
+          return copy(outPtr, written);
+        } finally { wipe(outPtr, 256); release(outPtr, 256); }
+      },
+      abort({ epoch, commitment: commitmentValue }) {
+        open();
+        const commitment = bytes(commitmentValue, 'room commitment', 32);
+        const commitPtr = alloc(32);
+        try {
+          write(commitPtr, commitment);
+          return exports.serein_core_call_room_abort(handle, BigInt(epoch), commitPtr) === 1;
+        } finally { wipe(commitPtr, 32); release(commitPtr, 32); }
+      },
+      commit({ epoch, commitment: commitmentValue, proofs }) {
+        open();
+        const commitment = bytes(commitmentValue, 'room commitment', 32);
+        const block = encodeRoomProofBlock(proofs);
+        const commitPtr = alloc(32), blockPtr = alloc(block.length);
+        try {
+          write(commitPtr, commitment); write(blockPtr, block);
+          const status = exports.serein_core_call_room_commit(handle, BigInt(epoch), commitPtr, blockPtr, block.length);
+          if (status !== 1) throw roomError('commit', status);
+        } finally { wipe(commitPtr, 32); wipe(blockPtr, block.length); release(commitPtr, 32); release(blockPtr, block.length); }
+      },
+      sealForSignature({ mediaKind, codecProfile, frame }) {
+        open();
+        if (![1, 2].includes(mediaKind) || ![1, 2].includes(codecProfile)) throw new RangeError('Room media kind or profile is invalid.');
+        const plaintext = bytes(frame, 'encoded room media frame');
+        const sealedCapacity = plaintext.length + 88 + 32, signingCapacity = 146;
+        const inputPtr = alloc(plaintext.length), sealedPtr = alloc(sealedCapacity), signingPtr = alloc(signingCapacity);
+        try {
+          write(inputPtr, plaintext);
+          const written = exports.serein_core_call_room_seal_for_signature(handle, mediaKind, codecProfile,
+            inputPtr, plaintext.length, sealedPtr, sealedCapacity, signingPtr, signingCapacity);
+          if (written <= 0) throw roomError('sealForSignature', written);
+          return Object.freeze({ sealedFrame: copy(sealedPtr, written), signingBytes: copy(signingPtr, signingCapacity) });
+        } finally {
+          wipe(inputPtr, plaintext.length); wipe(sealedPtr, sealedCapacity); wipe(signingPtr, signingCapacity);
+          release(inputPtr, plaintext.length); release(sealedPtr, sealedCapacity); release(signingPtr, signingCapacity);
+        }
+      },
+      attachSignature({ sealedFrame, signatureDer }) {
+        open();
+        const sealed = bytes(sealedFrame, 'sealed room frame');
+        const signature = bytes(signatureDer, 'room signature DER');
+        const sealedPtr = alloc(sealed.length), signaturePtr = alloc(signature.length);
+        const outputCapacity = sealed.length + signature.length + 2, outputPtr = alloc(outputCapacity);
+        try {
+          write(sealedPtr, sealed); write(signaturePtr, signature);
+          const written = exports.serein_core_call_room_attach_signature(handle, sealedPtr, sealed.length,
+            signaturePtr, signature.length, outputPtr, outputCapacity);
+          if (written <= 0) throw roomError('attachSignature', written);
+          return copy(outputPtr, written);
+        } finally {
+          wipe(sealedPtr, sealed.length); wipe(signaturePtr, signature.length); wipe(outputPtr, outputCapacity);
+          release(sealedPtr, sealed.length); release(signaturePtr, signature.length); release(outputPtr, outputCapacity);
+        }
+      },
+      open({ mediaKind, codecProfile, senderDeviceId, frame }) {
+        open();
+        if (![1, 2].includes(mediaKind) || ![1, 2].includes(codecProfile)) throw new RangeError('Room media kind or profile is invalid.');
+        const sender = bytes(senderDeviceId, 'sender device ID', 16);
+        const signed = bytes(frame, 'signed room media frame');
+        if (signed.length < 2 + 88 + 32) throw new RangeError('Signed room media frame is truncated.');
+        const signatureLen = signed[1];
+        if (signatureLen < 8 || signatureLen > 72) throw new RangeError('Room frame signature length is invalid.');
+        const headerStart = 2 + signatureLen;
+        if (headerStart + 88 > signed.length) throw new RangeError('Room media frame header is truncated.');
+        const declared = new DataView(signed.buffer, signed.byteOffset + headerStart + 84, 4).getUint32(0, false);
+        if (declared > 2 * 1024 * 1024) throw new RangeError('Room media frame plaintext exceeds bounds.');
+        const senderPtr = alloc(16), framePtr = alloc(signed.length);
+        const outPtr = alloc(declared), capacity = declared;
+        try {
+          write(senderPtr, sender); write(framePtr, signed);
+          const written = exports.serein_core_call_room_open(handle, mediaKind, codecProfile, senderPtr,
+            framePtr, signed.length, outPtr, capacity);
+          if (written < 0) throw roomError('open', written);
+          return copy(outPtr, written);
+        } finally {
+          wipe(senderPtr, 16); wipe(framePtr, signed.length);
+          release(senderPtr, 16); release(framePtr, signed.length); release(outPtr, capacity);
+        }
+      },
+      close() { if (handle) { exports.serein_core_call_room_free(handle); handle = 0; } },
+    });
+    return api;
+  }
+
+  function encodeRoomPinsBlock(pins) {
+    if (!Array.isArray(pins) || pins.length < 2 || pins.length > 8)
+      throw new RangeError('Room pins must contain 2 to 8 entries.');
+    const block = new Uint8Array(1 + pins.length * (16 + 65));
+    block[0] = pins.length;
+    let cursor = 1;
+    for (const pin of pins) {
+      block.set(bytes(pin.deviceId, 'pin device ID', 16), cursor); cursor += 16;
+      block.set(bytes(pin.signingPublicSec1, 'pin signing public key', 65), cursor); cursor += 65;
+    }
+    return block;
+  }
+
+  function encodeRoomProofBlock(proofs) {
+    if (!Array.isArray(proofs) || proofs.length < 2 || proofs.length > 8)
+      throw new RangeError('Room proofs must contain 2 to 8 entries.');
+    const block = new Uint8Array(1 + proofs.length * (16 + 64));
+    block[0] = proofs.length;
+    let cursor = 1;
+    for (const proof of proofs) {
+      block.set(bytes(proof.deviceId, 'proof device ID', 16), cursor); cursor += 16;
+      block.set(bytes(proof.signatureFixed, 'fixed proof signature', 64), cursor); cursor += 64;
+    }
+    return block;
+  }
+
+  function roomError(operation, code) {
+    const names = { '-1': 'invalid argument', '-2': 'not ready', '-3': 'malformed input',
+      '-4': 'wrong pair or duplicate key', '-5': 'invalid candidate or proof', '-6': 'track not authorized',
+      '-7': 'media context or authentication failed', '-8': 'output too small', '-9': 'replayed frame',
+      '-10': 'invalid signature', '-11': 'sequence exhausted' };
+    return new Error(`Room ${operation} failed (${code}: ${names[String(code)] || 'unknown'}).`);
+  }
+
   function wrapCallMedia(rawHandle, mediaKind) {
     let handle = rawHandle >>> 0;
     const maxPlaintext = mediaKind === 1 ? 64 * 1024 : 2 * 1024 * 1024 - 69 - 32;
@@ -369,7 +635,7 @@
   function wrapEstablishedCallHandshake(rawHandle) {
     let handle = rawHandle >>> 0;
     let peerConfirmed = false;
-    return Object.freeze({
+    const api = Object.freeze({
       makeKeyConfirmation() {
         if (!handle) throw new Error('Call handshake handle is closed.');
         const outputPtr = alloc(64);
@@ -406,6 +672,8 @@
         if (handle) { exports.serein_core_call_handshake_free(handle); handle = 0; peerConfirmed = false; }
       },
     });
+    handshakeEstablishedHandles.set(api, () => handle);
+    return api;
   }
 
   function wrapCallEphemeralKeys(rawHandle, layer1Public, layer2Public) {
@@ -638,10 +906,7 @@
       if (epoch === 0n) throw new Error('Call media object declares an invalid membership epoch.');
       const callId = object.slice(6, 22), senderDeviceId = object.slice(30, 46);
       if (callId.every(byte => byte === 0) || senderDeviceId.every(byte => byte === 0)) throw new Error('Call media object declares an invalid track identity.');
-      // Video retains its existing separate receive gate; audio uses the exact
-      // Rust track/fragment validator shared with the native clients.
-      if (mediaKind === MEDIA_KIND_VIDEO) return Object.freeze({ mediaKind, callId, membershipEpoch: epoch,
-        senderDeviceId, fragment: object.slice(MEDIA_OBJECT_HEADER_BYTES) });
+      // Both audio and video use the exact Rust track/fragment validator shared with native clients.
       const objectPtr = alloc(object.length), callPtr = alloc(16), senderPtr = alloc(16), outputPtr = alloc(900);
       try {
         write(objectPtr, object); write(callPtr, callId); write(senderPtr, senderDeviceId);
@@ -729,6 +994,27 @@
     get webCallAvailable() {
       return ['serein_web_call_new', 'serein_web_call_step', 'serein_web_call_free']
         .every(name => typeof exports?.[name] === 'function') && this.webTransportBindingAvailable;
+    },
+    get roomCallAvailable() {
+      return [
+        'serein_core_call_handshake_transcript_for_room',
+        'serein_core_call_room_new',
+        'serein_core_call_room_stage',
+        'serein_core_call_room_wrap_for',
+        'serein_core_call_room_install_from',
+        'serein_core_call_room_ready_signing_bytes',
+        'serein_core_call_room_commit',
+        'serein_core_call_room_seal_for_signature',
+        'serein_core_call_room_attach_signature',
+        'serein_core_call_room_open',
+        'serein_core_call_room_candidate_inspect',
+        'serein_core_call_room_packetize',
+        'serein_core_call_room_media_objects_encode',
+        'serein_core_call_room_media_object_extract',
+        'serein_core_call_room_packet_reassembler_new',
+        'serein_core_call_room_packet_reassembler_push',
+        'serein_core_call_room_packet_reassembler_free',
+      ].every(name => typeof exports?.[name] === 'function');
     },
     /** One browser MoQT session in shared Rust. JS only moves bytes between it and WebTransport. */
     async createWebCallSession(deviceIdBytes) {
@@ -838,12 +1124,14 @@
       }
     },
     async createCallHandshakeTranscript({ callId: callValue, membershipEpoch, relayNonce: nonceValue,
-      mediaProfile, initiatorDeviceId: initiatorIdValue, initiatorLayer1Public: initiatorLayer1Value,
+      mediaProfile, roomCommitment: roomCommitmentValue = null,
+      initiatorDeviceId: initiatorIdValue, initiatorLayer1Public: initiatorLayer1Value,
       initiatorLayer2Public: initiatorLayer2Value, initiatorSigningPublicSec1: initiatorSignerValue,
       responderDeviceId: responderIdValue, responderLayer1Public: responderLayer1Value,
       responderLayer2Public: responderLayer2Value, responderSigningPublicSec1: responderSignerValue }) {
       await ready; requireWasmRatchet();
       const callId = bytes(callValue, 'call ID', 16), nonce = bytes(nonceValue, 'public relay nonce', 32);
+      const roomCommitment = roomCommitmentValue ? bytes(roomCommitmentValue, 'room commitment', 32) : null;
       const initiatorId = bytes(initiatorIdValue, 'initiator device ID', 16);
       const initiatorLayer1 = bytes(initiatorLayer1Value, 'initiator Layer 1 ephemeral key', 32);
       const initiatorLayer2 = bytes(initiatorLayer2Value, 'initiator Layer 2 ephemeral key', 32);
@@ -854,15 +1142,23 @@
       const responderSigner = bytes(responderSignerValue, 'responder P-256 signing key', 65);
       if (!Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1) throw new RangeError('Call membership epoch must be a positive safe integer.');
       if (!Number.isInteger(mediaProfile) || mediaProfile < 1 || mediaProfile > 65535) throw new RangeError('Call media profile must be a nonzero uint16.');
+      if (roomCommitment && typeof exports.serein_core_call_handshake_transcript_for_room !== 'function')
+        throw new Error('Updated shared WASM core is required for room-bound call handshakes.');
       const values = [callId, nonce, initiatorId, initiatorLayer1, initiatorLayer2, initiatorSigner,
         responderId, responderLayer1, responderLayer2, responderSigner];
+      if (roomCommitment) values.push(roomCommitment);
       const pointers = values.map(value => alloc(value.length));
       try {
         values.forEach((value, index) => write(pointers[index], value));
-        const handle = exports.serein_core_call_handshake_transcript_new(
-          pointers[0], BigInt(membershipEpoch), pointers[1], mediaProfile,
-          pointers[2], pointers[3], pointers[4], pointers[5],
-          pointers[6], pointers[7], pointers[8], pointers[9]);
+        const handle = roomCommitment
+          ? exports.serein_core_call_handshake_transcript_for_room(
+            pointers[0], BigInt(membershipEpoch), pointers[1], mediaProfile, pointers[10],
+            pointers[2], pointers[3], pointers[4], pointers[5],
+            pointers[6], pointers[7], pointers[8], pointers[9])
+          : exports.serein_core_call_handshake_transcript_new(
+            pointers[0], BigInt(membershipEpoch), pointers[1], mediaProfile,
+            pointers[2], pointers[3], pointers[4], pointers[5],
+            pointers[6], pointers[7], pointers[8], pointers[9]);
         if (!handle) throw new Error('Call transcript fields, device keys, or ephemeral shares were invalid.');
         return wrapHandshakeTranscript(handle);
       } finally { values.forEach((value, index) => { wipe(pointers[index], value.length); release(pointers[index], value.length); }); }
@@ -1189,6 +1485,353 @@
     async encodeVideoFrame(payloadValue, { keyframe = false, profile = 1 } = {}) {
       await ready; requireWasmRatchet();
       return this.frameVideoPayload(payloadValue, { keyframe, profile });
+    },
+    /** Create one volatile room media runtime at an already authenticated epoch tip. */
+    async createCallRoomRuntime({ callId: callValue, localDeviceId: localValue, epoch, commitment: commitmentValue }) {
+      await ready; requireRoomCore();
+      const callId = bytes(callValue, 'call ID', 16), local = bytes(localValue, 'local device ID', 16);
+      const commitment = bytes(commitmentValue, 'room epoch commitment', 32);
+      if (!Number.isSafeInteger(epoch) || epoch < 1) throw new RangeError('Room epoch must be a positive safe integer.');
+      const callPtr = alloc(16), localPtr = alloc(16), commitPtr = alloc(32);
+      try {
+        write(callPtr, callId); write(localPtr, local); write(commitPtr, commitment);
+        const handle = exports.serein_core_call_room_new(callPtr, localPtr, BigInt(epoch), commitPtr) >>> 0;
+        if (!handle) throw new Error('Shared core rejected the room runtime identity or epoch tip.');
+        return wrapRoomMediaRuntime(handle);
+      } finally {
+        wipe(callPtr, 16); wipe(localPtr, 16); wipe(commitPtr, 32);
+        release(callPtr, 16); release(localPtr, 16); release(commitPtr, 32);
+      }
+    },
+    /** Derive the deterministic room bootstrap commitment over a pinned roster. */
+    async callRoomBootstrapCommitment({ callId: callValue, epoch, roster }) {
+      await ready; requireRoomCore();
+      const callId = bytes(callValue, 'call ID', 16);
+      if (!Number.isSafeInteger(epoch) || epoch < 1) throw new RangeError('Room epoch must be a positive safe integer.');
+      const block = encodeRoomRosterBlock(roster);
+      const callPtr = alloc(16), blockPtr = alloc(block.length), outPtr = alloc(32);
+      try {
+        write(callPtr, callId); write(blockPtr, block);
+        const status = exports.serein_core_call_room_bootstrap_commitment(callPtr, BigInt(epoch), blockPtr, block.length, outPtr);
+        if (status !== 1) throw new Error(`Room bootstrap commitment failed (${status}).`);
+        return copy(outPtr, 32);
+      } finally {
+        wipe(callPtr, 16); wipe(blockPtr, block.length); wipe(outPtr, 32);
+        release(callPtr, 16); release(blockPtr, block.length); release(outPtr, 32);
+      }
+    },
+    /** Build a canonical room-candidate control body (version/phase + sorted roster/routes). */
+    async encodeRoomCandidate({ predecessorEpoch, predecessorCommitment: predecessorValue, targetEpoch, roster, routes }) {
+      await ready; requireRoomCore();
+      if (!Number.isSafeInteger(predecessorEpoch) || predecessorEpoch < 1
+        || !Number.isSafeInteger(targetEpoch) || targetEpoch <= predecessorEpoch)
+        throw new RangeError('Room candidate epochs are invalid.');
+      const predecessorCommitment = bytes(predecessorValue, 'predecessor commitment', 32);
+      const rosterBlock = encodeRoomRosterBlock(roster), routeBlock = encodeRoomRouteBlock(routes);
+      const values = [predecessorCommitment, rosterBlock, routeBlock];
+      const pointers = values.map(value => alloc(value.length));
+      const capacity = 8192, outPtr = alloc(capacity);
+      try {
+        values.forEach((value, index) => write(pointers[index], value));
+        const n = exports.serein_core_call_room_candidate_encode(BigInt(predecessorEpoch), pointers[0],
+          BigInt(targetEpoch), pointers[1], rosterBlock.length, pointers[2], routeBlock.length, outPtr, capacity);
+        if (n <= 0) throw new Error(`Room candidate encoding failed (${n}).`);
+        return copy(outPtr, n);
+      } finally {
+        values.forEach((value, index) => { wipe(pointers[index], value.length); release(pointers[index], value.length); });
+        wipe(outPtr, capacity); release(outPtr, capacity);
+      }
+    },
+    async encodeRoomKeyEnvelope({ targetEpoch, commitment: commitmentValue, senderDeviceId, sealedEnvelope }) {
+      await ready; requireRoomCore();
+      if (!Number.isSafeInteger(targetEpoch) || targetEpoch < 1) throw new RangeError('Room target epoch is invalid.');
+      const commitment = bytes(commitmentValue, 'room commitment', 32);
+      const sender = bytes(senderDeviceId, 'sender device ID', 16);
+      const envelope = bytes(sealedEnvelope, 'sealed sender-key envelope', 177);
+      const capacity = 256, outPtr = alloc(capacity);
+      const commitPtr = alloc(32), senderPtr = alloc(16), envPtr = alloc(177);
+      try {
+        write(commitPtr, commitment); write(senderPtr, sender); write(envPtr, envelope);
+        const written = exports.serein_core_call_room_key_envelope_encode(BigInt(targetEpoch),
+          commitPtr, senderPtr, envPtr, outPtr, capacity);
+        if (written <= 0) throw new Error(`Room key-envelope encoding failed (${written}).`);
+        return copy(outPtr, written);
+      } finally {
+        wipe(commitPtr, 32); wipe(senderPtr, 16); wipe(envPtr, 177); wipe(outPtr, capacity);
+        release(commitPtr, 32); release(senderPtr, 16); release(envPtr, 177); release(outPtr, capacity);
+      }
+    },
+    async encodeRoomReady({ targetEpoch, commitment: commitmentValue, signatureFixed }) {
+      await ready; requireRoomCore();
+      if (!Number.isSafeInteger(targetEpoch) || targetEpoch < 1) throw new RangeError('Room target epoch is invalid.');
+      const commitment = bytes(commitmentValue, 'room commitment', 32);
+      const signature = bytes(signatureFixed, 'fixed room readiness signature', 64);
+      const commitPtr = alloc(32), sigPtr = alloc(64), outPtr = alloc(256);
+      try {
+        write(commitPtr, commitment); write(sigPtr, signature);
+        const written = exports.serein_core_call_room_ready_encode(BigInt(targetEpoch), commitPtr, sigPtr, outPtr, 256);
+        if (written <= 0) throw new Error(`Room readiness encoding failed (${written}).`);
+        return copy(outPtr, written);
+      } finally {
+        wipe(commitPtr, 32); wipe(sigPtr, 64); wipe(outPtr, 256);
+        release(commitPtr, 32); release(sigPtr, 64); release(outPtr, 256);
+      }
+    },
+    async encodeRoomCommit({ predecessorEpoch, predecessorCommitment: predecessorValue, targetEpoch, targetCommitment: targetValue }) {
+      await ready; requireRoomCore();
+      if (!Number.isSafeInteger(predecessorEpoch) || predecessorEpoch < 1
+        || !Number.isSafeInteger(targetEpoch) || targetEpoch <= predecessorEpoch)
+        throw new RangeError('Room commit epochs are invalid.');
+      const predecessor = bytes(predecessorValue, 'predecessor commitment', 32);
+      const target = bytes(targetValue, 'target commitment', 32);
+      const predecessorPtr = alloc(32), targetPtr = alloc(32), outPtr = alloc(128);
+      try {
+        write(predecessorPtr, predecessor); write(targetPtr, target);
+        const written = exports.serein_core_call_room_commit_encode(BigInt(predecessorEpoch), predecessorPtr,
+          BigInt(targetEpoch), targetPtr, outPtr, 128);
+        if (written <= 0) throw new Error(`Room commit encoding failed (${written}).`);
+        return copy(outPtr, written);
+      } finally {
+        wipe(predecessorPtr, 32); wipe(targetPtr, 32); wipe(outPtr, 128);
+        release(predecessorPtr, 32); release(targetPtr, 32); release(outPtr, 128);
+      }
+    },
+    async roomControlPhase(bodyValue) {
+      await ready; requireRoomCore();
+      const body = bytes(bodyValue, 'room-control body');
+      if (!body.length || body.length > 8192) throw new RangeError('Room-control body exceeds bounds.');
+      const bodyPtr = alloc(body.length);
+      try {
+        write(bodyPtr, body);
+        return exports.serein_core_call_room_control_phase(bodyPtr, body.length);
+      } finally { wipe(bodyPtr, body.length); release(bodyPtr, body.length); }
+    },
+    async decodeRoomCandidate(bodyValue) {
+      await ready; requireRoomCore();
+      const body = bytes(bodyValue, 'room-candidate body');
+      if (!body.length || body.length > 8192) throw new RangeError('Room candidate body exceeds bounds.');
+      const bodyPtr = alloc(body.length);
+      const targetEpochPtr = alloc(8), predecessorEpochPtr = alloc(8), predecessorCommitmentPtr = alloc(32);
+      const rosterCountPtr = alloc(1), routeCountPtr = alloc(1);
+      try {
+        write(bodyPtr, body);
+        const status = exports.serein_core_call_room_candidate_inspect(bodyPtr, body.length,
+          targetEpochPtr, predecessorEpochPtr, predecessorCommitmentPtr, rosterCountPtr, routeCountPtr);
+        if (status !== 1) throw new Error(`Room candidate body is invalid (${status}).`);
+        const targetEpoch = new DataView(exports.memory.buffer, targetEpochPtr, 8).getBigUint64(0, true);
+        const predecessorEpoch = new DataView(exports.memory.buffer, predecessorEpochPtr, 8).getBigUint64(0, true);
+        const predecessorCommitment = copy(predecessorCommitmentPtr, 32);
+        const rosterCount = new Uint8Array(exports.memory.buffer, rosterCountPtr, 1)[0];
+        const routeCount = new Uint8Array(exports.memory.buffer, routeCountPtr, 1)[0];
+        const roster = [], routes = [];
+        const accountPtr = alloc(16), devicePtr = alloc(16), fingerprintPtr = alloc(32);
+        try {
+          for (let index = 0; index < rosterCount; index += 1) {
+            if (exports.serein_core_call_room_candidate_roster_copy(bodyPtr, body.length, index,
+              accountPtr, devicePtr, fingerprintPtr) !== 1) throw new Error('Room roster entry could not be read.');
+            roster.push(Object.freeze({ accountId: copy(accountPtr, 16), deviceId: copy(devicePtr, 16),
+              signingFingerprint: copy(fingerprintPtr, 32) }));
+          }
+        } finally { release(accountPtr, 16); release(devicePtr, 16); release(fingerprintPtr, 32); }
+        const senderPtr = alloc(16), kindPtr = alloc(1), profilePtr = alloc(2), recipientsCountPtr = alloc(1);
+        const recipientPtr = alloc(16);
+        try {
+          for (let routeIndex = 0; routeIndex < routeCount; routeIndex += 1) {
+            if (exports.serein_core_call_room_candidate_route_meta(bodyPtr, body.length, routeIndex,
+              senderPtr, kindPtr, profilePtr, recipientsCountPtr) !== 1) throw new Error('Room route metadata could not be read.');
+            const kind = new Uint8Array(exports.memory.buffer, kindPtr, 1)[0];
+            const profile = new DataView(exports.memory.buffer, profilePtr, 2).getUint16(0, true);
+            const recipientCount = new Uint8Array(exports.memory.buffer, recipientsCountPtr, 1)[0];
+            const recipients = [];
+            for (let recipientIndex = 0; recipientIndex < recipientCount; recipientIndex += 1) {
+              if (exports.serein_core_call_room_candidate_route_recipient_copy(bodyPtr, body.length,
+                routeIndex, recipientIndex, recipientPtr) !== 1) throw new Error('Room route recipient could not be read.');
+              recipients.push(copy(recipientPtr, 16));
+            }
+            routes.push(Object.freeze({ senderDeviceId: copy(senderPtr, 16), mediaKind: kind,
+              codecProfile: profile, recipients }));
+          }
+        } finally { release(senderPtr, 16); release(kindPtr, 1); release(profilePtr, 2); release(recipientsCountPtr, 1); release(recipientPtr, 16); }
+        return Object.freeze({ targetEpoch, predecessorEpoch, predecessorCommitment,
+          roster, routes });
+      } finally {
+        wipe(bodyPtr, body.length); release(bodyPtr, body.length);
+        release(targetEpochPtr, 8); release(predecessorEpochPtr, 8); release(predecessorCommitmentPtr, 32);
+        release(rosterCountPtr, 1); release(routeCountPtr, 1);
+      }
+    },
+    async decodeRoomKeyEnvelope(bodyValue) {
+      await ready; requireRoomCore();
+      const body = bytes(bodyValue, 'room key-envelope body');
+      if (!body.length || body.length > 8192) throw new RangeError('Room key-envelope body exceeds bounds.');
+      const bodyPtr = alloc(body.length), epochPtr = alloc(8), commitPtr = alloc(32), senderPtr = alloc(16);
+      try {
+        write(bodyPtr, body);
+        const status = exports.serein_core_call_room_key_envelope_inspect(bodyPtr, body.length,
+          epochPtr, commitPtr, senderPtr);
+        if (status !== 1) throw new Error(`Room key-envelope body is invalid (${status}).`);
+        return Object.freeze({
+          targetEpoch: new DataView(exports.memory.buffer, epochPtr, 8).getBigUint64(0, true),
+          commitment: copy(commitPtr, 32), senderDeviceId: copy(senderPtr, 16),
+        });
+      } finally {
+        wipe(bodyPtr, body.length); wipe(epochPtr, 8); wipe(commitPtr, 32); wipe(senderPtr, 16);
+        release(bodyPtr, body.length); release(epochPtr, 8); release(commitPtr, 32); release(senderPtr, 16);
+      }
+    },
+    async decodeRoomReady(bodyValue) {
+      await ready; requireRoomCore();
+      const body = bytes(bodyValue, 'room ready body');
+      if (!body.length || body.length > 8192) throw new RangeError('Room ready body exceeds bounds.');
+      const bodyPtr = alloc(body.length), epochPtr = alloc(8), commitPtr = alloc(32), sigPtr = alloc(64);
+      try {
+        write(bodyPtr, body);
+        const status = exports.serein_core_call_room_ready_inspect(bodyPtr, body.length,
+          epochPtr, commitPtr, sigPtr);
+        if (status !== 1) throw new Error(`Room ready body is invalid (${status}).`);
+        return Object.freeze({
+          targetEpoch: new DataView(exports.memory.buffer, epochPtr, 8).getBigUint64(0, true),
+          commitment: copy(commitPtr, 32), signatureFixed: copy(sigPtr, 64),
+        });
+      } finally {
+        wipe(bodyPtr, body.length); wipe(epochPtr, 8); wipe(commitPtr, 32); wipe(sigPtr, 64);
+        release(bodyPtr, body.length); release(epochPtr, 8); release(commitPtr, 32); release(sigPtr, 64);
+      }
+    },
+    async decodeRoomCommit(bodyValue) {
+      await ready; requireRoomCore();
+      const body = bytes(bodyValue, 'room commit body');
+      if (!body.length || body.length > 8192) throw new RangeError('Room commit body exceeds bounds.');
+      const bodyPtr = alloc(body.length), predEpochPtr = alloc(8), predCommitPtr = alloc(32);
+      const targetEpochPtr = alloc(8), targetCommitPtr = alloc(32);
+      try {
+        write(bodyPtr, body);
+        const status = exports.serein_core_call_room_commit_inspect(bodyPtr, body.length,
+          predEpochPtr, predCommitPtr, targetEpochPtr, targetCommitPtr);
+        if (status !== 1) throw new Error(`Room commit body is invalid (${status}).`);
+        return Object.freeze({
+          predecessorEpoch: new DataView(exports.memory.buffer, predEpochPtr, 8).getBigUint64(0, true),
+          predecessorCommitment: copy(predCommitPtr, 32),
+          targetEpoch: new DataView(exports.memory.buffer, targetEpochPtr, 8).getBigUint64(0, true),
+          targetCommitment: copy(targetCommitPtr, 32),
+        });
+      } finally {
+        wipe(bodyPtr, body.length); wipe(predEpochPtr, 8); wipe(predCommitPtr, 32);
+        wipe(targetEpochPtr, 8); wipe(targetCommitPtr, 32);
+        release(bodyPtr, body.length); release(predEpochPtr, 8); release(predCommitPtr, 32);
+        release(targetEpochPtr, 8); release(targetCommitPtr, 32);
+      }
+    },
+    /** Convert a platform DER P-256 signature to fixed 64-byte r||s for room readiness. */
+    async roomP256FixedSignature(signatureDerValue) {
+      await ready; requireRoomCore();
+      const der = bytes(signatureDerValue, 'P-256 DER signature');
+      if (der.length < 8 || der.length > 72) throw new RangeError('P-256 DER signature length is invalid.');
+      const derPtr = alloc(der.length), outPtr = alloc(64);
+      try {
+        write(derPtr, der);
+        const status = exports.serein_core_call_room_p256_fixed_signature(derPtr, der.length, outPtr);
+        if (status !== 1) throw new Error(`P-256 fixed signature conversion failed (${status}).`);
+        return copy(outPtr, 64);
+      } finally {
+        wipe(derPtr, der.length); wipe(outPtr, 64);
+        release(derPtr, der.length); release(outPtr, 64);
+      }
+    },
+    /** Frame one signed sender-key room frame into SRGM relay objects. */
+    frameRoomEncodedObjects(signedFrameValue, { firstObjectId, mediaKind, codecProfile, callId: callValue, epoch, senderDeviceId: senderValue }) {
+      requireRoomCore();
+      const signed = bytes(signedFrameValue, 'signed room frame');
+      const callId = bytes(callValue, 'call ID', 16);
+      const sender = bytes(senderValue, 'sender device ID', 16);
+      const firstId = BigInt(firstObjectId);
+      const membershipEpoch = BigInt(epoch);
+      const maxRecords = Math.max(2048, signed.length + Math.ceil(signed.length / 500) * 200);
+      const framePtr = alloc(signed.length), recordsPtr = alloc(maxRecords);
+      let recordsLen = 0;
+      try {
+        write(framePtr, signed);
+        recordsLen = exports.serein_core_call_room_packetize(framePtr, signed.length, firstId, recordsPtr, maxRecords);
+        if (recordsLen <= 0) throw roomError('packetize', recordsLen);
+        const maxOut = recordsLen + Math.ceil(recordsLen / 500) * 64 + 64;
+        const callPtr = alloc(16), senderPtr = alloc(16), outPtr = alloc(maxOut);
+        try {
+          write(callPtr, callId); write(senderPtr, sender);
+          const outLen = exports.serein_core_call_room_media_objects_encode(
+            recordsPtr, recordsLen, mediaKind, codecProfile, callPtr, membershipEpoch, senderPtr, outPtr, maxOut);
+          if (outLen <= 0) throw roomError('objects_encode', outLen);
+          const encoded = copy(outPtr, outLen);
+          const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+          const objects = [];
+          for (let at = 0; at < encoded.length;) {
+            const objectId = view.getBigUint64(at, false);
+            const len = view.getUint16(at + 8, false);
+            objects.push({ objectId, payload: encoded.slice(at + 10, at + 10 + len) });
+            at += 10 + len;
+          }
+          return objects;
+        } finally {
+          wipe(callPtr, 16); wipe(senderPtr, 16); wipe(outPtr, maxOut);
+          release(callPtr, 16); release(senderPtr, 16); release(outPtr, maxOut);
+        }
+      } finally {
+        wipe(framePtr, signed.length); wipe(recordsPtr, maxRecords);
+        release(framePtr, signed.length); release(recordsPtr, maxRecords);
+      }
+    },
+    /** Validate and extract an inbound SRGM room object against its authorized track. */
+    decodeRoomMediaObject(objectValue) {
+      requireRoomCore();
+      const object = bytes(objectValue, 'room media object');
+      if (object.length <= 48 || object.length > 948) throw new RangeError('Room media object exceeds protocol bounds.');
+      if (object[0] !== 0x53 || object[1] !== 0x52 || object[2] !== 0x47 || object[3] !== 0x4d || object[4] !== 1)
+        throw new Error('Room media object header magic or version is invalid.');
+      const view = new DataView(object.buffer, object.byteOffset, object.byteLength);
+      const mediaKind = object[5];
+      const callId = object.slice(6, 22);
+      const membershipEpoch = view.getBigUint64(22, false);
+      const senderDeviceId = object.slice(30, 46);
+      const codecProfile = view.getUint16(46, false);
+      const objectPtr = alloc(object.length), callPtr = alloc(16), senderPtr = alloc(16), outPtr = alloc(900);
+      try {
+        write(objectPtr, object); write(callPtr, callId); write(senderPtr, senderDeviceId);
+        const n = exports.serein_core_call_room_media_object_extract(
+          objectPtr, object.length, mediaKind, codecProfile, callPtr, membershipEpoch, senderPtr, outPtr, 900);
+        if (n <= 0 || n > 900) throw roomError('object_extract', n);
+        return Object.freeze({ mediaKind, codecProfile, callId, membershipEpoch, senderDeviceId, fragment: copy(outPtr, n) });
+      } finally {
+        wipe(objectPtr, object.length); wipe(callPtr, 16); wipe(senderPtr, 16); wipe(outPtr, 900);
+        release(objectPtr, object.length); release(callPtr, 16); release(senderPtr, 16); release(outPtr, 900);
+      }
+    },
+    async createRoomPacketReassembler() {
+      await ready; requireRoomCore();
+      let handle = exports.serein_core_call_room_packet_reassembler_new() >>> 0;
+      if (!handle) throw new Error('Shared room packet reassembler could not be allocated.');
+      let open = true;
+      return Object.freeze({
+        push({ objectId, payload }) {
+          if (!open || !handle) throw new Error('Room packet reassembler is closed.');
+          const packet = bytes(payload, 'room packet fragment');
+          if (!packet.length || packet.length > 900) throw new RangeError('Room packet fragment exceeds bounds.');
+          const pktPtr = alloc(packet.length), capacity = 2 * 1024 * 1024;
+          const outPtr = alloc(capacity);
+          try {
+            write(pktPtr, packet);
+            const n = exports.serein_core_call_room_packet_reassembler_push(
+              handle, pktPtr, packet.length, BigInt(objectId), monotonicMilliseconds(), outPtr, capacity);
+            if (n === 0) return null;
+            if (n < 0) throw roomError('reassemble', n);
+            return copy(outPtr, n);
+          } finally {
+            wipe(pktPtr, packet.length); release(pktPtr, packet.length);
+            wipe(outPtr, capacity); release(outPtr, capacity);
+          }
+        },
+        close() {
+          if (open && handle) { exports.serein_core_call_room_packet_reassembler_free(handle); handle = 0; open = false; }
+        },
+      });
     },
     async callControlSigningBytes({ kind, callId: callValue, membershipEpoch, senderDeviceId: senderValue,
       recipientDeviceId: recipientValue, nonce: nonceValue, body: bodyValue }) {

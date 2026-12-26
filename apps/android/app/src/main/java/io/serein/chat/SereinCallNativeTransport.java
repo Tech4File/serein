@@ -51,9 +51,16 @@ final class SereinCallNativeTransport implements AutoCloseable {
             throw new IllegalStateException("Authenticated QUIC/MOQT call-track authorization was rejected.");
     }
 
+    synchronized void requestRoomTrack(int operation,java.util.UUID callId,long epoch,java.util.UUID trackDeviceId,int mediaKind,int codecProfile,long alias) {
+        requireOpen();
+        if(callId==null||trackDeviceId==null||epoch<1||operation<1||operation>2||(mediaKind!=1&&mediaKind!=2)||(codecProfile!=1&&codecProfile!=2)||alias<0
+                ||nativeSendRoomTrackRequest(handle,operation,uuidBytes(callId),epoch,uuidBytes(trackDeviceId),mediaKind,codecProfile,alias)!=0)
+            throw new IllegalStateException("Authenticated QUIC/MOQT room-track authorization was rejected.");
+    }
+
     synchronized void sendMediaObject(long alias,long epoch,long objectId,byte[] encryptedFragment) {
         requireOpen();
-        if(alias<1||epoch<1||objectId<0||encryptedFragment==null||encryptedFragment.length==0||encryptedFragment.length>946
+        if(alias<1||epoch<1||objectId<0||encryptedFragment==null||encryptedFragment.length==0||encryptedFragment.length>948
                 ||nativeSendMediaObject(handle,alias,epoch,objectId,encryptedFragment)!=0)
             throw new IllegalStateException("Encrypted media fragment was rejected by the authenticated QUIC/MOQT session.");
     }
@@ -82,6 +89,7 @@ final class SereinCallNativeTransport implements AutoCloseable {
     private static native String nativeLastError();
     private static native int nativeSendControl(long handle, byte[] signedWire);
     private static native int nativeSendTrackRequest(long handle,int operation,byte[] callId,long epoch,byte[] trackDeviceId,byte[] peerDeviceId,int mediaKind,long alias);
+    private static native int nativeSendRoomTrackRequest(long handle,int operation,byte[] callId,long epoch,byte[] trackDeviceId,int mediaKind,int codecProfile,long alias);
     private static native int nativeClearCallTracks(long handle,byte[] callId);
     private static native int nativeSendMediaObject(long handle,long alias,long groupId,long objectId,byte[] payload);
     private static native String nativePoll(long handle, long timeoutMs);

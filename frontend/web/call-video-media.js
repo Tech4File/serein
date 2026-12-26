@@ -419,8 +419,8 @@
           stats.opened += 1;
           const framed = clear.slice(CLEAR_HEADER_BYTES);
           try {
-            if (session) session.receive(framed);
-            else if (typeof onFrame === 'function') onFrame(framed);
+            if (session) session.receive(framed, Number(timestamp));
+            else if (typeof onFrame === 'function') onFrame(framed, Number(timestamp));
           } finally {
             framed.fill(0);
           }

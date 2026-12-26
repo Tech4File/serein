@@ -196,7 +196,9 @@ impl WebTransportCallBridge {
         webtransport_datagram::encode(self.session, &payload).map_err(BridgeError::Datagram)
     }
     pub fn send_control(&mut self, kind: u64, body: &[u8]) -> Result<Frame, BridgeError> {
-        if self.state != State::Authenticated {
+        if self.state != State::Authenticated
+            || kind == crate::quic_client::SEREIN_AUTHENTICATED_CONTROL_TYPE
+        {
             return Err(BridgeError::InvalidState);
         }
         self.carrier
@@ -444,6 +446,42 @@ mod tests {
             bridge.receive_peer_stream(id, offset, fin, &bytes),
             Err(BridgeError::InvalidState)
         ));
+        assert!(bridge.close().is_none());
+    }
+
+    #[test]
+    fn send_control_rejects_internal_authenticated_control_type() {
+        let mut client = WebTransportMoq::new(EndpointRole::Client, 0, true).unwrap();
+        client.bind_local_control(14).unwrap();
+        let mut bridge =
+            WebTransportCallBridge::new(vec![2; 8], "127.0.0.1:1".parse().unwrap(), 0, 15).unwrap();
+        let server_setup = bridge
+            .setup(&moqt::SetupMessage::new(vec![]).unwrap())
+            .unwrap();
+        let setup = moqt::SetupMessage::new(vec![
+            moqt::SetupOption::bytes(moqt::SETUP_OPTION_PATH, b"/serein/calls/v1".to_vec())
+                .unwrap(),
+            moqt::SetupOption::bytes(moqt::SETUP_OPTION_AUTHORIZATION_TOKEN, vec![b'B'; 43])
+                .unwrap(),
+        ])
+        .unwrap();
+        let _ = deliver_peer(&mut bridge, client.send_setup(&setup).unwrap()).unwrap();
+        let _ = deliver_client(&mut client, server_setup);
+        let _ = bridge
+            .apply_command(QuicServerCommand::Authenticate {
+                connection_id: vec![2; 8],
+                user_id: Uuid::new_v4(),
+                device_id: Uuid::new_v4(),
+            })
+            .unwrap();
+        assert!(matches!(
+            bridge.send_control(
+                crate::quic_client::SEREIN_AUTHENTICATED_CONTROL_TYPE,
+                b"forged-auth-ack",
+            ),
+            Err(BridgeError::InvalidState)
+        ));
+        assert!(bridge.send_control(0x3f02, b"ok").is_ok());
         assert!(bridge.close().is_none());
     }
 }

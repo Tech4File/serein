@@ -288,7 +288,7 @@
      * before a keyframe — counted, never decoded), or `'refused'` (a malformed or foreign
      * frame the shared core rejected).
      */
-    function receive(bytes) {
+    function receive(bytes, wireTimestampUs = null) {
       ensureOpen();
       stats.received += 1;
       let gated;
@@ -304,10 +304,13 @@
       if (!decoder) buildDecoder();
       if (typeof EncodedVideoChunkCtor !== 'function')
         throw new Error('EncodedVideoChunk is unavailable in this browser.');
+      const timestamp = Number.isSafeInteger(wireTimestampUs) && wireTimestampUs >= 0
+        ? wireTimestampUs
+        : Math.round(time() * 1000);
       try {
         decoder.decode(new EncodedVideoChunkCtor({
           type: gated.keyframe ? 'key' : 'delta',
-          timestamp: Math.round(time() * 1000),
+          timestamp,
           data: gated.payload,
         }));
       } catch {

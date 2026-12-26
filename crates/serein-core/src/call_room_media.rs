@@ -21,8 +21,9 @@ use aes_gcm::{
     Aes256Gcm, KeyInit,
 };
 use hkdf::Hkdf;
-use p256::ecdsa::SigningKey;
-use sha2::Sha256;
+use p256::ecdsa::{SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 use crate::call_media::{CallMediaError, ReplayWindow};
@@ -266,6 +267,135 @@ impl RoomMediaSender {
         )?;
         Ok(signed)
     }
+
+    /// Sealed but unsigned group frame plus the exact canonical signing bytes
+    /// the platform device key must sign (SHA-256 ECDSA, DER output). Used by
+    /// FFI bindings where raw signing keys never enter shared-core memory.
+    /// The sequence is consumed: a failed or abandoned signature permanently
+    /// retires that sequence value.
+    pub fn seal_for_external_signature(&mut self, plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), RoomMediaError> {
+        if plaintext.is_empty() || plaintext.len() > max_plaintext(self.context.media_kind) {
+            return Err(RoomMediaError::FrameTooLarge);
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence = sequence.checked_add(1).ok_or(RoomMediaError::SequenceExhausted)?;
+        let header = self.context.header(sequence, plaintext.len());
+        let layer1_aad = aad(LAYER1_AAD, &header);
+        let layer2_aad = aad(LAYER2_AAD, &header);
+        let inner = Zeroizing::new(
+            Aes256Gcm::new_from_slice(&self.layer1.key[..])
+                .map_err(|_| RoomMediaError::InvalidContext)?
+                .encrypt(
+                    &nonce(&self.layer1, sequence).into(),
+                    Payload { msg: plaintext, aad: &layer1_aad },
+                )
+                .map_err(|_| RoomMediaError::AuthenticationFailed)?,
+        );
+        let outer = Aes256Gcm::new_from_slice(&self.layer2.key[..])
+            .map_err(|_| RoomMediaError::InvalidContext)?
+            .encrypt(
+                &nonce(&self.layer2, sequence).into(),
+                Payload { msg: &inner[..], aad: &layer2_aad },
+            )
+            .map_err(|_| RoomMediaError::AuthenticationFailed)?;
+        let mut frame = Vec::with_capacity(ROOM_FRAME_HEADER_BYTES + outer.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&outer);
+        let signing_bytes = crate::call_room_keys::group_frame_signing_bytes(
+            &self.context.call_id,
+            self.context.membership_epoch,
+            &self.context.roster_digest,
+            &self.context.sender_device_id,
+            self.context.media_kind,
+            self.context.codec_profile,
+            sequence,
+            &frame,
+        )?;
+        Ok((frame, signing_bytes))
+    }
+}
+
+/// Prefix one sealed room frame with the platform-produced DER P-256 device
+/// signature over the exact signing bytes from `seal_for_external_signature`.
+pub fn attach_room_frame_signature(frame: &[u8], signature_der: &[u8]) -> Result<Vec<u8>, RoomMediaError> {
+    use crate::call_room_keys::{ROOM_FRAME_PREFIX_BYTES, ROOM_FRAME_VERSION, ROOM_SIGNATURE_MAX_BYTES, ROOM_SIGNATURE_MIN_BYTES};
+    if frame.len() <= ROOM_FRAME_HEADER_BYTES + 2 * ROOM_FRAME_TAG_BYTES
+        || frame.len() > crate::call_room_keys::ROOM_MAX_SIGNED_BYTES
+        || frame[0] != ROOM_FRAME_HEADER_VERSION
+    {
+        return Err(RoomMediaError::InvalidFrame);
+    }
+    if signature_der.len() < ROOM_SIGNATURE_MIN_BYTES || signature_der.len() > ROOM_SIGNATURE_MAX_BYTES {
+        return Err(RoomMediaError::InvalidSignature);
+    }
+    // DER structure sanity: outer SEQUENCE, two INTEGER parts. The receiver's
+    // signature verification remains authoritative; this only rejects noise.
+    if signature_der[0] != 0x30 || usize::from(signature_der[1]) != signature_der.len() - 2 {
+        return Err(RoomMediaError::InvalidSignature);
+    }
+    let mut out = Vec::with_capacity(ROOM_FRAME_PREFIX_BYTES + signature_der.len() + frame.len());
+    out.push(ROOM_FRAME_VERSION);
+    out.push(signature_der.len() as u8);
+    out.extend_from_slice(signature_der);
+    out.extend_from_slice(frame);
+    Ok(out)
+}
+
+/// Attach a platform-produced DER P-256 signature after verifying it against
+/// the pinned local device signing key. This catches a wrong key or corrupted
+/// signing bytes before the frame is ever published.
+pub fn attach_room_frame_signature_verified(
+    frame: &[u8],
+    signature_der: &[u8],
+    sender_signing_public_sec1: &[u8],
+) -> Result<Vec<u8>, RoomMediaError> {
+    use crate::call_room_keys::{
+        group_frame_signing_bytes, ROOM_FRAME_PREFIX_BYTES, ROOM_FRAME_VERSION,
+        ROOM_SIGNATURE_MAX_BYTES, ROOM_SIGNATURE_MIN_BYTES,
+    };
+    use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+    if frame.len() <= ROOM_FRAME_HEADER_BYTES + 2 * ROOM_FRAME_TAG_BYTES
+        || frame.len() > crate::call_room_keys::ROOM_MAX_SIGNED_BYTES
+        || frame[0] != ROOM_FRAME_HEADER_VERSION
+        || !matches!(frame[1], 1 | 2)
+        || sender_signing_public_sec1.len() != 65
+        || sender_signing_public_sec1[0] != 4
+    {
+        return Err(RoomMediaError::InvalidFrame);
+    }
+    if signature_der.len() < ROOM_SIGNATURE_MIN_BYTES
+        || signature_der.len() > ROOM_SIGNATURE_MAX_BYTES
+    {
+        return Err(RoomMediaError::InvalidSignature);
+    }
+    let profile = u16::from_be_bytes([frame[2], frame[3]]);
+    if !matches!(profile, 1 | 2) {
+        return Err(RoomMediaError::InvalidFrame);
+    }
+    let call_id: [u8; 16] = frame[4..20].try_into().map_err(|_| RoomMediaError::InvalidFrame)?;
+    let epoch = u64::from_be_bytes(frame[20..28].try_into().map_err(|_| RoomMediaError::InvalidFrame)?);
+    let roster_digest: [u8; 32] = frame[28..60].try_into().map_err(|_| RoomMediaError::InvalidFrame)?;
+    let sender_device: [u8; 16] = frame[60..76].try_into().map_err(|_| RoomMediaError::InvalidFrame)?;
+    let sequence = u64::from_be_bytes(frame[76..84].try_into().map_err(|_| RoomMediaError::InvalidFrame)?);
+    let plaintext_len = u32::from_be_bytes(frame[84..88].try_into().map_err(|_| RoomMediaError::InvalidFrame)?) as usize;
+    if frame.len() != ROOM_FRAME_HEADER_BYTES + plaintext_len + 2 * ROOM_FRAME_TAG_BYTES {
+        return Err(RoomMediaError::InvalidFrame);
+    }
+    let signing_bytes = group_frame_signing_bytes(
+        &call_id, epoch, &roster_digest, &sender_device, frame[1], profile, sequence, frame,
+    )?;
+    let verifying = VerifyingKey::from_sec1_bytes(sender_signing_public_sec1)
+        .map_err(|_| RoomMediaError::InvalidSignature)?;
+    let signature = Signature::from_der(signature_der)
+        .map_err(|_| RoomMediaError::InvalidSignature)?;
+    verifying.verify(&signing_bytes, &signature)
+        .map_err(|_| RoomMediaError::InvalidSignature)?;
+    let mut out = Vec::with_capacity(ROOM_FRAME_PREFIX_BYTES + signature_der.len() + frame.len());
+    out.push(ROOM_FRAME_VERSION);
+    out.push(signature_der.len() as u8);
+    out.extend_from_slice(signature_der);
+    out.extend_from_slice(frame);
+    Ok(out)
 }
 
 /// Receiving side for one remote sender in one room epoch.
@@ -488,6 +618,267 @@ impl RoomEpochWindow {
     }
 }
 
+/// Exact account/device identity resolved through the endpoint's pin policy.
+/// Never populate this from a server-provided key without checking that pin.
+#[derive(Clone, Copy)]
+pub struct PinnedRoomMember {
+    pub member: crate::call_room_candidate::RoomMember,
+    pub signing_key: [u8; 65],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoomRuntimeError {
+    InvalidCandidate,
+    WrongPair,
+    DuplicateKey,
+    NotReady,
+    InvalidProof,
+    TrackNotAuthorized,
+    Media(RoomMediaError),
+}
+
+impl From<RoomMediaError> for RoomRuntimeError {
+    fn from(error: RoomMediaError) -> Self { Self::Media(error) }
+}
+
+type TrackId = ([u8; 16], u8, u16);
+
+struct StagedRoomMedia {
+    tip: crate::call_room_candidate::RoomEpochTip,
+    roster: Vec<PinnedRoomMember>,
+    routes: Vec<crate::call_room_candidate::RoomTrackRoute>,
+    local_keys: RoomSenderKeys,
+    sent_to: BTreeSet<[u8; 16]>,
+    remote_keys: BTreeMap<[u8; 16], RoomSenderKeys>,
+}
+
+struct ActiveRoomMedia {
+    signing_keys: BTreeMap<[u8; 16], [u8; 65]>,
+    senders: BTreeMap<TrackId, RoomMediaSender>,
+    receivers: BTreeMap<TrackId, RoomMediaReceiver>,
+}
+
+/// Endpoint-owned room media state. Membership authorization, stage expiry and
+/// the hub commit barrier are caller responsibilities. This state never treats
+/// the hub's roster or a key envelope by itself as authorization to cut over.
+/// The bootstrap tip must already be authenticated out of band by the caller.
+/// Keep this handle through transport recovery so sequences are not reset.
+pub struct RoomMediaRuntime {
+    window: RoomEpochWindow,
+    local: [u8; 16],
+    last_staged_epoch: u64,
+    staged: Option<StagedRoomMedia>,
+    active: Option<ActiveRoomMedia>,
+}
+
+impl RoomMediaRuntime {
+    pub fn new(
+        call: [u8; 16],
+        local: [u8; 16],
+        tip: crate::call_room_candidate::RoomEpochTip,
+    ) -> Result<Self, RoomRuntimeError> {
+        if local == [0; 16] { return Err(RoomRuntimeError::InvalidCandidate); }
+        let window = RoomEpochWindow::new(call, tip.epoch, tip.commitment)
+            .map_err(|_| RoomRuntimeError::InvalidCandidate)?;
+        Ok(Self { window, local, last_staged_epoch: tip.epoch, staged: None, active: None })
+    }
+
+    pub fn tip(&self) -> crate::call_room_candidate::RoomEpochTip {
+        crate::call_room_candidate::RoomEpochTip {
+            epoch: self.window.epoch(), commitment: *self.window.roster_digest(),
+        }
+    }
+
+    /// Start at most one stage. `roster` must be the already authorized successor
+    /// roster. Abandoning a stage does not make its number reusable.
+    pub fn stage(
+        &mut self,
+        predecessor: crate::call_room_candidate::RoomEpochTip,
+        epoch: u64,
+        roster: Vec<PinnedRoomMember>,
+        routes: Vec<crate::call_room_candidate::RoomTrackRoute>,
+        local_keys: RoomSenderKeys,
+    ) -> Result<crate::call_room_candidate::RoomEpochTip, RoomRuntimeError> {
+        use crate::call_room_candidate::room_candidate_commitment;
+        let invalid = RoomRuntimeError::InvalidCandidate;
+        if self.staged.is_some() || epoch <= self.last_staged_epoch
+            || !(2..=crate::call_room_keys::ROOM_MAX_DEVICES).contains(&roster.len())
+            || !roster.iter().any(|p| p.member.device == self.local)
+            || roster.iter().any(|p| {
+                let fingerprint: [u8; 32] = Sha256::digest(p.signing_key).into();
+                p.signing_key[0] != 4 || p.member.signing_fingerprint != fingerprint
+                    || VerifyingKey::from_sec1_bytes(&p.signing_key).is_err()
+            })
+        { return Err(invalid); }
+        let members: Vec<_> = roster.iter().map(|p| p.member).collect();
+        let commitment = room_candidate_commitment(*self.window.call_id(), self.tip(), predecessor, epoch, &members, &routes)
+            .map_err(|_| invalid)?;
+        // Exactly one audio profile per directed pair; at most one video profile
+        // per directed pair. Profile/capability selection belongs to the caller.
+        for sender in &members {
+            for receiver in members.iter().filter(|m| m.device != sender.device) {
+                let count = |kind| routes.iter().filter(|route| route.kind == kind
+                    && route.sender == sender.device && route.recipients.contains(&receiver.device)).count();
+                if count(1) != 1 || count(2) > 1 { return Err(invalid); }
+            }
+        }
+        let tip = crate::call_room_candidate::RoomEpochTip { epoch, commitment };
+        self.last_staged_epoch = epoch;
+        self.staged = Some(StagedRoomMedia { tip, roster, routes, local_keys, sent_to: BTreeSet::new(), remote_keys: BTreeMap::new() });
+        Ok(tip)
+    }
+
+    fn stage_pair(&mut self, peer: [u8; 16], pair: &crate::call_handshake::EstablishedCallHandshake)
+        -> Result<&mut StagedRoomMedia, RoomRuntimeError>
+    {
+        let stage = self.staged.as_mut().ok_or(RoomRuntimeError::NotReady)?;
+        let member = |device| stage.roster.iter().find(|p| p.member.device == device).map(|p| &p.member);
+        let (Some(local), Some(remote)) = (member(self.local), member(peer)) else { return Err(RoomRuntimeError::WrongPair); };
+        if peer == self.local || !pair.matches_room_pair(self.window.call_id(), stage.tip.epoch, &stage.tip.commitment, local, remote) {
+            return Err(RoomRuntimeError::WrongPair);
+        }
+        Ok(stage)
+    }
+
+    /// Caller must send the returned envelope in a signed, exact-route control.
+    /// Retain the resulting wire message for retransmission instead of sealing again.
+    pub fn wrap_for(&mut self, peer: [u8; 16], pair: &crate::call_handshake::EstablishedCallHandshake,
+        nonce1: [u8; 12], nonce2: [u8; 12]) -> Result<Vec<u8>, RoomRuntimeError>
+    {
+        let stage = self.stage_pair(peer, pair)?;
+        if stage.sent_to.contains(&peer) { return Err(RoomRuntimeError::DuplicateKey); }
+        let wire = pair.seal_room_sender_keys(&stage.local_keys, stage.tip.epoch, &stage.tip.commitment, nonce1, nonce2)
+            .map_err(|_| RoomRuntimeError::WrongPair)?;
+        stage.sent_to.insert(peer);
+        Ok(wire)
+    }
+
+    /// Accept only after checking the enclosing signed control and replay fence.
+    pub fn install_from(&mut self, peer: [u8; 16], pair: &crate::call_handshake::EstablishedCallHandshake,
+        envelope: &[u8]) -> Result<(), RoomRuntimeError>
+    {
+        let stage = self.stage_pair(peer, pair)?;
+        if stage.remote_keys.contains_key(&peer) { return Err(RoomRuntimeError::DuplicateKey); }
+        let keys = pair.open_room_sender_keys(envelope, stage.tip.epoch, &stage.tip.commitment)
+            .map_err(|_| RoomRuntimeError::WrongPair)?;
+        stage.remote_keys.insert(peer, keys);
+        Ok(())
+    }
+
+    /// This attests to key installation, not decoded media or Connected.
+    pub fn ready_signing_bytes(&self) -> Result<Vec<u8>, RoomRuntimeError> {
+        let stage = self.ready_stage()?;
+        Ok(crate::call_room_candidate::room_ready_signing_bytes(&stage.tip.commitment, &self.local))
+    }
+
+    fn ready_stage(&self) -> Result<&StagedRoomMedia, RoomRuntimeError> {
+        self.staged.as_ref().filter(|stage| stage.remote_keys.len() + 1 == stage.roster.len()
+            && stage.sent_to.len() + 1 == stage.roster.len()).ok_or(RoomRuntimeError::NotReady)
+    }
+
+    pub fn abort(&mut self, tip: crate::call_room_candidate::RoomEpochTip) -> bool {
+        if !self.staged.as_ref().is_some_and(|stage| stage.tip == tip) { return false; }
+        self.staged = None;
+        true
+    }
+
+    /// Install only on an authorized commit for this exact stage and a full set
+    /// of signatures. Supplied signatures are paired with locally pinned keys.
+    pub fn commit(
+        &mut self,
+        tip: crate::call_room_candidate::RoomEpochTip,
+        signatures: &[([u8; 16], [u8; 64])],
+    ) -> Result<(), RoomRuntimeError> {
+        use crate::call_room_candidate::{verify_room_ready_proofs, RoomReadyProof};
+        let stage = self.ready_stage()?;
+        if tip != stage.tip || signatures.len() != stage.roster.len() { return Err(RoomRuntimeError::InvalidProof); }
+        let proofs = signatures.iter().map(|(device, signature)| {
+            let pinned = stage.roster.iter().find(|p| &p.member.device == device).ok_or(RoomRuntimeError::InvalidProof)?;
+            Ok(RoomReadyProof { device: *device, pinned_signing_key: &pinned.signing_key, signature })
+        }).collect::<Result<Vec<_>, RoomRuntimeError>>()?;
+        let members: Vec<_> = stage.roster.iter().map(|p| p.member).collect();
+        let prior = self.tip();
+        let call = *self.window.call_id();
+        let verified = verify_room_ready_proofs(call, prior, prior, tip.epoch, &members, &stage.routes, &proofs)
+            .map_err(|_| RoomRuntimeError::InvalidProof)?;
+        if verified != tip.commitment { return Err(RoomRuntimeError::InvalidProof); }
+        // Consume the stage once. Failed construction cannot reset a sender's
+        // one-shot track claims. The previous active epoch remains intact.
+        let stage = self.staged.take().ok_or(RoomRuntimeError::NotReady)?;
+        let mut next = ActiveRoomMedia { signing_keys: BTreeMap::new(), senders: BTreeMap::new(), receivers: BTreeMap::new() };
+        for p in &stage.roster { next.signing_keys.insert(p.member.device, p.signing_key); }
+        for route in &stage.routes {
+            let key = (route.sender, route.kind, route.profile);
+            let context = RoomMediaContext { call_id: call, membership_epoch: tip.epoch, roster_digest: tip.commitment,
+                sender_device_id: route.sender, media_kind: route.kind, codec_profile: route.profile };
+            if route.sender == self.local {
+                next.senders.insert(key, RoomMediaSender::new(&stage.local_keys, context)?);
+            } else if route.recipients.contains(&self.local) {
+                let keys = stage.remote_keys.get(&route.sender).ok_or(RoomRuntimeError::NotReady)?;
+                next.receivers.insert(key, RoomMediaReceiver::new(keys, context)?);
+            }
+        }
+        self.window.commit(prior.epoch, &prior.commitment, tip.epoch, tip.commitment)
+            .map_err(|_| RoomRuntimeError::InvalidCandidate)?;
+        self.active = Some(next);
+        Ok(())
+    }
+
+    pub fn seal(&mut self, kind: u8, profile: u16, frame: &[u8], signer: &SigningKey) -> Result<Vec<u8>, RoomRuntimeError> {
+        let active = self.active.as_mut().ok_or(RoomRuntimeError::NotReady)?;
+        if active.signing_keys.get(&self.local).map(|key| key.as_slice()) != Some(signer.verifying_key().to_encoded_point(false).as_bytes()) {
+            return Err(RoomRuntimeError::TrackNotAuthorized);
+        }
+        Ok(active.senders.get_mut(&(self.local, kind, profile)).ok_or(RoomRuntimeError::TrackNotAuthorized)?.seal(frame, signer)?)
+    }
+
+    /// Seal for a platform-held device signing key. Returns `(sealed_frame,
+    /// signing_bytes)`. The caller signs `signing_bytes` with the pinned local
+    /// device key and passes the DER signature to [`self::attach_signed_frame`].
+    /// Only the local device's authorized sender track may be used.
+    pub fn seal_for_external_signature(&mut self, kind: u8, profile: u16, frame: &[u8]) -> Result<(Vec<u8>, Vec<u8>), RoomRuntimeError> {
+        let active = self.active.as_mut().ok_or(RoomRuntimeError::NotReady)?;
+        let (sealed, signing) = active.senders.get_mut(&(self.local, kind, profile)).ok_or(RoomRuntimeError::TrackNotAuthorized)?.seal_for_external_signature(frame)?;
+        Ok((sealed, signing))
+    }
+
+    /// Attach a platform-produced DER signature to a sealed frame, verifying
+    /// it against the local pinned device key for this epoch.
+    pub fn attach_signed_frame(&self, sealed_frame: &[u8], signature_der: &[u8]) -> Result<Vec<u8>, RoomRuntimeError> {
+        let active = self.active.as_ref().ok_or(RoomRuntimeError::NotReady)?;
+        let pinned = active.signing_keys.get(&self.local).ok_or(RoomRuntimeError::TrackNotAuthorized)?;
+        Ok(attach_room_frame_signature_verified(sealed_frame, signature_der, pinned)?)
+    }
+
+    /// Open a received room frame for one authorized remote sender without
+    /// exposing the runtime's epoch window to the caller.
+    pub fn open_from_sender(&mut self, media_kind: u8, codec_profile: u16, sender_device_id: [u8; 16], frame: &[u8]) -> Result<Vec<u8>, RoomRuntimeError> {
+        let expected = self.window.message_context(media_kind, codec_profile, sender_device_id);
+        self.open(expected, frame)
+    }
+
+    /// `expected` must come from the authorized subscription, not an untrusted
+    /// payload or a publisher-chosen alias. No stale or staged media is delivered.
+    pub fn open(&mut self, expected: RoomMediaContext, frame: &[u8]) -> Result<Vec<u8>, RoomRuntimeError> {
+        if expected.call_id != *self.window.call_id() || self.window.classify(expected.membership_epoch, &expected.roster_digest).is_err() {
+            return Err(RoomRuntimeError::TrackNotAuthorized);
+        }
+        let active = self.active.as_mut().ok_or(RoomRuntimeError::NotReady)?;
+        let key = active.signing_keys.get(&expected.sender_device_id).ok_or(RoomRuntimeError::TrackNotAuthorized)?;
+        let track = (expected.sender_device_id, expected.media_kind, expected.codec_profile);
+        Ok(active.receivers.get_mut(&track).ok_or(RoomRuntimeError::TrackNotAuthorized)?.open(frame, key)?)
+    }
+}
+
+/// Validate the public prefix of one signed room media frame and return its
+/// authenticated room context and sequence. The hub uses this to route opaque
+/// group frames without seeing keys or plaintext; receivers still verify the
+/// signature and both AEAD layers before decrypting.
+pub fn parse_room_frame_header(signed: &[u8]) -> Result<(RoomMediaContext, u64), RoomMediaError> {
+    let parsed = parse_unsigned(signed)?;
+    Ok((parsed.context, parsed.sequence))
+}
+
 struct ParsedFrame {
     context: RoomMediaContext,
     sequence: u64,
@@ -579,7 +970,6 @@ mod tests {
     }
 
     fn public_sec1(key: &SigningKey) -> Vec<u8> {
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
         key.verifying_key().to_encoded_point(false).as_bytes().to_vec()
     }
 
@@ -746,6 +1136,147 @@ mod tests {
         assert_eq!(epochs.commit(5, &old, 8, [0x79; 32]), Err(RoomEpochError::WrongPredecessor));
         assert_eq!(epochs.classify(6, &[0x76; 32]), Err(RoomEpochError::StaleEpoch));
         assert_eq!(epochs.classify(7, &new), Ok(()));
+    }
+
+    mod runtime {
+        use super::super::*;
+        use crate::call_handshake::{CallEphemeralKeys, CallHandshakeRole, CallHandshakeTranscript, EstablishedCallHandshake};
+        use crate::call_room_candidate::{RoomEpochTip, RoomMember, RoomTrackRoute};
+        use p256::ecdsa::{signature::Signer, Signature};
+
+        const CALL: [u8; 16] = [0x41; 16];
+        const BOOT: RoomEpochTip = RoomEpochTip { epoch: 2, commitment: [0x42; 32] };
+
+        struct Person { key: SigningKey, pinned: PinnedRoomMember }
+
+        fn person(seed: u8) -> Person {
+            let key = SigningKey::from_slice(&[seed; 32]).unwrap();
+            let signing_key: [u8; 65] = key.verifying_key().to_encoded_point(false).as_bytes().try_into().unwrap();
+            let member = RoomMember { account: [seed; 16], device: [seed.wrapping_add(0x10); 16],
+                signing_fingerprint: Sha256::digest(signing_key).into() };
+            Person { key, pinned: PinnedRoomMember { member, signing_key } }
+        }
+
+        /// One audio route (Opus profile 1) and one video route (H.264 profile 2)
+        /// from every member to every other member.
+        fn routes(people: &[&Person]) -> Vec<RoomTrackRoute> {
+            let mut routes = Vec::new();
+            for sender in people {
+                let recipients = people.iter().filter(|p| p.pinned.member.device != sender.pinned.member.device)
+                    .map(|p| p.pinned.member.device).collect::<Vec<_>>();
+                for (kind, profile) in [(1, 1), (2, 2)] {
+                    routes.push(RoomTrackRoute { sender: sender.pinned.member.device, kind, profile, recipients: recipients.clone() });
+                }
+            }
+            routes
+        }
+
+        fn sender_keys(seed: u8) -> RoomSenderKeys {
+            RoomSenderKeys::from_bytes([seed; 32], [seed.wrapping_add(1); 32]).unwrap()
+        }
+
+        /// A genuine pairwise endpoint handshake bound to the candidate commitment.
+        fn pair(a: &Person, b: &Person, epoch: u64, commitment: [u8; 32], seed: u8)
+            -> (EstablishedCallHandshake, EstablishedCallHandshake)
+        {
+            // Distinguish fixtures in an interior byte, independent of scalar clamping.
+            let private = |slot| {
+                let mut bytes = [seed; 32];
+                bytes[16] = slot;
+                bytes
+            };
+            let ea = CallEphemeralKeys::from_private_bytes(private(1), private(2)).unwrap();
+            let eb = CallEphemeralKeys::from_private_bytes(private(3), private(4)).unwrap();
+            let (a1, a2) = ea.public_keys();
+            let (b1, b2) = eb.public_keys();
+            let transcript = CallHandshakeTranscript::new(CALL, epoch, [9; 32], 1,
+                a.pinned.member.device, *a1, *a2, &a.pinned.signing_key,
+                b.pinned.member.device, *b1, *b2, &b.pinned.signing_key).unwrap().for_room(commitment).unwrap();
+            let sa: Signature = a.key.sign(&transcript.canonical_bytes());
+            let sb: Signature = b.key.sign(&transcript.canonical_bytes());
+            let (da, db) = (sa.to_der().as_bytes().to_vec(), sb.to_der().as_bytes().to_vec());
+            let mut ha = ea.establish(CallHandshakeRole::Initiator, &a.pinned.member.device, &transcript,
+                &a.pinned.signing_key, &da, &b.pinned.signing_key, &db).unwrap();
+            let mut hb = eb.establish(CallHandshakeRole::Responder, &b.pinned.member.device, &transcript,
+                &a.pinned.signing_key, &da, &b.pinned.signing_key, &db).unwrap();
+            let (ca, cb) = (ha.make_key_confirmation(), hb.make_key_confirmation());
+            assert!(ha.verify_peer_key_confirmation(&cb));
+            assert!(hb.verify_peer_key_confirmation(&ca));
+            (ha, hb)
+        }
+
+        fn context(tip: RoomEpochTip, sender: &Person, kind: u8, profile: u16) -> RoomMediaContext {
+            RoomMediaContext { call_id: CALL, membership_epoch: tip.epoch, roster_digest: tip.commitment,
+                sender_device_id: sender.pinned.member.device, media_kind: kind, codec_profile: profile }
+        }
+
+        #[test]
+        fn a_live_pair_grows_to_three_members_with_attributed_group_audio_and_video() {
+            let (alice, bob, carol) = (person(1), person(2), person(3));
+            let people = [&alice, &bob, &carol];
+            let roster = people.iter().map(|p| p.pinned).collect::<Vec<_>>();
+            let mut runtimes = people.iter().map(|p| RoomMediaRuntime::new(CALL, p.pinned.member.device, BOOT).unwrap())
+                .collect::<Vec<_>>();
+            let mut tip = None;
+            for (index, runtime) in runtimes.iter_mut().enumerate() {
+                let staged = runtime.stage(BOOT, 3, roster.clone(), routes(&people), sender_keys(0x50 + index as u8 * 2)).unwrap();
+                assert!(tip.is_none_or(|known| known == staged), "every member derives the same candidate");
+                tip = Some(staged);
+            }
+            let tip = tip.unwrap();
+            // Media remains on the previous epoch until the full exchange and commit.
+            assert_eq!(runtimes[0].ready_signing_bytes(), Err(RoomRuntimeError::NotReady));
+            for (i, j, seed) in [(0, 1, 0x61), (0, 2, 0x71), (1, 2, 0x81)] {
+                let (hi, hj) = pair(people[i], people[j], tip.epoch, tip.commitment, seed);
+                let (di, dj) = (people[i].pinned.member.device, people[j].pinned.member.device);
+                let to_j = runtimes[i].wrap_for(dj, &hi, [seed; 12], [seed.wrapping_add(1); 12]).unwrap();
+                assert_eq!(runtimes[i].wrap_for(dj, &hi, [3; 12], [4; 12]), Err(RoomRuntimeError::DuplicateKey));
+                runtimes[j].install_from(di, &hj, &to_j).unwrap();
+                let to_i = runtimes[j].wrap_for(di, &hj, [seed.wrapping_add(2); 12], [seed.wrapping_add(3); 12]).unwrap();
+                runtimes[i].install_from(dj, &hi, &to_i).unwrap();
+            }
+            let signatures = people.iter().zip(&runtimes).map(|(p, runtime)| {
+                let signature: Signature = p.key.sign(&runtime.ready_signing_bytes().unwrap());
+                (p.pinned.member.device, signature.to_bytes().into())
+            }).collect::<Vec<([u8; 16], [u8; 64])>>();
+            assert_eq!(runtimes[0].commit(tip, &signatures[..2]), Err(RoomRuntimeError::InvalidProof));
+            for runtime in &mut runtimes { runtime.commit(tip, &signatures).unwrap(); }
+            assert!(runtimes.iter().all(|runtime| runtime.tip() == tip));
+
+            let audio = runtimes[0].seal(1, 1, b"alice-opus", &alice.key).unwrap();
+            let video = runtimes[2].seal(2, 2, b"carol-h264-au", &carol.key).unwrap();
+            assert_eq!(runtimes[1].open(context(tip, &alice, 1, 1), &audio).unwrap(), b"alice-opus");
+            assert_eq!(runtimes[2].open(context(tip, &alice, 1, 1), &audio).unwrap(), b"alice-opus");
+            assert_eq!(runtimes[0].open(context(tip, &carol, 2, 2), &video).unwrap(), b"carol-h264-au");
+            assert_eq!(runtimes[1].open(context(tip, &carol, 2, 2), &video).unwrap(), b"carol-h264-au");
+            // A frame is attributed by the authorized subscription, not by relay aliases.
+            assert!(runtimes[1].open(context(tip, &carol, 1, 1), &audio).is_err());
+            assert_eq!(runtimes[1].open(context(tip, &alice, 1, 1), &audio), Err(RoomRuntimeError::Media(RoomMediaError::ReplayOrTooOld)));
+            assert_eq!(runtimes[1].open(context(BOOT, &alice, 1, 1), &audio), Err(RoomRuntimeError::TrackNotAuthorized));
+            assert_eq!(runtimes[0].seal(1, 1, b"forged", &bob.key), Err(RoomRuntimeError::TrackNotAuthorized));
+            assert_eq!(runtimes[0].seal(2, 1, b"no-route", &alice.key), Err(RoomRuntimeError::TrackNotAuthorized));
+        }
+
+        #[test]
+        fn a_stage_cannot_fork_reuse_an_abandoned_epoch_or_take_another_pairs_keys() {
+            let (alice, bob, carol) = (person(4), person(5), person(6));
+            let two = [&alice, &bob];
+            let mut runtime = RoomMediaRuntime::new(CALL, alice.pinned.member.device, BOOT).unwrap();
+            let fork = RoomEpochTip { commitment: [0x99; 32], ..BOOT };
+            let roster = two.iter().map(|p| p.pinned).collect::<Vec<_>>();
+            assert!(runtime.stage(fork, 3, roster.clone(), routes(&two), sender_keys(0x20)).is_err());
+            let mut missing_audio = routes(&two);
+            missing_audio.retain(|route| route.kind != 1 || route.sender != alice.pinned.member.device);
+            assert!(runtime.stage(BOOT, 3, roster.clone(), missing_audio, sender_keys(0x22)).is_err());
+            let tip = runtime.stage(BOOT, 3, roster.clone(), routes(&two), sender_keys(0x24)).unwrap();
+            assert!(runtime.stage(BOOT, 4, roster.clone(), routes(&two), sender_keys(0x26)).is_err(), "one stage at a time");
+            let (foreign, _) = pair(&carol, &bob, tip.epoch, tip.commitment, 0x31);
+            assert_eq!(runtime.wrap_for(bob.pinned.member.device, &foreign, [1; 12], [2; 12]), Err(RoomRuntimeError::WrongPair));
+            assert!(runtime.abort(tip));
+            assert!(runtime.stage(BOOT, 3, roster.clone(), routes(&two), sender_keys(0x28)).is_err(), "abandoned numbers stay retired");
+            assert!(runtime.stage(BOOT, 4, roster, routes(&two), sender_keys(0x2a)).is_ok());
+            assert_eq!(runtime.tip(), BOOT, "staging never moves the active epoch");
+        }
     }
 
     #[test]

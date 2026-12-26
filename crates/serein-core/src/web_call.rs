@@ -1,6 +1,12 @@
 //! Browser MoQT session over ordered WebTransport streams and unreliable datagrams.
 //! The browser adds HTTP/3 association headers; these exports never add them.
-use crate::{call_control::SignedCallControl, call_packet, call_track::{CallMediaKind, CallTrack}, quic};
+use crate::{
+    call_control::SignedCallControl,
+    call_packet,
+    call_room_packet,
+    call_track::{CallMediaKind, CallTrack, RoomCallTrack},
+    quic,
+};
 use crate::quic::{moqt, moqt_datagram::ObjectDatagram};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
 use serde_json::{json, Value};
@@ -12,7 +18,7 @@ pub const CALL_CONTROL: u64 = 0x3f01;
 pub const CALL_EVENT: u64 = 0x3f02;
 pub const AUTH_MAGIC: &[u8; 5] = b"SRNQ\x01";
 pub const SETUP_STREAM: u64 = 0x2f00;
-const MAX_TRACKS: usize = 16;
+const MAX_TRACKS: usize = 32;
 const MAX_STREAM: usize = 1024 * 1024;
 const MAX_DATAGRAM: usize = 992; // Leave space for any HTTP Datagram context ID.
 const SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -20,8 +26,23 @@ const SAFE_INTEGER: u64 = (1 << 53) - 1;
 const MAX_REQUEST_IDS: u64 = 1024;
 type Result<T> = std::result::Result<T, ()>;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TrackId {
+    Direct(CallTrack),
+    Room(RoomCallTrack),
+}
+
+impl TrackId {
+    fn call_id(self) -> [u8; 16] {
+        match self {
+            Self::Direct(track) => track.call_id,
+            Self::Room(track) => track.call_id,
+        }
+    }
+}
+
 struct Track {
-    identity: CallTrack,
+    identity: TrackId,
     alias: u64,
     publish: bool,
 }
@@ -37,8 +58,8 @@ pub struct WebCall {
     authenticated: bool,
     next_request: u64,
     pending: HashMap<u64, Track>,
-    published: HashMap<u64, (CallTrack, u64)>,
-    subscribed: HashMap<u64, CallTrack>,
+    published: HashMap<u64, (TrackId, u64)>,
+    subscribed: HashMap<u64, TrackId>,
 }
 
 fn uuid(value: &str) -> Result<[u8; 16]> {
@@ -53,7 +74,7 @@ fn uuid(value: &str) -> Result<[u8; 16]> {
 fn integer(value: &Value, field: &str) -> Result<u64> {
     value[field].as_u64().filter(|n| *n > 0 && *n <= SAFE_INTEGER).ok_or(())
 }
-fn route(payload: &[u8], group: u64, id: u64, expected: CallTrack, recipient: Option<[u8; 16]>) -> Result<()> {
+fn route_direct(payload: &[u8], group: u64, id: u64, expected: CallTrack, recipient: Option<[u8; 16]>) -> Result<()> {
     let (track, fragment) = call_packet::decode_media_object(payload).map_err(|_| ())?;
     let fragment = call_packet::parse_fragment(fragment).map_err(|_| ())?;
     if track.call_id != expected.call_id || track.sender_device_id != expected.sender_device_id
@@ -61,6 +82,27 @@ fn route(payload: &[u8], group: u64, id: u64, expected: CallTrack, recipient: Op
         || group != expected.membership_epoch || fragment.object_id() != Some(id)
         || recipient.is_some_and(|r| fragment.frame_header.get(41..57) != Some(r.as_slice())) { return Err(()); }
     Ok(())
+}
+fn route_room(payload: &[u8], group: u64, id: u64, expected: RoomCallTrack) -> Result<()> {
+    let (track, fragment) = call_room_packet::decode_room_media_object(payload).map_err(|_| ())?;
+    let fragment = call_room_packet::parse_room_fragment(fragment).map_err(|_| ())?;
+    if track.call_id != expected.call_id
+        || track.sender_device_id != expected.sender_device_id
+        || track.media_kind != expected.media_kind as u8
+        || track.codec_profile != expected.codec_profile
+        || track.membership_epoch != expected.membership_epoch
+        || group != expected.membership_epoch
+        || fragment.object_id() != Some(id)
+    {
+        return Err(());
+    }
+    Ok(())
+}
+fn route(payload: &[u8], group: u64, id: u64, expected: TrackId, recipient: Option<[u8; 16]>) -> Result<()> {
+    match expected {
+        TrackId::Direct(track) => route_direct(payload, group, id, track, recipient),
+        TrackId::Room(track) => route_room(payload, group, id, track),
+    }
 }
 
 impl WebCall {
@@ -140,8 +182,21 @@ impl WebCall {
         let device = uuid(config["track_device_id"].as_str().ok_or(())?)?;
         if (device == self.device) != publish { return Err(()); }
         let kind = match config["media_kind"].as_str() { Some("audio") => CallMediaKind::Audio, Some("video") => CallMediaKind::Video, _ => return Err(()) };
-        let identity = CallTrack::new(uuid(config["call_id"].as_str().ok_or(())?)?, integer(config, "membership_epoch")?, device, kind).map_err(|_| ())?;
-        let name = identity.to_full_track_name().map_err(|_| ())?;
+        let call_id = uuid(config["call_id"].as_str().ok_or(())?)?;
+        let epoch = integer(config, "membership_epoch")?;
+        let is_room = match config.get("namespace").and_then(Value::as_str) {
+            Some("rooms") => true,
+            Some("calls") | None => false,
+            Some(_) => return Err(()),
+        };
+        let (identity, name) = if is_room {
+            let profile = u16::try_from(integer(config, "codec_profile")?).map_err(|_| ())?;
+            let track = RoomCallTrack::new(call_id, epoch, device, kind, profile).map_err(|_| ())?;
+            (TrackId::Room(track), track.to_full_track_name().map_err(|_| ())?)
+        } else {
+            let track = CallTrack::new(call_id, epoch, device, kind).map_err(|_| ())?;
+            (TrackId::Direct(track), track.to_full_track_name().map_err(|_| ())?)
+        };
         let alias = if publish { integer(config, "track_alias")? } else { if !config["track_alias"].is_null() { return Err(()); } 0 };
         if (publish && (self.published.len() >= MAX_TRACKS || self.published.contains_key(&alias)))
             || (!publish && (self.subscribed.len() >= MAX_TRACKS || self.subscribed.values().any(|t| *t == identity)))
@@ -193,12 +248,15 @@ impl WebCall {
         route(&object.payload, object.group_id, id, track, Some(self.device)).ok()?;
         // The shared encrypted media reassembler and authenticated frame replay window
         // remain authoritative; unverified objects never commit the frame replay window.
-        Some(json!({"kind":"object","track_alias":object.track_alias,"group_id":object.group_id,"object_id":id,"payload_b64":B64.encode(object.payload)}))
+        Some(match track {
+            TrackId::Direct(_) => json!({"kind":"object","namespace":"calls","track_alias":object.track_alias,"group_id":object.group_id,"object_id":id,"payload_b64":B64.encode(object.payload)}),
+            TrackId::Room(room) => json!({"kind":"object","namespace":"rooms","media_kind":room.media_kind as u8,"codec_profile":room.codec_profile,"track_alias":object.track_alias,"group_id":object.group_id,"object_id":id,"payload_b64":B64.encode(object.payload)}),
+        })
     }
     fn clear(&mut self, call: [u8; 16]) {
-        self.pending.retain(|_, track| track.identity.call_id != call);
-        self.published.retain(|_, (track, _)| track.call_id != call);
-        self.subscribed.retain(|_, track| track.call_id != call);
+        self.pending.retain(|_, track| track.identity.call_id() != call);
+        self.published.retain(|_, (track, _)| track.call_id() != call);
+        self.subscribed.retain(|_, track| track.call_id() != call);
     }
 }
 
@@ -328,5 +386,44 @@ mod tests {
         assert!(client.object(1, 1, 1, &[0; 120]).is_err(), "no media before PUBLISH_OK");
         client.clear(uuid(call).unwrap());
         assert!(client.pending.is_empty());
+    }
+
+    #[test]
+    fn room_track_requests_enforce_namespace_profile_and_clear() {
+        let own = "07070707-0707-4707-8707-070707070707";
+        let peer = "08080808-0808-4808-8808-080808080808";
+        let call = "09090909-0909-4909-8909-090909090909";
+        let own_bytes = uuid(own).unwrap();
+        let mut client = authenticated(own_bytes);
+        let bad_profile = json!({
+            "operation": "publish", "namespace": "rooms", "call_id": call,
+            "membership_epoch": 3, "track_device_id": own, "media_kind": "audio",
+            "codec_profile": 9, "track_alias": 10
+        });
+        assert!(client.request(&bad_profile).is_err());
+        let bad_ns = json!({
+            "operation": "publish", "namespace": "other", "call_id": call,
+            "membership_epoch": 3, "track_device_id": own, "media_kind": "audio",
+            "codec_profile": 2, "track_alias": 10
+        });
+        assert!(client.request(&bad_ns).is_err());
+        let pub_req = json!({
+            "operation": "publish", "namespace": "rooms", "call_id": call,
+            "membership_epoch": 3, "track_device_id": own, "media_kind": "audio",
+            "codec_profile": 2, "track_alias": 10
+        });
+        let sub_req = json!({
+            "operation": "subscribe", "namespace": "rooms", "call_id": call,
+            "membership_epoch": 3, "track_device_id": peer, "media_kind": "audio",
+            "codec_profile": 2
+        });
+        assert!(client.request(&pub_req).is_ok());
+        assert!(client.request(&pub_req).is_err(), "duplicate room publish alias");
+        assert!(client.request(&sub_req).is_ok());
+        assert!(client.request(&sub_req).is_err(), "duplicate room subscription");
+        client.clear(uuid(call).unwrap());
+        assert!(client.pending.is_empty());
+        assert!(client.published.is_empty());
+        assert!(client.subscribed.is_empty());
     }
 }

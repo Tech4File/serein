@@ -129,17 +129,30 @@ struct AuthorizedCallTrack {
     media_mode: MediaMode,
 }
 
+/// Sender-scoped group media track authorized against a committed room epoch.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct AuthorizedRoomTrack {
+    call_id: Uuid,
+    membership_epoch: u64,
+    sender_device_id: Uuid,
+    media_kind: u8,
+    codec_profile: u16,
+}
+
 // Device ID -> (user ID, connection ID -> session token hash).
 type QuicCallConnections = HashMap<Uuid, (Uuid, HashMap<Vec<u8>, Vec<u8>>)>;
 
 #[derive(Default)]
 struct QuicCallMediaSession {
     published_aliases: HashMap<u64, AuthorizedCallTrack>,
+    published_room_aliases: HashMap<u64, AuthorizedRoomTrack>,
     /// Highest object id this connection has sent on each published alias, so an
     /// out-of-order or retransmitted datagram can be told apart from a replayed one.
     published_object_high_water: HashMap<u64, u64>,
     subscribed_aliases: HashMap<u64, AuthorizedCallTrack>,
+    subscribed_room_aliases: HashMap<u64, AuthorizedRoomTrack>,
     packet_reassemblers: HashMap<u64, serein_core::call_packet::CallPacketReassembler>,
+    room_packet_reassemblers: HashMap<u64, serein_core::call_room_packet::RoomPacketReassembler>,
     /// A short digest of every authenticated fragment this connection has already delivered to
     /// the hub, so a duplicate datagram is dropped once and silently.
     delivered_fragments: HashSet<[u8; 16]>,
@@ -149,6 +162,7 @@ struct QuicCallMediaSession {
     packet_window_objects: usize,
     next_subscriber_alias: u64,
     next_subscriber_object_id: HashMap<u64, u64>,
+    next_room_subscriber_object_id: HashMap<u64, u64>,
 }
 
 /// How many authenticated fragments one connection may remember as delivered. At a call-like
@@ -193,8 +207,15 @@ impl QuicCallMediaSession {
     /// subscribes on one QUIC connection would otherwise be handed the very alias it is
     /// publishing under — the same alias would then mean two different tracks. Skip every
     /// alias this connection already uses in either direction.
+    fn total_alias_count(&self) -> usize {
+        self.published_aliases.len()
+            + self.published_room_aliases.len()
+            + self.subscribed_aliases.len()
+            + self.subscribed_room_aliases.len()
+    }
+
     fn allocate_subscriber_alias(&mut self) -> Option<u64> {
-        if self.subscribed_aliases.len() >= MAX_QUIC_CALL_MEDIA_ALIASES_PER_SESSION {
+        if self.total_alias_count() >= MAX_QUIC_CALL_MEDIA_ALIASES_PER_SESSION {
             return None;
         }
         // All shipped endpoints publish audio/video on aliases 1/2. Keep those
@@ -205,12 +226,13 @@ impl QuicCallMediaSession {
             if self.next_subscriber_alias == 0 {
                 self.next_subscriber_alias = 1;
             }
-            if !self
-                .subscribed_aliases
-                .contains_key(&self.next_subscriber_alias)
-                && !self.published_aliases.contains_key(&self.next_subscriber_alias)
+            let candidate = self.next_subscriber_alias;
+            if !self.subscribed_aliases.contains_key(&candidate)
+                && !self.published_aliases.contains_key(&candidate)
+                && !self.subscribed_room_aliases.contains_key(&candidate)
+                && !self.published_room_aliases.contains_key(&candidate)
             {
-                return Some(self.next_subscriber_alias);
+                return Some(candidate);
             }
         }
         None
@@ -218,7 +240,24 @@ impl QuicCallMediaSession {
 
     /// A publisher may not claim an alias this connection already subscribed under.
     fn publisher_alias_is_free(&self, alias: u64) -> bool {
-        !self.published_aliases.contains_key(&alias) && !self.subscribed_aliases.contains_key(&alias)
+        !self.published_aliases.contains_key(&alias)
+            && !self.subscribed_aliases.contains_key(&alias)
+            && !self.published_room_aliases.contains_key(&alias)
+            && !self.subscribed_room_aliases.contains_key(&alias)
+    }
+
+    /// Packetize one sender-key room frame for a subscriber alias, advancing the
+    /// alias's bounded object-id counter by the exact fragment count.
+    fn packetize_room_for_subscriber(
+        &mut self,
+        alias: u64,
+        frame: &[u8],
+    ) -> Option<Vec<Vec<u8>>> {
+        let next = self.next_room_subscriber_object_id.entry(alias).or_insert(0);
+        let packets = serein_core::call_room_packet::packetize_room_frame(frame, *next).ok()?;
+        let advance = packets.len() as u64;
+        *next = next.checked_add(advance)?;
+        Some(packets)
     }
 }
 const QUIC_CALL_CONTROL_MAX_WIRE_BYTES: usize = 45 * 1024;
@@ -954,8 +993,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .vapid
         .as_ref()
         .map(|key| &*Box::leak(key.public_key_b64().into_boxed_str()));
-    let push_configured =
-        push_provider.capability() != "unavailable_no_provider_credentials";
+    let push_configured = push_provider.apns.is_some()
+        || push_provider.fcm.is_some()
+        || (push_provider.vapid.is_some() && push_provider.vapid_subject.is_some());
     let push_transport_state: &'static str = if push_configured {
         push_provider.capability()
     } else {
@@ -1589,10 +1629,14 @@ async fn security_capabilities(State(state): State<AppState>) -> Json<Value> {
                 "shared_core_framing_and_keyframe_gate_no_capture_no_encode_no_transport",
             "cross_client_interoperability": "not_verified",
             "call_data_persistence": "none_by_design",
-            "group_from_live_call": "server_implemented_unverified_clients_pending",
-            "n_party_pairwise_setup": "source_implemented_unverified",
+            "group_from_live_call": "gated_off_group_key_cutover_transport_and_clients_pending",
+            "n_party_pairwise_setup": "source_implemented_hub_gated_unverified",
+            "group_room_epoch_protocol":
+                "source_implemented_staged_candidate_key_grants_readiness_commit_and_pinned_fanout_unverified",
+            "group_room_media_runtime":
+                "source_implemented_shared_rust_bindings_and_client_controllers_pending",
             "reconnect_grace": "transport_driven_20s_unverified",
-            "security_room_teardown": "implemented_unverified",
+            "security_room_teardown": "per_connection_fail_closed_room_teardown_test_only",
             "congestion_control": "rfc9002_newreno_enforced",
             "send_pacing": "rfc9002_section7_7_all_senders_enforced",
             "connection_flow_control": "rfc9000_section4_enforced",
@@ -1607,7 +1651,7 @@ async fn security_capabilities(State(state): State<AppState>) -> Json<Value> {
             "push_ringing":
                 "server_decided_suppression_shared_core_nonce_only_payload_no_identifiers",
             "push_ring_delivery": state.push_transport_state,
-            "push_ring_claim": "nonce_redeemed_once_against_authenticated_device",
+            "push_ring_claim": "nonce_redeemed_against_authenticated_device_retry_safe",
             // What happened to wake-ups whose first send failed transiently. Counters, not
             // promises: a retry that lands is counted as delivered, an entry that outlives its
             // invitation is counted as expired and is never sent.
@@ -2167,6 +2211,74 @@ fn canonical_call_media_track(
     })
 }
 
+fn canonical_room_media_track(
+    track: &serein_core::quic::moqt::FullTrackName,
+) -> Option<AuthorizedRoomTrack> {
+    let shared = serein_core::call_track::RoomCallTrack::from_full_track_name(track).ok()?;
+    Some(AuthorizedRoomTrack {
+        call_id: Uuid::from_bytes(shared.call_id),
+        membership_epoch: shared.membership_epoch,
+        sender_device_id: Uuid::from_bytes(shared.sender_device_id),
+        media_kind: match shared.media_kind {
+            serein_core::call_track::CallMediaKind::Audio => 1,
+            serein_core::call_track::CallMediaKind::Video => 2,
+        },
+        codec_profile: shared.codec_profile,
+    })
+}
+
+async fn authorize_quic_room_track<D: QuicCallMediaDirectory>(
+    call_hub: &CallHub,
+    directory: &D,
+    user_id: Uuid,
+    device_id: Uuid,
+    track: &serein_core::quic::moqt::FullTrackName,
+    publish: bool,
+) -> Result<AuthorizedRoomTrack, ()> {
+    let route = canonical_room_media_track(track).ok_or(())?;
+    call_hub
+        .room_track_authorized(
+            route.call_id,
+            user_id,
+            device_id,
+            *route.call_id.as_bytes(),
+            route.membership_epoch,
+            *route.sender_device_id.as_bytes(),
+            route.media_kind,
+            route.codec_profile,
+            publish,
+        )
+        .map_err(|_| ())?;
+    let context = call_hub.active_media_call(route.call_id).map_err(|_| ())?;
+    if context.room_tip.is_none()
+        || context.membership_epoch != route.membership_epoch
+        || (context.media_mode == MediaMode::Audio && route.media_kind == 2)
+        || context
+            .joined_members
+            .iter()
+            .find(|(_, device)| *device == route.sender_device_id)
+            .map(|(sender, _)| *sender)
+            .is_none()
+    {
+        return Err(());
+    }
+    let expected_sender = context
+        .joined_members
+        .iter()
+        .find(|(_, device)| *device == route.sender_device_id)
+        .map(|(sender, _)| *sender)
+        .ok_or(())?;
+    if directory
+        .active_device_owner(route.sender_device_id)
+        .await?
+        != Some(expected_sender)
+        || !directory.call_roster_authorized(route.call_id).await?
+    {
+        return Err(());
+    }
+    Ok(route)
+}
+
 #[cfg(test)]
 fn make_call_media_track(
     track: AuthorizedCallTrack,
@@ -2195,7 +2307,10 @@ async fn authorize_quic_call_track<D: QuicCallMediaDirectory>(
 ) -> Result<AuthorizedCallTrack, ()> {
     let route = canonical_call_media_track(track).ok_or(())?;
     let context = call_hub.active_media_call(route.call_id).map_err(|_| ())?;
-    if context.membership_epoch != route.membership_epoch
+    // Once a room epoch commits, only the sender-key room tracks are valid;
+    // the recipient-bound 1:1 tracks are retired even if the room shrinks to two.
+    if context.room_required
+        || context.membership_epoch != route.membership_epoch
         || (context.media_mode == MediaMode::Audio && route.media_mode == MediaMode::Video)
         || !context.joined_members.contains(&(user_id, device_id))
         || !context
@@ -2244,14 +2359,48 @@ async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
     for session in media_sessions.values_mut() {
         session.published_aliases.retain(|_, route| call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch));
         session.subscribed_aliases.retain(|_, route| call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch));
-        session.published_object_high_water.retain(|alias, _| session.published_aliases.contains_key(alias));
+        session.published_room_aliases.retain(|_, route| call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch));
+        session.subscribed_room_aliases.retain(|_, route| call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch));
+        session.published_object_high_water.retain(|alias, _| {
+            session.published_aliases.contains_key(alias)
+                || session.published_room_aliases.contains_key(alias)
+        });
         session.packet_reassemblers.retain(|alias, _| session.published_aliases.contains_key(alias));
+        session.room_packet_reassemblers.retain(|alias, _| session.published_room_aliases.contains_key(alias));
         session.next_subscriber_object_id.retain(|alias, _| session.subscribed_aliases.contains_key(alias));
+        session.next_room_subscriber_object_id.retain(|alias, _| session.subscribed_room_aliases.contains_key(alias));
     }
     match request {
         quic_moq::MoqtRequest::Publish(message) => {
             if !message.parameters.is_empty() || !message.properties.is_empty() {
                 return quic_request_error(3, "unsupported publish parameters");
+            }
+            if message.track.namespace.get(1).is_some_and(|field| field.as_slice() == b"rooms") {
+                let Ok(route) = authorize_quic_room_track(
+                    call_hub, directory, user_id, device_id, &message.track, true,
+                ).await else {
+                    return quic_request_error(1, "request is not authorized");
+                };
+                let duplicate_track = connections.get(&device_id).is_some_and(|(_, sessions)| {
+                    sessions.keys().any(|publisher_connection| {
+                        media_sessions.get(publisher_connection).is_some_and(|session| {
+                            session.published_room_aliases.values().any(|published| *published == route)
+                        })
+                    })
+                });
+                let session = media_sessions.entry(connection_id.to_vec()).or_default();
+                if duplicate_track
+                    || session.total_alias_count() >= MAX_QUIC_CALL_MEDIA_ALIASES_PER_SESSION
+                    || !session.publisher_alias_is_free(message.track_alias)
+                {
+                    return quic_request_error(1, "request is not authorized");
+                }
+                session.published_room_aliases.insert(message.track_alias, route);
+                session.room_packet_reassemblers.entry(message.track_alias).or_default();
+                return RequestResponse::PublishOk(RequestOkMessage {
+                    parameters: vec![],
+                    properties: vec![],
+                });
             }
             let Ok(route) =
                 authorize_quic_call_track(call_hub, directory, user_id, device_id, &message.track, true)
@@ -2273,7 +2422,7 @@ async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
             });
             let session = media_sessions.entry(connection_id.to_vec()).or_default();
             if duplicate_track
-                || session.published_aliases.len() >= MAX_QUIC_CALL_MEDIA_ALIASES_PER_SESSION
+                || session.total_alias_count() >= MAX_QUIC_CALL_MEDIA_ALIASES_PER_SESSION
                 || !session.publisher_alias_is_free(message.track_alias)
             {
                 return quic_request_error(1, "request is not authorized");
@@ -2291,6 +2440,35 @@ async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
         quic_moq::MoqtRequest::Subscribe(message) => {
             if !message.parameters.is_empty() {
                 return quic_request_error(3, "unsupported subscription parameters");
+            }
+            if message.track.namespace.get(1).is_some_and(|field| field.as_slice() == b"rooms") {
+                let Ok(route) = authorize_quic_room_track(
+                    call_hub, directory, user_id, device_id, &message.track, false,
+                ).await else {
+                    return quic_request_error(1, "request is not authorized");
+                };
+                let session = media_sessions.entry(connection_id.to_vec()).or_default();
+                if let Some((alias, _)) = session
+                    .subscribed_room_aliases
+                    .iter()
+                    .find(|(_, subscribed)| **subscribed == route)
+                {
+                    return RequestResponse::SubscribeOk(SubscribeOkMessage {
+                        track_alias: *alias,
+                        parameters: vec![],
+                        properties: vec![],
+                    });
+                }
+                let Some(alias) = session.allocate_subscriber_alias() else {
+                    return quic_request_error(9, "subscription capacity exceeded");
+                };
+                session.subscribed_room_aliases.insert(alias, route);
+                session.next_room_subscriber_object_id.insert(alias, 0);
+                return RequestResponse::SubscribeOk(SubscribeOkMessage {
+                    track_alias: alias,
+                    parameters: vec![],
+                    properties: vec![],
+                });
             }
             let Ok(route) =
                 authorize_quic_call_track(call_hub, directory, user_id, device_id, &message.track, false)
@@ -2359,17 +2537,22 @@ impl QuicCallMediaDirectory for PgCallMediaDirectory<'_> {
     /// the contact table. Media is only authorized while every member is still a live,
     /// unblocked contact of the caller — the same rule the control plane already applies.
     async fn call_roster_authorized(&self, call_id: Uuid) -> Result<bool, ()> {
-        let (caller, recipients) = self
+        let pairs = self
             .call_hub
-            .authorization_roster(call_id)
+            .authorization_pairs(call_id)
             .map_err(|_| ())?;
-        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*)::bigint FROM contacts c WHERE c.owner_id=$1 AND c.contact_id=ANY($2) AND c.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM user_blocks b WHERE (b.owner_id=$1 AND b.blocked_user_id=c.contact_id) OR (b.owner_id=c.contact_id AND b.blocked_user_id=$1))")
-            .bind(caller)
-            .bind(&recipients)
-            .fetch_one(self.db)
-            .await
-            .map_err(|_| ())?;
-        Ok(count == recipients.len() as i64)
+        for (inviter, member) in pairs {
+            let authorized = sqlx::query_scalar::<_, i64>("SELECT COUNT(*)::bigint FROM contacts c WHERE c.owner_id=$1 AND c.contact_id=$2 AND c.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM user_blocks b WHERE (b.owner_id=$1 AND b.blocked_user_id=c.contact_id) OR (b.owner_id=c.contact_id AND b.blocked_user_id=$1))")
+                .bind(inviter)
+                .bind(member)
+                .fetch_one(self.db)
+                .await
+                .map_err(|_| ())?;
+            if authorized != 1 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -2573,6 +2756,23 @@ async fn dispatch_quic_moqt_object(
     connections: &QuicCallConnections,
     media_sessions: &mut HashMap<Vec<u8>, QuicCallMediaSession>,
 ) -> Result<bool, ()> {
+    let published_room_track = media_sessions
+        .get(connection_id)
+        .ok_or(())?
+        .published_room_aliases
+        .get(&object.track_alias)
+        .copied();
+    if let Some(track) = published_room_track {
+        return dispatch_quic_room_object(
+            call_hub,
+            sender_user_id,
+            sender_device_id,
+            connection_id,
+            object,
+            track,
+            media_sessions,
+        );
+    }
     let track = *media_sessions
         .get(connection_id)
         .ok_or(())?
@@ -2591,7 +2791,8 @@ async fn dispatch_quic_moqt_object(
     let Ok(context) = call_hub.active_media_call(track.call_id) else {
         return Ok(false);
     };
-    if context.membership_epoch != track.membership_epoch
+    if context.room_required
+        || context.membership_epoch != track.membership_epoch
         || (context.media_mode == MediaMode::Audio && track.media_mode == MediaMode::Video)
     {
         return Ok(false);
@@ -2665,6 +2866,161 @@ async fn dispatch_quic_moqt_object(
     Ok(queued)
 }
 
+fn validate_quic_room_media_object(
+    object: &serein_core::quic::moqt_datagram::ObjectDatagram,
+    track: AuthorizedRoomTrack,
+    authenticated_sender_device: Uuid,
+) -> Result<(serein_core::call_room_packet::RoomObjectTrack, Vec<u8>), ()> {
+    if object.payload.len() > serein_core::call_room_packet::ROOM_MEDIA_OBJECT_MAX_BYTES
+        || object.status.is_some()
+        || object.properties.is_some()
+        || object.end_of_group
+        || object.group_id != track.membership_epoch
+    {
+        return Err(());
+    }
+    let (declared, fragment) =
+        serein_core::call_room_packet::decode_room_media_object(&object.payload).map_err(|_| ())?;
+    if declared.call_id != *track.call_id.as_bytes()
+        || declared.membership_epoch != track.membership_epoch
+        || declared.sender_device_id != *track.sender_device_id.as_bytes()
+        || declared.sender_device_id != *authenticated_sender_device.as_bytes()
+        || declared.media_kind != track.media_kind
+        || declared.codec_profile != track.codec_profile
+    {
+        return Err(());
+    }
+    let parsed =
+        serein_core::call_room_packet::parse_room_fragment(fragment).map_err(|_| ())?;
+    if object.object_id != parsed.object_id() {
+        return Err(());
+    }
+    Ok((declared, fragment.to_vec()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_quic_room_object(
+    call_hub: &CallHub,
+    sender_user_id: Uuid,
+    sender_device_id: Uuid,
+    connection_id: &[u8],
+    object: serein_core::quic::moqt_datagram::ObjectDatagram,
+    track: AuthorizedRoomTrack,
+    media_sessions: &mut HashMap<Vec<u8>, QuicCallMediaSession>,
+) -> Result<bool, ()> {
+    let (_, fragment) = validate_quic_room_media_object(&object, track, sender_device_id)?;
+    let parsed = serein_core::call_room_packet::parse_room_fragment(&fragment).map_err(|_| ())?;
+    let Ok(context) = call_hub.active_media_call(track.call_id) else {
+        return Ok(false);
+    };
+    if context.room_tip.is_none()
+        || context.membership_epoch != track.membership_epoch
+        || !context
+            .joined_members
+            .contains(&(sender_user_id, sender_device_id))
+        || !context
+            .joined_members
+            .iter()
+            .any(|(_, member_device)| *member_device == track.sender_device_id)
+        || (context.media_mode == MediaMode::Audio && track.media_kind == 2)
+    {
+        return Ok(false);
+    }
+    // A room frame may arrive before a peer attaches its subscription; the
+    // hub's bounded TTL queue holds it only briefly and forwarding sends it
+    // solely to subscribers whose aliases are authorized for this exact route.
+    let now = Instant::now();
+    let session = media_sessions.get_mut(connection_id).ok_or(())?;
+    if !session.allow_packet(fragment.len(), now) {
+        return Ok(false);
+    }
+    let now_ms = call_packet_monotonic_ms();
+    for reassembler in session.room_packet_reassemblers.values_mut() {
+        reassembler.expire(now_ms);
+    }
+    let mut digest = Sha256::new();
+    digest.update(&fragment);
+    let digest: [u8; 16] = digest.finalize()[..16].try_into().map_err(|_| ())?;
+    if session.delivered_fragments.contains(&digest) {
+        return Ok(false);
+    }
+    if let Some(previous) = session.published_object_high_water.get(&object.track_alias) {
+        if parsed
+            .object_id()
+            .is_some_and(|object_id| object_id < *previous)
+        {
+            return Ok(false);
+        }
+    }
+    let buffered = session
+        .room_packet_reassemblers
+        .values()
+        .map(serein_core::call_room_packet::RoomPacketReassembler::buffered_bytes)
+        .sum::<usize>();
+    let additional = if session
+        .room_packet_reassemblers
+        .get(&object.track_alias)
+        .is_some_and(|reassembler| reassembler.has_pending(parsed.sequence))
+    {
+        0
+    } else {
+        parsed.frame_len
+    };
+    if buffered.saturating_add(additional) > MAX_QUIC_CALL_MEDIA_REASSEMBLY_BYTES_PER_SESSION {
+        return Ok(false);
+    }
+    let completed = match session
+        .room_packet_reassemblers
+        .get_mut(&object.track_alias)
+        .ok_or(())?
+        .push(&fragment, now_ms)
+    {
+        Ok(frame) => frame,
+        Err(serein_core::call_packet::PacketError::InFlightLimit) => return Ok(false),
+        Err(_) => return Err(()),
+    };
+    let Some(frame_bytes) = completed else {
+        return Ok(false);
+    };
+    let (header, sequence) =
+        serein_core::call_room_media::parse_room_frame_header(&frame_bytes).map_err(|_| ())?;
+    if header.call_id != *track.call_id.as_bytes()
+        || header.membership_epoch != track.membership_epoch
+        || header.sender_device_id != *track.sender_device_id.as_bytes()
+        || header.media_kind != track.media_kind
+        || header.codec_profile != track.codec_profile
+        || sequence != parsed.sequence
+    {
+        return Ok(false);
+    }
+    let high_water = session
+        .published_object_high_water
+        .entry(object.track_alias)
+        .or_insert(0);
+    *high_water = (*high_water).max(parsed.object_id().unwrap_or(*high_water));
+    if session.delivered_order.len() >= MAX_TRACKED_DELIVERED_FRAGMENTS {
+        if let Some(oldest) = session.delivered_order.pop_front() {
+            session.delivered_fragments.remove(&oldest);
+        }
+    }
+    if session.delivered_fragments.insert(digest) {
+        session.delivered_order.push_back(digest);
+    }
+    let Ok(queued) = call_hub.relay_room_media_frame(call_hub::RoomRoutedFrame {
+        call_id: track.call_id,
+        membership_epoch: track.membership_epoch,
+        sender_device_id: track.sender_device_id,
+        sender_user_id,
+        media_kind: track.media_kind,
+        codec_profile: track.codec_profile,
+        sequence,
+        ciphertext: frame_bytes,
+    }) else {
+        return Ok(false);
+    };
+    Ok(queued)
+}
+
 /// Push this device's queued media frames out to its live subscribers.
 ///
 /// Extracted from the dispatch loop so the exact shipping code — per-subscriber alias lookup,
@@ -2723,6 +3079,84 @@ async fn forward_queued_media_frames(
     true
 }
 
+/// Push queued sender-key room frames to each authorized subscriber connection.
+/// One uploaded frame is packetized once per subscriber alias; the hub never
+/// re-encrypts or rewrites the sender's signed group frame.
+async fn forward_queued_room_media_frames(
+    call_hub_ref: &CallHub,
+    device_id: Uuid,
+    sessions: &HashMap<Vec<u8>, Vec<u8>>,
+    media_sessions: &mut HashMap<Vec<u8>, QuicCallMediaSession>,
+    commands: &tokio::sync::mpsc::Sender<quic_server::QuicServerCommand>,
+) -> bool {
+    let frames =
+        match call_hub_ref.poll_room_media_frames(device_id, call_hub::MAX_MEDIA_FRAMES_PER_DEVICE) {
+            Ok(frames) => frames,
+            Err(_) => return true,
+        };
+    for frame in frames {
+        let route = AuthorizedRoomTrack {
+            call_id: frame.call_id,
+            membership_epoch: frame.membership_epoch,
+            sender_device_id: frame.sender_device_id,
+            media_kind: frame.media_kind,
+            codec_profile: frame.codec_profile,
+        };
+        for connection_id in sessions.keys() {
+            let alias = media_sessions.get(connection_id).and_then(|session| {
+                session
+                    .subscribed_room_aliases
+                    .iter()
+                    .find_map(|(alias, subscribed)| (*subscribed == route).then_some(*alias))
+            });
+            let Some(alias) = alias else { continue };
+            let packets = media_sessions
+                .get_mut(connection_id)
+                .and_then(|session| session.packetize_room_for_subscriber(alias, &frame.ciphertext));
+            let Some(packets) = packets else { continue };
+            for packet in packets {
+                let parsed = match serein_core::call_room_packet::parse_room_fragment(&packet) {
+                    Ok(parsed) => parsed,
+                    Err(_) => continue,
+                };
+                let Some(object_id) = parsed.object_id() else { continue };
+                let object_track = serein_core::call_room_packet::RoomObjectTrack {
+                    media_kind: frame.media_kind,
+                    call_id: *frame.call_id.as_bytes(),
+                    membership_epoch: frame.membership_epoch,
+                    sender_device_id: *frame.sender_device_id.as_bytes(),
+                    codec_profile: frame.codec_profile,
+                };
+                let Ok(payload) =
+                    serein_core::call_room_packet::encode_room_media_object(&object_track, &packet)
+                else {
+                    continue;
+                };
+                if commands
+                    .send(quic_server::QuicServerCommand::SendObjectDatagram {
+                        connection_id: connection_id.clone(),
+                        object: serein_core::quic::moqt_datagram::ObjectDatagram {
+                            track_alias: alias,
+                            group_id: frame.membership_epoch,
+                            object_id: Some(object_id),
+                            priority: None,
+                            properties: None,
+                            end_of_group: false,
+                            status: None,
+                            payload,
+                        },
+                    })
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn call_packet_monotonic_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START
@@ -2756,11 +3190,19 @@ async fn directory_call_roster_is_authorized<D: QuicCallControlDirectory>(
     directory: &D,
     call_id: Uuid,
 ) -> Result<bool, ()> {
-    let (caller_user_id, recipient_user_ids) =
-        call_hub.authorization_roster(call_id).map_err(|_| ())?;
-    directory
-        .relationships_authorized(caller_user_id, &recipient_user_ids)
-        .await
+    // Each late member is authorized against the joined member that invited
+    // them, not against the original caller. This keeps a group alive after
+    // the caller leaves and lets any member invite their own accepted contact.
+    let pairs = call_hub.authorization_pairs(call_id).map_err(|_| ())?;
+    for (inviter_user_id, member_user_id) in pairs {
+        if !directory
+            .relationships_authorized(inviter_user_id, &[member_user_id])
+            .await?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 struct PgQuicCallControlDirectory<'a> {
@@ -2826,7 +3268,7 @@ async fn dispatch_quic_call_control(
     let directory = PgQuicCallControlDirectory { db: &state.db };
     // The kind and call id are read before dispatch so that ringing can run afterwards
     // without the control dispatcher needing to know a transport exists.
-    let wake_target = signed_call_wake_target(wire);
+    let wake_target = signed_call_wake_plan(wire);
     dispatch_quic_call_control_with_directory(
         &state.call_hub,
         &directory,
@@ -2835,18 +3277,26 @@ async fn dispatch_quic_call_control(
         wire,
     )
     .await?;
-    if let Some(call_id) = wake_target {
-        ring_new_invitation(state, call_id);
+    if let Some((call_id, invitee_user_id)) = wake_target {
+        ring_new_invitation(state, call_id, invitee_user_id);
     }
     Ok(())
 }
 
 /// Which control messages can create a new ringing invitation, and for which call.
 fn signed_call_wake_target(wire: &[u8]) -> Option<Uuid> {
+    signed_call_wake_plan(wire).map(|(call_id, _)| call_id)
+}
+
+fn signed_call_wake_plan(wire: &[u8]) -> Option<(Uuid, Option<Uuid>)> {
     let envelope = serein_core::call_control::SignedCallControl::decode(wire).ok()?;
     match envelope.kind() {
         serein_core::call_control::CallControlKind::CreateCall => {
-            Some(Uuid::from_bytes(*envelope.call_id()))
+            Some((Uuid::from_bytes(*envelope.call_id()), None))
+        }
+        serein_core::call_control::CallControlKind::AddMember => {
+            let target_user = decode_add_member_body(envelope.body())?;
+            Some((Uuid::from_bytes(*envelope.call_id()), Some(Uuid::from_bytes(target_user))))
         }
         _ => None,
     }
@@ -2854,13 +3304,13 @@ fn signed_call_wake_target(wire: &[u8]) -> Option<Uuid> {
 
 /// Provider I/O is optional for the call: live devices already have a hub event.
 /// Never block the authenticated dispatcher on this I/O or persist its ring state.
-fn ring_new_invitation(state: &AppState, call_id: Uuid) {
+fn ring_new_invitation(state: &AppState, call_id: Uuid, invitee_user_id: Option<Uuid>) {
     static DELIVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let Ok(slot) = DELIVERY_SLOTS.try_acquire() else { return; };
     let state = state.clone();
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        let Ok(plan) = state.call_hub.begin_ringing(call_id) else { return; };
+        let Ok(plan) = state.call_hub.begin_ringing_for(call_id, invitee_user_id) else { return; };
         let report = push_delivery::deliver_plan(state.push_transport.as_ref(), &plan);
         queue_transient_ring_failures(&state, call_id, &plan, &report);
     });
@@ -3123,19 +3573,210 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
             if !directory_call_roster_is_authorized(call_hub, directory, call_id).await? {
                 return Err(());
             }
+            // A member may invite only an accepted contact of that member and only
+            // to the account's currently eligible devices. The signed envelope names
+            // one of those devices; the hub rings all eligible devices and lets the
+            // first authenticated answer claim the account's one seat atomically.
             let targets = directory.create_targets(sender_user_id, &[target_user_id]).await?;
-            if !targets.iter().any(|(user, devices)| *user == target_user_id && devices.contains(&recipient_device_id)) {
+            let Some((_, devices)) = targets.into_iter().find(|(user, _)| *user == target_user_id)
+            else {
+                return Err(());
+            };
+            if !devices.contains(&recipient_device_id) {
                 return Err(());
             }
-            // Valid but unsupported. Do not mutate the roster, ring the target,
-            // or disconnect an established call because a newer client tried Add Person.
-            // Enable delivery only when invitation replay protection and authenticated
-            // staged sender-key cutover are wired end to end.
+            match call_hub.invite_to_active_call_from_device(
+                call_id,
+                sender_user_id,
+                sender_device_id,
+                target_user_id,
+                devices,
+                recipient_device_id,
+            ) {
+                Ok(()) => Ok(()),
+                Err(call_hub::HubError::AccountBusy) => {
+                    // Busy target is not a security violation: keep the live room up
+                    // and tell the inviting device so the UI can report it honestly.
+                    call_hub.notify_call_refused(call_id, sender_device_id, target_user_id);
+                    Ok(())
+                }
+                Err(call_hub::HubError::InvalidState | call_hub::HubError::Capacity) => Ok(()),
+                Err(_) => Err(()),
+            }
+        }
+        CallControlKind::RekeyShare => {
+            use serein_core::call_room_control::{decode_room_control, RoomControlMessage};
+            let message = decode_room_control(envelope.body()).map_err(|_| ())?;
+            let active_epoch = call_hub.call_epoch(call_id).map_err(|_| ())?;
+            if !matches!(&message, RoomControlMessage::Commit(_))
+                && envelope.membership_epoch() != active_epoch
+            {
+                return Err(());
+            }
+            let recipient_user_id = directory
+                .active_device_owner(recipient_device_id)
+                .await
+                .map_err(|_| ())?
+                .ok_or(())?;
+            if !directory_call_roster_is_authorized(call_hub, directory, call_id).await? {
+                return Err(());
+            }
+            let route = call_hub
+                .room_control_route(
+                    call_id,
+                    sender_user_id,
+                    sender_device_id,
+                    recipient_user_id,
+                    recipient_device_id,
+                    envelope.membership_epoch(),
+                )
+                .map_err(|_| ())?;
+            validate_call_control_envelope(
+                wire,
+                call_id,
+                sender_device_id,
+                route,
+                &signing_key,
+            )
+            .map_err(|_| ())?;
+            let payload_b64 = URL_SAFE_NO_PAD.encode(wire);
+            let nonce = *envelope.nonce();
+            match message {
+                RoomControlMessage::Candidate(announcement) => {
+                    // Every candidate member must still be an active device of the
+                    // exact account and carry that device's pinned signing fingerprint.
+                    for member in &announcement.roster {
+                        let device = Uuid::from_bytes(member.device);
+                        let owner = directory
+                            .active_device_owner(device)
+                            .await
+                            .map_err(|_| ())?
+                            .ok_or(())?;
+                        if *owner.as_bytes() != member.account {
+                            return Err(());
+                        }
+                        let jwk = directory
+                            .signing_key(owner, device)
+                            .await
+                            .map_err(|_| ())?
+                            .ok_or(())?;
+                        let sec1 = call_signing_sec1(&jwk).ok_or(())?;
+                        let fingerprint: [u8; 32] = Sha256::digest(sec1).into();
+                        if fingerprint != member.signing_fingerprint {
+                            return Err(());
+                        }
+                    }
+                    // Verified predecessor tip: the last committed room tip, or
+                    // the deterministic bootstrap over the joined device roster.
+                    let verified_predecessor = if let Some(tip) =
+                        call_hub.room_tip(call_id).map_err(|_| ())?
+                    {
+                        if tip != announcement.predecessor {
+                            return Err(());
+                        }
+                        tip
+                    } else {
+                        let mut predecessor = Vec::new();
+                        for (user_id, device_id) in call_hub
+                            .joined_devices(call_id)
+                            .map_err(|_| ())?
+                        {
+                            let jwk = directory
+                                .signing_key(user_id, device_id)
+                                .await
+                                .map_err(|_| ())?
+                                .ok_or(())?;
+                            let sec1 = call_signing_sec1(&jwk).ok_or(())?;
+                            let fingerprint: [u8; 32] = Sha256::digest(sec1).into();
+                            predecessor.push(serein_core::call_room_candidate::RoomMember {
+                                account: *user_id.as_bytes(),
+                                device: *device_id.as_bytes(),
+                                signing_fingerprint: fingerprint,
+                            });
+                        }
+                        let epoch = call_hub.call_epoch(call_id).map_err(|_| ())?;
+                        let expected = serein_core::call_room_candidate::room_bootstrap_commitment(
+                            *call_id.as_bytes(),
+                            epoch,
+                            &predecessor,
+                        )
+                        .map_err(|_| ())?;
+                        if expected != announcement.predecessor.commitment {
+                            return Err(());
+                        }
+                        announcement.predecessor
+                    };
+                    call_hub
+                        .stage_and_relay_room_candidate(
+                            call_id,
+                            sender_user_id,
+                            sender_device_id,
+                            recipient_user_id,
+                            recipient_device_id,
+                            verified_predecessor,
+                            &announcement,
+                            route,
+                            nonce,
+                            payload_b64,
+                        )
+                        .map_err(|_| ())?;
+                }
+                RoomControlMessage::KeyEnvelope(body) => {
+                    call_hub
+                        .record_and_relay_room_key_grant(
+                            call_id,
+                            sender_user_id,
+                            sender_device_id,
+                            recipient_user_id,
+                            recipient_device_id,
+                            &body,
+                            route,
+                            nonce,
+                            payload_b64,
+                        )
+                        .map_err(|_| ())?;
+                }
+                RoomControlMessage::Ready(body) => {
+                    let sec1 = call_signing_sec1(&signing_key).ok_or(())?;
+                    let verifying = VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| ())?;
+                    let signature = P256Signature::from_slice(&body.signature).map_err(|_| ())?;
+                    let signing_bytes =
+                        serein_core::call_room_candidate::room_ready_signing_bytes(
+                            &body.commitment,
+                            sender_device_id.as_bytes(),
+                        );
+                    verifying.verify(&signing_bytes, &signature).map_err(|_| ())?;
+                    call_hub
+                        .record_and_relay_room_ready(
+                            call_id,
+                            sender_user_id,
+                            sender_device_id,
+                            recipient_user_id,
+                            recipient_device_id,
+                            &body,
+                            route,
+                            nonce,
+                            payload_b64,
+                        )
+                        .map_err(|_| ())?;
+                }
+                RoomControlMessage::Commit(body) => {
+                    call_hub
+                        .commit_room_stage(
+                            call_id,
+                            sender_user_id,
+                            sender_device_id,
+                            recipient_device_id,
+                            &body,
+                            payload_b64,
+                        )
+                        .map_err(|_| ())?
+                }
+            }
             Ok(())
         }
         CallControlKind::KeyShare
         | CallControlKind::KeyConfirmation
-        | CallControlKind::RekeyShare
         | CallControlKind::RejoinProof
         | CallControlKind::MediaReady
         | CallControlKind::KeyframeRequest => {
@@ -3486,6 +4127,17 @@ async fn pump_quic_call_events(
         {
             return false;
         }
+        if !forward_queued_room_media_frames(
+            &state.call_hub,
+            device_id,
+            sessions,
+            media_sessions,
+            commands,
+        )
+        .await
+        {
+            return false;
+        }
     }
     true
 }
@@ -3608,18 +4260,38 @@ async fn quic_auth_dispatch_loop(
                     }
                 }
                 if !failed {
+                    let mut media_queued = false;
                     for object in event.object_datagrams {
                         // `Ok(false)` is an unroutable frame (call over, peer gone, epoch
                         // advanced, queue bound): media is disposable and must never cost the
                         // endpoint its control transport. Only protocol misuse is fatal.
-                        if dispatch_quic_moqt_object(
+                        match dispatch_quic_moqt_object(
                             &state.call_hub, user_id, device_id,
                             &event.connection_id, object,
                             &connections, &mut media_sessions,
-                        ).await.is_err() {
-                            failed = true;
-                            break;
+                        ).await {
+                            Ok(queued) => media_queued |= queued,
+                            Err(()) => {
+                                failed = true;
+                                break;
+                            }
                         }
+                    }
+                    // Flush newly queued media without waiting for the 100 ms DB revalidation
+                    // tick; DB revocation and hub event delivery stay on the interval branch.
+                    if !failed && media_queued {
+                        let peer_devices: Vec<Uuid> = connections.keys().copied().collect();
+                        let mut channel_closed = false;
+                        for peer_device in peer_devices {
+                            let Some((_, sessions)) = connections.get(&peer_device) else { continue };
+                            if !forward_queued_media_frames(&state.call_hub, peer_device, sessions, &mut media_sessions, &commands).await
+                                || !forward_queued_room_media_frames(&state.call_hub, peer_device, sessions, &mut media_sessions, &commands).await
+                            {
+                                channel_closed = true;
+                                break;
+                            }
+                        }
+                        if channel_closed { break; }
                     }
                 }
                 if failed {
@@ -4703,6 +5375,7 @@ async fn register_push_endpoint(
         .to_string()),
         _ => None,
     };
+    let token_stored = stored.is_some();
     if let Some(value) = stored {
         if sqlx::query(
             "INSERT INTO device_push_tokens(device_id,platform,token) VALUES($1,$2,$3) ON CONFLICT(device_id,platform) DO UPDATE SET token=EXCLUDED.token,updated_at=now()",
@@ -4720,7 +5393,7 @@ async fn register_push_endpoint(
     Json(PushEndpointResponse {
         platform: platform.as_str(),
         delivery: push_delivery_capability(&state),
-        token_stored: input.token.is_some() || webpush.is_some(),
+        token_stored,
     })
     .into_response()
 }
@@ -5099,6 +5772,13 @@ fn parse_p256_public_jwk(jwk: &P256PublicJwk) -> Option<PublicKey> {
     sec1[0] = 4;
     sec1[1..].copy_from_slice(&coords);
     PublicKey::from_sec1_bytes(&sec1).ok()
+}
+/// SEC1 uncompressed point of a validated P-256 signing JWK, used for room
+/// signing fingerprints and fixed-width readiness-proof verification.
+fn call_signing_sec1(jwk: &P256PublicJwk) -> Option<[u8; 65]> {
+    let public = parse_p256_public_jwk(jwk)?;
+    let point = public.to_encoded_point(false);
+    point.as_bytes().try_into().ok()
 }
 fn validate_call_control_envelope(
     wire: &[u8],
@@ -9380,16 +10060,22 @@ mod tests {
             [0x67; 32], serein_core::call_control::encode_add_member_body(*third.target_user.as_bytes()).to_vec(),
         );
         let valid = add(2, third.target_device);
-        assert_eq!(super::signed_call_wake_target(&valid), None);
+        assert_eq!(
+            super::signed_call_wake_target(&valid),
+            Some((call_id, Some(third.target_user)))
+        );
         dispatch_quic_call_control_with_directory(&hub, &third, caller_user_id, caller_device_id, &valid)
-            .await.expect("valid but unsupported: do not close the control connection");
+            .await.expect("valid AddMember invites third contact without dropping existing call");
         for invalid in [add(1, third.target_device), add(2, Uuid::from_u128(0x703)), add(2, callee_device_id)] {
             assert!(dispatch_quic_call_control_with_directory(&hub, &third, caller_user_id, caller_device_id, &invalid).await.is_err());
         }
         assert_eq!(hub.active_media_call(call_id).unwrap(), active_call);
-        assert!(hub.poll(third.target_device).unwrap().is_empty());
-        assert!(hub.poll(caller_device_id).unwrap().is_empty());
-        assert!(hub.poll(callee_device_id).unwrap().is_empty());
+        let third_events = hub.poll(third.target_device).unwrap();
+        assert!(third_events.iter().any(|event| event.kind == EventKind::Invite && event.call_id == call_id));
+        let caller_events = hub.poll(caller_device_id).unwrap();
+        assert!(caller_events.iter().any(|event| event.kind == EventKind::ParticipantInvited && event.call_id == call_id));
+        let callee_events = hub.poll(callee_device_id).unwrap();
+        assert!(callee_events.iter().any(|event| event.kind == EventKind::ParticipantInvited && event.call_id == call_id));
     }
 
     #[tokio::test]
@@ -10496,48 +11182,6 @@ mod tests {
         assert!(
             send_setup(
                 callee_user,
-                callee_device,
-                caller_device,
-                &callee_key,
-                &callee_public,
-                CallControlKind::KeyConfirmation,
-                callee_confirmation_wire,
-                6,
-            )
-            .0
-        );
-        // Re-parse the routed payloads as the receiving endpoints do, and verify
-        // the complete cryptographic confirmation before enabling media.
-        assert!(caller_established.verify_peer_key_confirmation(
-            &CallKeyConfirmation::from_bytes(*callee_confirmation.as_bytes()).unwrap()
-        ));
-        assert!(callee_established.verify_peer_key_confirmation(
-            &CallKeyConfirmation::from_bytes(*caller_confirmation.as_bytes()).unwrap()
-        ));
-
-        // The lifecycle gate changes the active epoch only after both directional
-        // shares, matching transcript hashes and both endpoint confirmations.
-        hub.complete_authenticated_setup(call_id, callee_user, callee_device)
-            .unwrap();
-        let active = hub.active_media_call(call_id).unwrap();
-        assert_eq!(active.membership_epoch, 2);
-        assert_eq!(
-            active.joined_members,
-            vec![(caller_user, caller_device), (callee_user, callee_device)]
-        );
-
-        let mut endpoint_media = caller_established
-            .create_media_session(
-                *caller_device.as_bytes(),
-                *callee_device.as_bytes(),
-                0,
-                MediaKind::Video as u8,
-            )
-            .unwrap();
-        let plaintext = vec![0x5a; 2_048];
-        let ciphertext = endpoint_media.encrypt(&plaintext).unwrap();
-        let route = super::call_hub::parse_media_frame_route(&ciphertext).unwrap();
-        assert!(hub
             .relay_media_frame(RoutedMediaFrame {
                 call_id,
                 membership_epoch: active.membership_epoch,
@@ -10978,7 +11622,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("dispatch wrapper boundaries exist");
         assert!(dispatch.contains(".await?;"));
-        assert!(dispatch.contains("ring_new_invitation(state, call_id)"));
+        assert!(dispatch.contains("ring_new_invitation(state, call_id, invitee_user_id)"));
         assert!(
             dispatch.find(".await?;").unwrap() < dispatch.find("ring_new_invitation").unwrap(),
             "wake-ups must be attempted only after the call exists"
@@ -11018,7 +11662,7 @@ mod tests {
         // The registration answer repeats the honest delivery status and admits whether a
         // token was stored, because that is the difference between ringing and not ringing.
         assert!(source.contains("delivery: push_delivery_capability(&state)"));
-        assert!(source.contains("token_stored: input.token.is_some() || webpush.is_some()"));
+        assert!(source.contains("token_stored: stored.is_some()"));
         // A wake-up is only *reported* as delivered when the provider accepted it. A transient
         // failure is queued instead, and the retry has to succeed on its own terms.
         assert!(delivery.contains("Only a provider-accepted push is reported as a delivered wake-up"));

@@ -172,6 +172,25 @@ final class SereinCoreNative {
         @Override public synchronized void close(){if(handle!=0){nativeFreeCallControlGuard(handle);handle=0;}}
     }
 
+    static CallHandshakeTranscript createCallHandshakeTranscriptForRoom(byte[] callId, long membershipEpoch, byte[] relayNonce,
+            int mediaProfile, byte[] roomCommitment, byte[] initiatorDeviceId, byte[] initiatorLayer1Public, byte[] initiatorLayer2Public,
+            byte[] initiatorSigningPublicSec1, byte[] responderDeviceId, byte[] responderLayer1Public,
+            byte[] responderLayer2Public, byte[] responderSigningPublicSec1) {
+        requireLoaded();
+        if (callId == null || callId.length != 16 || membershipEpoch <= 0 || relayNonce == null || relayNonce.length != 32
+                || roomCommitment == null || roomCommitment.length != 32
+                || mediaProfile <= 0 || mediaProfile > 65535 || initiatorDeviceId == null || initiatorDeviceId.length != 16
+                || responderDeviceId == null || responderDeviceId.length != 16 || initiatorLayer1Public == null || initiatorLayer1Public.length != 32
+                || initiatorLayer2Public == null || initiatorLayer2Public.length != 32 || responderLayer1Public == null || responderLayer1Public.length != 32
+                || responderLayer2Public == null || responderLayer2Public.length != 32 || initiatorSigningPublicSec1 == null || initiatorSigningPublicSec1.length != 65
+                || responderSigningPublicSec1 == null || responderSigningPublicSec1.length != 65) throw new IllegalArgumentException("Room call transcript inputs are malformed.");
+        long handle = nativeCreateCallTranscriptForRoom(callId, membershipEpoch, relayNonce, mediaProfile, roomCommitment,
+                initiatorDeviceId, initiatorLayer1Public, initiatorLayer2Public, initiatorSigningPublicSec1,
+                responderDeviceId, responderLayer1Public, responderLayer2Public, responderSigningPublicSec1);
+        if (handle == 0) throw new IllegalArgumentException("Shared core rejected room call transcript fields.");
+        return new CallHandshakeTranscript(handle);
+    }
+
     static CallHandshakeTranscript createCallHandshakeTranscript(byte[] callId, long membershipEpoch, byte[] relayNonce,
             int mediaProfile, byte[] initiatorDeviceId, byte[] initiatorLayer1Public, byte[] initiatorLayer2Public,
             byte[] initiatorSigningPublicSec1, byte[] responderDeviceId, byte[] responderLayer1Public,
@@ -575,6 +594,9 @@ final class SereinCoreNative {
         @Override public synchronized void close() { if (handle != 0) { nativeMediaReadinessFree(handle); handle=0; } }
     }
 
+    private static native long nativeCreateCallTranscriptForRoom(byte[] callId, long epoch, byte[] relayNonce, int mediaProfile,
+            byte[] roomCommitment, byte[] initiatorDevice, byte[] initiatorLayer1, byte[] initiatorLayer2, byte[] initiatorSigning,
+            byte[] responderDevice, byte[] responderLayer1, byte[] responderLayer2, byte[] responderSigning);
     private static native long nativeCreateCallTranscript(byte[] callId, long epoch, byte[] relayNonce, int mediaProfile,
             byte[] initiatorDevice, byte[] initiatorLayer1, byte[] initiatorLayer2, byte[] initiatorSigning,
             byte[] responderDevice, byte[] responderLayer1, byte[] responderLayer2, byte[] responderSigning);
@@ -620,6 +642,49 @@ final class SereinCoreNative {
 
     private static native byte[] nativeFrameMediaObjects(byte[] frame, long firstId, int mediaKind, byte[] call, long epoch, byte[] sender);
     private static native byte[] nativeExtractMediaObject(byte[] object, int mediaKind, byte[] call, long epoch, byte[] sender);
+    private static native byte[] nativeFrameRoomMediaObjects(byte[] frame, long firstId, int mediaKind, int codecProfile, byte[] call, long epoch, byte[] sender);
+    private static native byte[] nativeExtractRoomMediaObject(byte[] object, int mediaKind, int codecProfile, byte[] call, long epoch, byte[] sender);
+    private static native long nativeNewRoomPacketReassembler();
+    private static native byte[] nativePushRoomPacket(long handle, byte[] packet, long objectId, long monotonicMs);
+    private static native void nativeFreeRoomPacketReassembler(long handle);
+
+    static CallMediaObject[] frameRoomMediaObjects(byte[] frame, long firstId, int mediaKind, int codecProfile, java.util.UUID call, long epoch, java.util.UUID sender) {
+        requireLoaded();
+        byte[] records = nativeFrameRoomMediaObjects(frame, firstId, mediaKind, codecProfile, callUuidBytes(call), epoch, callUuidBytes(sender));
+        if (records == null) throw new IllegalArgumentException("Shared-core room media object framing failed.");
+        java.util.ArrayList<CallMediaObject> result = new java.util.ArrayList<>();
+        try {
+            for (int offset = 0; offset < records.length;) {
+                if (offset + 10 > records.length) throw new IllegalStateException("Truncated room media object record.");
+                long id = 0; for (int i = 0; i < 8; i++) id = (id << 8) | (records[offset + i] & 255L);
+                offset += 8; int size = ((records[offset] & 255) << 8) | (records[offset + 1] & 255); offset += 2;
+                if (size <= 48 || size > 948 || offset + size > records.length) throw new IllegalStateException("Invalid room media object record.");
+                result.add(new CallMediaObject(id, java.util.Arrays.copyOfRange(records, offset, offset + size))); offset += size;
+            }
+            return result.toArray(new CallMediaObject[0]);
+        } finally { java.util.Arrays.fill(records, (byte) 0); }
+    }
+
+    static byte[] extractRoomMediaObject(byte[] object, int mediaKind, int codecProfile, java.util.UUID call, long epoch, java.util.UUID sender) {
+        requireLoaded();
+        byte[] fragment = nativeExtractRoomMediaObject(object, mediaKind, codecProfile, callUuidBytes(call), epoch, callUuidBytes(sender));
+        if (fragment == null) throw new SecurityException("Room media object did not match the subscribed room track.");
+        return fragment;
+    }
+
+    static final class RoomPacketReassembler implements AutoCloseable {
+        private long handle;
+        RoomPacketReassembler() { requireLoaded(); handle = nativeNewRoomPacketReassembler(); if (handle == 0) throw new IllegalStateException("Room packet reassembler allocation failed."); }
+        synchronized byte[] push(CallMediaObject object) {
+            if (handle == 0) throw new IllegalStateException("Room packet reassembler is closed.");
+            if (object == null || object.payload == null || object.payload.length == 0 || object.payload.length > 900)
+                throw new IllegalArgumentException("Room object packet is invalid.");
+            byte[] frame = nativePushRoomPacket(handle, object.payload, object.objectId, android.os.SystemClock.elapsedRealtime());
+            if (frame == null) throw new IllegalArgumentException("Room packet reassembly failed.");
+            return frame.length == 0 ? null : frame;
+        }
+        @Override public synchronized void close() { if (handle != 0) { nativeFreeRoomPacketReassembler(handle); handle = 0; } }
+    }
     private static byte[] callUuidBytes(java.util.UUID value) {
         return java.nio.ByteBuffer.allocate(16).putLong(value.getMostSignificantBits()).putLong(value.getLeastSignificantBits()).array();
     }
@@ -670,4 +735,171 @@ final class SereinCoreNative {
     private static native long nativeNewCallPacketReassembler();
     private static native byte[] nativePushCallPacket(long handle, byte[] packet, long objectId, long monotonicMs);
     private static native void nativeFreeCallPacketReassembler(long handle);
+
+    private static native long nativeNewCallRoom(byte[] callId, byte[] localDeviceId, long epoch, byte[] commitment);
+    private static native byte[] nativeCallRoomTip(long handle);
+    private static native byte[] nativeCallRoomStage(long handle, byte[] candidateBody, byte[] pinBlock,
+            byte[] layer1Private, byte[] layer2Private);
+    private static native byte[] nativeCallRoomWrapFor(long handle, byte[] peerDeviceId, long handshakeHandle,
+            byte[] nonce1, byte[] nonce2);
+    private static native int nativeCallRoomInstallFrom(long handle, byte[] peerDeviceId, long handshakeHandle,
+            byte[] envelope);
+    private static native byte[] nativeCallRoomReadySigningBytes(long handle);
+    private static native int nativeCallRoomAbort(long handle, long epoch, byte[] commitment);
+    private static native int nativeCallRoomCommit(long handle, long epoch, byte[] commitment, byte[] proofBlock);
+    private static native byte[] nativeCallRoomP256FixedSignature(byte[] derSignature);
+    private static native byte[] nativeCallRoomSealForSignature(long handle, int mediaKind, int codecProfile,
+            byte[] plaintext);
+    private static native byte[] nativeCallRoomAttachSignature(long handle, byte[] sealedFrame, byte[] signatureDer);
+    private static native byte[] nativeCallRoomOpen(long handle, int mediaKind, int codecProfile,
+            byte[] senderDeviceId, byte[] frame);
+    private static native void nativeFreeCallRoom(long handle);
+
+    private static native byte[] nativeCallRoomCandidateEncode(long predecessorEpoch, byte[] predecessorCommitment,
+            long targetEpoch, byte[] rosterBlock, byte[] routeBlock);
+    private static native byte[] nativeCallRoomBootstrapCommitment(byte[] callId, long epoch, byte[] rosterBlock);
+    private static native byte[] nativeCallRoomKeyEnvelopeEncode(long targetEpoch, byte[] commitment,
+            byte[] senderDeviceId, byte[] sealedEnvelope);
+    private static native byte[] nativeCallRoomReadyEncode(long targetEpoch, byte[] commitment,
+            byte[] fixedSignature);
+    private static native byte[] nativeCallRoomCommitEncode(long predecessorEpoch, byte[] predecessorCommitment,
+            long targetEpoch, byte[] targetCommitment);
+    private static native int nativeCallRoomControlPhase(byte[] body);
+    private static native byte[] nativeCallRoomCandidateInspect(byte[] body);
+    private static native byte[] nativeCallRoomCandidateRosterCopy(byte[] body, int index);
+    private static native byte[] nativeCallRoomCandidateRouteMeta(byte[] body, int index);
+    private static native byte[] nativeCallRoomCandidateRouteRecipientCopy(byte[] body, int routeIndex,
+            int recipientIndex);
+    private static native byte[] nativeCallRoomKeyEnvelopeInspect(byte[] body);
+    private static native byte[] nativeCallRoomReadyInspect(byte[] body);
+    private static native byte[] nativeCallRoomCommitInspect(byte[] body);
+
+    /**
+     * Staged endpoint sender-key room runtime. All wrapping, epoch gating and
+     * media sealing stay inside shared core; sender keys never cross this bridge.
+     */
+    static final class CallRoomRuntime implements AutoCloseable {
+        private long handle;
+        private CallRoomRuntime(long value) { handle = value; }
+        private void open() { if (handle == 0) throw new IllegalStateException("Room media runtime is closed."); }
+        synchronized long epoch() { open(); return readLong(nativeCallRoomTip(handle), 0); }
+        synchronized byte[] commitment() { open(); byte[] packed = nativeCallRoomTip(handle); return java.util.Arrays.copyOfRange(packed, 8, 40); }
+        synchronized byte[] stage(byte[] candidateBody, byte[] pinBlock, byte[] layer1Private, byte[] layer2Private) {
+            open();
+            byte[] packed = nativeCallRoomStage(handle, candidateBody, pinBlock, layer1Private, layer2Private);
+            if (packed == null || packed.length != 40) throw new IllegalStateException("Room candidate staging failed.");
+            return packed;
+        }
+        synchronized byte[] wrapFor(byte[] peerDeviceId, EstablishedCallHandshake pair, byte[] nonce1, byte[] nonce2) {
+            open();
+            if (pair == null || pair.handle == 0) throw new IllegalArgumentException("Confirmed pair handshake is required.");
+            byte[] envelope = nativeCallRoomWrapFor(handle, peerDeviceId, pair.handle, nonce1, nonce2);
+            if (envelope == null || envelope.length != 177) throw new IllegalStateException("Room sender-key wrap failed.");
+            return envelope;
+        }
+        synchronized void installFrom(byte[] peerDeviceId, EstablishedCallHandshake pair, byte[] envelope) {
+            open();
+            if (pair == null || pair.handle == 0) throw new IllegalArgumentException("Confirmed pair handshake is required.");
+            int status = nativeCallRoomInstallFrom(handle, peerDeviceId, pair.handle, envelope);
+            if (status != 1) throw new IllegalStateException("Room sender-key install failed (" + status + ").");
+        }
+        synchronized byte[] readySigningBytes() {
+            open();
+            byte[] out = nativeCallRoomReadySigningBytes(handle);
+            if (out == null) throw new IllegalStateException("Room readiness bytes are not ready.");
+            return out;
+        }
+        synchronized boolean abort(long epoch, byte[] commitment) {
+            open(); return nativeCallRoomAbort(handle, epoch, commitment) == 1;
+        }
+        synchronized void commit(long epoch, byte[] commitment, byte[] proofBlock) {
+            open();
+            int status = nativeCallRoomCommit(handle, epoch, commitment, proofBlock);
+            if (status != 1) throw new IllegalStateException("Room commit was rejected (" + status + ").");
+        }
+        synchronized byte[] sealForSignature(int mediaKind, int codecProfile, byte[] plaintext) {
+            open();
+            byte[] packed = nativeCallRoomSealForSignature(handle, mediaKind, codecProfile, plaintext);
+            if (packed == null || packed.length < 5) throw new IllegalStateException("Room frame sealing failed.");
+            return packed;
+        }
+        synchronized byte[] attachSignature(byte[] sealedFrame, byte[] signatureDer) {
+            open();
+            byte[] signed = nativeCallRoomAttachSignature(handle, sealedFrame, signatureDer);
+            if (signed == null) throw new IllegalStateException("Room frame signature was rejected.");
+            return signed;
+        }
+        synchronized byte[] open(int mediaKind, int codecProfile, byte[] senderDeviceId, byte[] frame) {
+            open();
+            byte[] plaintext = nativeCallRoomOpen(handle, mediaKind, codecProfile, senderDeviceId, frame);
+            if (plaintext == null) throw new SecurityException("Room frame authentication or authorization failed.");
+            return plaintext;
+        }
+        @Override public synchronized void close() { if (handle != 0) { nativeFreeCallRoom(handle); handle = 0; } }
+    }
+
+    static CallRoomRuntime createCallRoom(byte[] callId, byte[] localDeviceId, long epoch, byte[] commitment) {
+        requireLoaded();
+        if (callId == null || callId.length != 16 || localDeviceId == null || localDeviceId.length != 16
+                || epoch <= 0 || commitment == null || commitment.length != 32)
+            throw new IllegalArgumentException("Room runtime identity or epoch tip is invalid.");
+        long handle = nativeNewCallRoom(callId, localDeviceId, epoch, commitment);
+        if (handle == 0) throw new IllegalArgumentException("Shared core rejected the room runtime.");
+        return new CallRoomRuntime(handle);
+    }
+
+    static byte[] callRoomCandidateEncode(long predecessorEpoch, byte[] predecessorCommitment, long targetEpoch,
+            byte[] rosterBlock, byte[] routeBlock) {
+        requireLoaded();
+        byte[] out = nativeCallRoomCandidateEncode(predecessorEpoch, predecessorCommitment, targetEpoch,
+                rosterBlock, routeBlock);
+        if (out == null) throw new IllegalArgumentException("Room candidate encoding failed.");
+        return out;
+    }
+    static byte[] callRoomBootstrapCommitment(byte[] callId, long epoch, byte[] rosterBlock) {
+        requireLoaded();
+        byte[] out = nativeCallRoomBootstrapCommitment(callId, epoch, rosterBlock);
+        if (out == null || out.length != 32) throw new IllegalArgumentException("Room bootstrap commitment failed.");
+        return out;
+    }
+    static byte[] callRoomKeyEnvelopeEncode(long targetEpoch, byte[] commitment, byte[] senderDeviceId,
+            byte[] sealedEnvelope) {
+        requireLoaded();
+        byte[] out = nativeCallRoomKeyEnvelopeEncode(targetEpoch, commitment, senderDeviceId, sealedEnvelope);
+        if (out == null) throw new IllegalArgumentException("Room key-envelope encoding failed.");
+        return out;
+    }
+    static byte[] callRoomReadyEncode(long targetEpoch, byte[] commitment, byte[] fixedSignature) {
+        requireLoaded();
+        byte[] out = nativeCallRoomReadyEncode(targetEpoch, commitment, fixedSignature);
+        if (out == null) throw new IllegalArgumentException("Room readiness encoding failed.");
+        return out;
+    }
+    static byte[] callRoomCommitEncode(long predecessorEpoch, byte[] predecessorCommitment, long targetEpoch,
+            byte[] targetCommitment) {
+        requireLoaded();
+        byte[] out = nativeCallRoomCommitEncode(predecessorEpoch, predecessorCommitment, targetEpoch, targetCommitment);
+        if (out == null) throw new IllegalArgumentException("Room commit encoding failed.");
+        return out;
+    }
+    static int callRoomControlPhase(byte[] body) { requireLoaded(); return nativeCallRoomControlPhase(body); }
+    static byte[] callRoomCandidateInspect(byte[] body) { requireLoaded(); return nativeCallRoomCandidateInspect(body); }
+    static byte[] callRoomCandidateRosterCopy(byte[] body, int index) { requireLoaded(); return nativeCallRoomCandidateRosterCopy(body, index); }
+    static byte[] callRoomCandidateRouteMeta(byte[] body, int index) { requireLoaded(); return nativeCallRoomCandidateRouteMeta(body, index); }
+    static byte[] callRoomCandidateRouteRecipientCopy(byte[] body, int routeIndex, int recipientIndex) {
+        requireLoaded(); return nativeCallRoomCandidateRouteRecipientCopy(body, routeIndex, recipientIndex);
+    }
+    static byte[] callRoomKeyEnvelopeInspect(byte[] body) { requireLoaded(); return nativeCallRoomKeyEnvelopeInspect(body); }
+    static byte[] callRoomReadyInspect(byte[] body) { requireLoaded(); return nativeCallRoomReadyInspect(body); }
+    static byte[] callRoomCommitInspect(byte[] body) { requireLoaded(); return nativeCallRoomCommitInspect(body); }
+    static byte[] callRoomP256FixedSignature(byte[] derSignature) {
+        requireLoaded();
+        byte[] out = nativeCallRoomP256FixedSignature(derSignature);
+        if (out == null || out.length != 64) throw new IllegalArgumentException("P-256 signature conversion failed.");
+        return out;
+    }
+    private static long readLong(byte[] packed, int offset) {
+        long value = 0; for (int i = 0; i < 8; i++) value = (value << 8) | (packed[offset + i] & 255L);
+        return value;
+    }
 }

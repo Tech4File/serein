@@ -102,8 +102,10 @@ test('video is negotiated explicitly and never silently downgraded', () => {
   const negotiation = read('crates', 'serein-core', 'src', 'media_negotiation.rs');
   assert.match(negotiation, /pub const ACCEPT_AUDIO_ONLY: u8 = 2;/);
   assert.match(negotiation, /pub struct NegotiatedMode \{/);
-  // The hub changes the call mode before any event is built, so both sides see audio.
-  assert.match(hub, /if audio_only \{[\s\S]{0,200}call\.mode = MediaMode::Audio;/);
+  // The hub changes the call mode before any event is built, so both sides see audio,
+  // but a late audio-only answerer must not downgrade an established group video path.
+  assert.match(hub, /if audio_only \{[\s\S]{0,1200}if downgrade_mode \{\s*call\.mode = MediaMode::Audio;/);
+  assert.match(hub, /\.filter\(\|member\| member\.joined_device\.is_some\(\)\)[\s\S]{0,60}\.count\(\)\s*<\s*2/);
   // The dispatcher decodes the intent with the shared core, not with a local rule.
   assert.match(read('backend', 'src', 'main.rs'), /media_negotiation::parse_accept_intent/);
   // Every client states its real capability when answering.

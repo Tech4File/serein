@@ -62,3 +62,13 @@ test('hub join cannot alone claim peer keys verified or enable audio', () => {
   assert.ok(refusal >= 0 && ready > refusal, 'refuse incomplete readiness before promoting the call');
   assert.equal((app.match(/promoteWebEndpointReadiness\(\)/g) || []).length, 3, 'gate is called after each independently ordered event');
 });
+
+test('room namespace routing, group session script, video answer, and pagehide cleanup are wired', () => {
+  const app = read('frontend/web/app.js');
+  const html = read('frontend/web/index.html');
+  assert.match(html, /call-room-session\.js\?v=/);
+  assert.match(app, /namespace === 'rooms'/);
+  assert.match(app, /callAnswerIncomingVideo/);
+  assert.match(app, /pagehide/);
+  assert.match(app, /stopRoomMediaPlane/);
+});

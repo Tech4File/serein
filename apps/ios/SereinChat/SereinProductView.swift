@@ -460,6 +460,7 @@ private struct SereinContactProfile: View {
     @ObservedObject var engine: SereinChatEngine
     let contact: SereinContact
     let messages: [SereinChatMessage]
+    var onStartCall: ((UInt8) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var favorite = false
     @State private var showBlockConfirmation = false
@@ -483,8 +484,16 @@ private struct SereinContactProfile: View {
                                 .foregroundStyle(contact.email_verified ? SereinPalette.green : .secondary)
                             HStack(spacing: 8) {
                                 profileAction("Message", systemImage: "bubble.left.and.bubble.right.fill", enabled: true) { dismiss() }
-                                profileAction("Audio call unavailable", systemImage: "phone.fill", enabled: false) { }
-                                profileAction("Video call unavailable", systemImage: "video.fill", enabled: false) { }
+                                profileAction("Audio call", systemImage: "phone.fill", enabled: !contact.isReadOnly) {
+                                    dismiss()
+                                    onStartCall?(1)
+                                }
+                                profileAction(SereinCallCoordinator.nativeVideoAvailable ? "Video call" : "Video (Debug)",
+                                              systemImage: "video.fill",
+                                              enabled: !contact.isReadOnly && SereinCallCoordinator.nativeVideoAvailable) {
+                                    dismiss()
+                                    onStartCall?(2)
+                                }
                             }.frame(maxWidth: 360).padding(.top, 5)
                             Text("Private account email is not shared.").font(.system(.footnote, relativeTo: .body)).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity).padding(.vertical, 8)
@@ -997,7 +1006,11 @@ private struct SereinNativeConversation: View {
             .sereinModal(isPresented: Binding(get: { historySyncError != nil }, set: { if !$0 { historySyncError = nil } }), title: "History or key operation", message: historySyncError ?? "Operation did not complete.", actions: [SereinModalAction("OK") { historySyncError = nil }])
         }
         .onDisappear { SereinWakeUpRouter.shared.detach(conversation: calls) }
-        .fullScreenCover(isPresented: $showProfile) { SereinContactProfile(api: api, engine: engine, contact: contact, messages: engine.messages) }
+        .fullScreenCover(isPresented: $showProfile) {
+            SereinContactProfile(api: api, engine: engine, contact: contact, messages: engine.messages) { mode in
+                calls.openOutgoingPreview(mediaMode: mode)
+            }
+        }
         .sheet(isPresented: $showGIFPicker) { SereinNativeGIFPicker { url in Task { defer { try? FileManager.default.removeItem(at: url) }; await engine.sendFile(url: url, filename: url.lastPathComponent, contentType: "image/gif") } } }
         .sheet(isPresented: Binding(get: { calls.phase != .idle || calls.outgoingPreview != nil },
                                     set: { shown in if !shown && !calls.phase.isBusy { calls.cancelOutgoingPreview(); calls.dismissTerminal() } })) {

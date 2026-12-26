@@ -117,7 +117,7 @@ final class SereinCallKitRinger: NSObject, CXProviderDelegate {
     /// Reconcile them through the real coordinator instead of blindly fulfilling the action.
     static func reconcileAction() -> (answer: Bool, end: Bool)? {
         guard let coordinator = activeCoordinator, coordinator.callKitActionAllowed else { return nil }
-        return (answer: coordinator.phase == .ringing && !coordinator.incomingIsGroup,
+        return (answer: coordinator.phase == .ringing,
                 end: coordinator.phase != .idle)
     }
 

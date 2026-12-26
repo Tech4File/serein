@@ -51,13 +51,16 @@ class FakeChunk {
 }
 
 function makeCodecs(state) {
+  let encoderIndex = 0;
   const Encoder = class {
     static async isConfigSupported(config) { return { supported: true, config }; }
-    constructor({ output }) { this.output = output; }
+    constructor({ output }) { this.output = output; this.index = encoderIndex++; }
     get encodeQueueSize() { return state.encoderQueueSize; }
     configure() {}
     encode(frame, options = {}) {
-      if (state.failEncode) throw new Error('encoder refused the frame');
+      if (state.failEncode || (typeof state.failEncoderIndex === 'number' && this.index === state.failEncoderIndex)) {
+        throw new Error('encoder refused the frame');
+      }
       const type = options.keyFrame ? 'key' : 'delta';
       state.encoded.push(type);
       Promise.resolve().then(() => {
@@ -195,13 +198,15 @@ function relayedRoomObject(fragment, { sender, mediaKind = 2, callId = CALL_ID, 
  * One caller room with N peers. Each peer is a real endpoint (its own session, channel and
  * receive gate) joined to the room through a transport that moves the real packets.
  */
-async function makeRoom({ peerCount = 2, encoderQueueSize = 0, failEncode = false, frames = 1 } = {}) {
+async function makeRoom({ peerCount = 2, encoderQueueSize = 0, failEncode = false, failEncoderIndex = null, frames = 1 } = {}) {
   const core = await loadCore();
   const win = loadPage(['call-video-session.js', 'call-video-media.js', 'call-video-call.js']);
   const { SereinVideoCall } = win;
 
   const ids = ['b', 'c', 'd'].slice(0, peerCount);
-  const state = { encoded: [], decoded: [], encoderQueueSize, failEncode };
+  const peerState = { encoded: [], decoded: [], encoderQueueSize: 0, failEncode: false };
+  const peerCodecs = makeCodecs(peerState);
+  const state = { encoded: [], decoded: [], encoderQueueSize, failEncode, failEncoderIndex };
   const { Encoder, Decoder } = makeCodecs(state);
 
   const peerEndpoints = {};
@@ -262,8 +267,8 @@ async function makeRoom({ peerCount = 2, encoderQueueSize = 0, failEncode = fals
       callId: CALL_ID,
       localDeviceId: id === ids[0] ? PEER_DEVICE_A : PEER_DEVICE_B,
       sendControl: async () => {},
-      VideoEncoderCtor: Encoder,
-      VideoDecoderCtor: Decoder,
+      VideoEncoderCtor: peerCodecs.Encoder,
+      VideoDecoderCtor: peerCodecs.Decoder,
       EncodedVideoChunkCtor: FakeChunk,
       captureFactory: captureFactory([]),
       rendererFactory: rendererFactory(peerRendered[id]),
@@ -276,6 +281,7 @@ async function makeRoom({ peerCount = 2, encoderQueueSize = 0, failEncode = fals
     id,
     // Each link publishes under its own sender identity, as two real devices would.
     localDeviceId: index === 0 ? PEER_DEVICE_A : PEER_DEVICE_B,
+    peerDeviceId: ROOM_SENDERS[id],
     transport: roomTransportFor(id),
     reassembler: reassembler(),
     mount: null,
@@ -329,15 +335,18 @@ test('one camera fans out to every peer and each peer decodes the frame', async 
 });
 
 test('a peer whose encoder fails is isolated and the rest of the room keeps running', async () => {
-  const { room, state } = await makeRoom({ peerCount: 2, failEncode: true });
+  const { room, peerRendered, state } = await makeRoom({ peerCount: 2, failEncoderIndex: 0 });
   try {
     await room.start();
     await settle();
     const stats = room.stats();
-    assert.equal(stats.totals.failedPeers, 2, 'both fake encoders refused, so both peers are marked failed');
-    assert.equal(stats.totals.encoded, 0);
-    assert.ok(stats.peers.every(peer => peer.failed && /encoder refused/.test(peer.lastError)));
-    assert.deepEqual(state.encoded, [], 'nothing was handed to a broken encoder');
+    assert.equal(stats.totals.failedPeers, 1, 'only the failing peer is marked failed');
+    assert.equal(stats.totals.encoded, 1, 'the healthy peer still encodes');
+    assert.equal(stats.peers.find(peer => peer.id === 'b').failed, true);
+    assert.match(stats.peers.find(peer => peer.id === 'b').lastError, /encoder refused/);
+    assert.equal(stats.peers.find(peer => peer.id === 'c').failed, false);
+    assert.deepEqual(peerRendered.c, [{ width: 640, height: 480 }], 'the healthy peer still renders');
+    assert.deepEqual(state.encoded, ['key'], 'only the healthy peer encoded');
   } finally {
     room.stop();
   }

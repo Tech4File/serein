@@ -81,6 +81,17 @@ final class SereinCallSessionControl {
         try send(kind: 8, callID: callID, epoch: membershipEpoch, recipient: peerDeviceID, body: Data([1]))
     }
 
+    func addMember(callID: UUID, membershipEpoch: UInt64, targetUserID: UUID, recipientDeviceID: UUID) throws {
+        var body = Data([1]) + Self.uuidBytes(targetUserID)
+        defer { body.resetBytes(in: 0..<body.count) }
+        try send(kind: 10, callID: callID, epoch: membershipEpoch, recipient: recipientDeviceID, body: body)
+    }
+
+    func sendRoomControl(callID: UUID, membershipEpoch: UInt64, recipientDeviceID: UUID, body: Data) throws {
+        guard (1...8192).contains(body.count) else { throw SereinCoreBridge.RatchetError.invalidInput }
+        try send(kind: 3, callID: callID, epoch: membershipEpoch, recipient: recipientDeviceID, body: body)
+    }
+
     /// Relay one reconnect proof (kind 9) to the peer device. The body is the shared
     /// core's canonical `[1, 1, 0x52, nonce32, tag32]`; it is never built here.
     func sendRejoinProof(callID: UUID, membershipEpoch: UInt64, peerDeviceID: UUID, body: Data) throws {
@@ -128,10 +139,9 @@ final class SereinCallSessionControl {
 
     private func send(kind: UInt8, callID: UUID, epoch: UInt64, recipient: UUID, body: Data) throws {
         try requireOpen()
-        // 4..11 covers the whole call-control kind space; the shared core validates
-        // every body, so this guard must never be narrower (add_member and media
-        // readiness were unreachable on iOS while it stopped at 9).
-        guard (4...12).contains(kind), epoch > 0, recipient != localDeviceID,
+        // 3 is rekey_share (room candidate, key envelope, ready, commit);
+        // 4..12 covers the rest of the call-control kind space validated by shared core.
+        guard (kind == 3 || (4...12).contains(kind)), epoch > 0, recipient != localDeviceID,
               !body.isEmpty, body.count <= 65_536 else { throw SereinCoreBridge.RatchetError.invalidInput }
         var nonce = Data(count: 32)
         guard nonce.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }) == errSecSuccess else {

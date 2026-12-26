@@ -99,6 +99,30 @@ final class SereinCallSessionControl implements AutoCloseable {
         send(11, callId, epoch, remoteDeviceId, body);
     }
 
+    synchronized void addMember(UUID callId, long epoch, String targetUserId, String recipientDeviceId) throws Exception {
+        requireOpen();
+        byte[] target = uuidBytes(targetUserId, "target account ID");
+        byte[] body = new byte[17];
+        body[0] = 1;
+        System.arraycopy(target, 0, body, 1, 16);
+        try { send(10, callId, epoch, recipientDeviceId, body); }
+        finally { Arrays.fill(target, (byte) 0); Arrays.fill(body, (byte) 0); }
+    }
+
+    synchronized void sendRoomControl(UUID callId, long epoch, String recipientDeviceId, byte[] body) throws Exception {
+        requireOpen();
+        if (body == null || body.length < 2 || body.length > 8192 || body[0] != 1 || body[1] < 1 || body[1] > 4)
+            throw new IllegalArgumentException("Invalid room-control body.");
+        send(3, callId, epoch, recipientDeviceId, body);
+    }
+
+    synchronized void sendSignedControlWire(byte[] signedWire) throws Exception {
+        requireOpen();
+        if (signedWire == null || signedWire.length == 0 || signedWire.length > 45 * 1024)
+            throw new IllegalArgumentException("Signed control wire is invalid.");
+        transport.sendCallControl(signedWire);
+    }
+
     private static final int ACCEPT_AS_REQUESTED = 1;
     private static final int ACCEPT_AUDIO_ONLY = 2;
 
@@ -119,7 +143,7 @@ final class SereinCallSessionControl implements AutoCloseable {
         // readiness, video keyframe request. The shared core validates every body; this
         // guard must never be narrower than the kind space or whole features die
         // silently on Android.
-        if (kind < 4 || kind > 12 || callId == null || epoch < 1 || body == null || body.length < 1 || body.length > 65_536)
+        if (!(kind == 3 || (kind >= 4 && kind <= 12)) || callId == null || epoch < 1 || body == null || body.length < 1 || body.length > 65_536)
             throw new IllegalArgumentException("Signed call-control fields are invalid.");
         byte[] call = uuidBytes(callId.toString(), "call ID");
         byte[] recipient = uuidBytes(recipientDeviceId, "recipient device ID");

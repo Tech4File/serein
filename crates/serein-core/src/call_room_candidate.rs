@@ -9,6 +9,7 @@ use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 const DOMAIN: &[u8] = b"Serein/call-room-candidate/v1\0";
+const BOOTSTRAP_DOMAIN: &[u8] = b"Serein/call-room-bootstrap/v1\0";
 const READY_DOMAIN: &[u8] = b"Serein/call-room-ready/v1\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,6 +97,46 @@ pub fn verify_room_ready_proofs(
         seen |= bit;
     }
     Ok(commitment)
+}
+
+/// Deterministic tip for the first group candidate on an already-established
+/// 1:1 call (or a survivor roster immediately after a removal). The tip binds
+/// the call, current epoch and exact pinned member roster; it carries no keys
+/// and grants no membership authority by itself.
+pub fn room_bootstrap_commitment(
+    call: [u8; 16],
+    epoch: u64,
+    members: &[RoomMember],
+) -> Result<[u8; 32], RoomCandidateError> {
+    if call == [0; 16] || epoch == 0 {
+        return Err(RoomCandidateError::InvalidAncestry);
+    }
+    if !(2..=ROOM_MAX_DEVICES).contains(&members.len()) {
+        return Err(RoomCandidateError::InvalidRoster);
+    }
+    let mut roster = members.to_vec();
+    roster.sort_unstable();
+    for (index, member) in roster.iter().enumerate() {
+        if member.account == [0; 16] || member.device == [0; 16]
+            || member.signing_fingerprint == [0; 32]
+            || roster[..index].iter().any(|other| other.account == member.account
+                || other.device == member.device
+                || other.signing_fingerprint == member.signing_fingerprint)
+        {
+            return Err(RoomCandidateError::InvalidRoster);
+        }
+    }
+    let mut hash = Sha256::new();
+    hash.update(BOOTSTRAP_DOMAIN);
+    hash.update(call);
+    hash.update(epoch.to_be_bytes());
+    hash.update([roster.len() as u8]);
+    for member in &roster {
+        hash.update(member.account);
+        hash.update(member.device);
+        hash.update(member.signing_fingerprint);
+    }
+    Ok(hash.finalize().into())
 }
 
 /// Hash fixed-width fields in big-endian order, including explicit list lengths.
@@ -198,6 +239,23 @@ mod tests {
             profile: 1,
             recipients: receivers.iter().map(|n| member(*n).device).collect(),
         }
+    }
+
+    #[test]
+    fn bootstrap_tip_is_order_independent_and_binds_epoch_and_roster() {
+        let roster = [member(1), member(2)];
+        let expected = room_bootstrap_commitment(CALL, 1, &roster).unwrap();
+        assert_ne!(expected, [0; 32]);
+        assert_eq!(Ok(expected), room_bootstrap_commitment(CALL, 1, &[roster[1], roster[0]]));
+        assert_ne!(Ok(expected), room_bootstrap_commitment(CALL, 2, &roster));
+        assert_ne!(Ok(expected), room_bootstrap_commitment([2; 16], 1, &roster));
+        assert!(room_bootstrap_commitment(CALL, 0, &roster).is_err());
+        assert!(room_bootstrap_commitment(CALL, 1, &[roster[0]]).is_err());
+        let duplicate = RoomMember { device: roster[0].device, ..roster[1] };
+        assert_eq!(
+            room_bootstrap_commitment(CALL, 1, &[roster[0], duplicate]),
+            Err(RoomCandidateError::InvalidRoster)
+        );
     }
 
     #[test]

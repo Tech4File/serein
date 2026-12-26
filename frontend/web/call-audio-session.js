@@ -285,7 +285,15 @@
       const bytes = new Uint8Array(target * 2);
       let source = pcmDownsampleOffset;
       for (let index = 0; index < target; index += 1, source += 3) {
-        const sample = Math.max(-1, Math.min(1, Number.isFinite(input[source]) ? input[source] : 0));
+        // Simple 3-tap box average before 3:1 decimation reduces high-frequency aliasing.
+        let sum = 0;
+        let taps = 0;
+        for (let k = 0; k < 3 && source + k < input.length; k += 1) {
+          const s = input[source + k];
+          sum += Number.isFinite(s) ? s : 0;
+          taps += 1;
+        }
+        const sample = Math.max(-1, Math.min(1, taps ? sum / taps : 0));
         const value = Math.max(-32768, Math.min(32767, Math.round(sample * 32767)));
         bytes[index * 2] = value & 0xff;
         bytes[index * 2 + 1] = (value >> 8) & 0xff;
@@ -633,7 +641,7 @@
             try { encoder.encode(audio); } finally { audio.close(); }
           };
         }
-        onStatus('ENCRYPTED AUDIO STARTING · NOT CONNECTED', 'Microphone capture is active; waiting for initial encrypted audio packets. Camera/video is not implemented.');
+        onStatus('ENCRYPTED AUDIO STARTING · NOT CONNECTED', 'Microphone capture is active; waiting for initial encrypted audio packets. Video starts only after mutual audio readiness when negotiated.');
       } catch (error) {
         await stop();
         throw error;

@@ -94,6 +94,14 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
             SereinCoreNative.CallMediaHandle outbound, SereinCoreNative.CallMediaHandle inbound,
             UUID callId, UUID localDeviceId, UUID peerDeviceId, long membershipEpoch,
             Context context, int audioProfile, Listener listener) {
+        this(transport, outbound, inbound, callId, localDeviceId, peerDeviceId, membershipEpoch,
+                context, audioProfile, 1L, listener);
+    }
+
+    SereinAndroidCallMediaSession(SereinCallNativeTransport transport,
+            SereinCoreNative.CallMediaHandle outbound, SereinCoreNative.CallMediaHandle inbound,
+            UUID callId, UUID localDeviceId, UUID peerDeviceId, long membershipEpoch,
+            Context context, int audioProfile, long initialObjectId, Listener listener) {
         if (audioProfile != SereinCallAudioProfile.OPUS && audioProfile != SereinCallAudioProfile.PCM16)
             throw new IllegalArgumentException("The negotiated call audio profile is unsupported.");
         if (transport == null || outbound == null || inbound == null || callId == null
@@ -111,11 +119,14 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
         this.listener = listener;
         this.appContext = context.getApplicationContext();
         this.audioProfile = audioProfile;
+        this.nextObjectId = Math.max(1L, initialObjectId);
         this.sampleRate = audioProfile == SereinCallAudioProfile.PCM16
                 ? SereinCallAudioProfile.PCM16_SAMPLE_RATE : SAMPLE_RATE;
         this.pcmFrameBytes = audioProfile == SereinCallAudioProfile.PCM16
                 ? SereinCallAudioProfile.PCM16_FRAME_BYTES : PCM_PACKET_BYTES;
     }
+
+    long nextObjectId() { return nextObjectId; }
 
     int audioProfile() { return audioProfile; }
 
