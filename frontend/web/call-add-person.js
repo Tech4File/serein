@@ -234,7 +234,7 @@
       return {
         available: available,
         label: available
-          ? 'ADD PERSON READY — STAGED SENDER-KEY ROOM WIRED (UNVERIFIED LIVE)'
+          ? 'ADD PERSON EXPERIMENTAL — STAGED ROOM WIRING UNVERIFIED LIVE'
           : 'ADD PERSON UNAVAILABLE — REBUILT ROOM WASM EXPORTS REQUIRED',
         add_member: available
           ? 'wired_staged_sender_key_epoch_cutover'

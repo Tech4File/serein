@@ -303,7 +303,10 @@ mod tests {
         assert_eq!(c.window_bytes(), before + 1_200);
         c.on_packets_acked(1_200, Some(2)).unwrap();
         let grown = c.window_bytes() - (before + 1_200);
-        assert!(grown < 1_200, "partial window must add less than a datagram");
+        assert!(
+            grown < 1_200,
+            "partial window must add less than a datagram"
+        );
     }
 
     #[test]

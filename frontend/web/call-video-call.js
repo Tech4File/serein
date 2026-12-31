@@ -124,7 +124,9 @@
       onDrawn: snapshot => onStatus?.(null, snapshot),
     });
 
-    const link = await createPeerLink({
+    let link;
+    try {
+      link = await createPeerLink({
       core, handshake, transport, reassembler, membershipEpoch, callId, localDeviceId,
       peerDeviceId, profile, initiator, sendControl, onSentFrame,
       VideoEncoderCtor, VideoDecoderCtor, EncodedVideoChunkCtor, onStatus, now,
@@ -143,7 +145,11 @@
         }
         renderer.draw(frame);
       },
-    });
+      });
+    } catch (error) {
+      renderer.close();
+      throw error;
+    }
 
     let capture;
     let starting;
@@ -193,11 +199,13 @@
     async function start() {
       if (closed) throw new Error('The video call is closed.');
       if (!starting) starting = (async () => {
-        await link.prepare();
-        if (closed) throw new Error('The video call is closed.');
-        await capture.start();
-        if (closed) throw new Error('The video call is closed.');
-        return true;
+        try {
+          await link.prepare();
+          if (closed) throw new Error('The video call is closed.');
+          await capture.start();
+          if (closed) throw new Error('The video call is closed.');
+          return true;
+        } catch (error) { stop(); throw error; }
       })();
       return starting;
     }
@@ -320,6 +328,7 @@
     try {
       session = await Session.createVideoSession({
       core,
+      profile,
       sendFrame: framed => {
         if (!sending || closed) return;
         void channel.publish(framed).then(sent => {
@@ -432,141 +441,160 @@
 
     let closed = false;
     const entries = [];
-    for (const peer of peers) {
-      const id = String(peer.id);
-      const renderer = Render.createVideoRenderer({
-        mount: peer.mount ?? null,
-        canvas: peer.canvas ?? null,
-        onStatus,
-        onDrawn: snapshot => onStatus?.(id, snapshot),
-      });
-      const link = await createPeerLink({
-        core, handshake, transport: peer.transport, reassembler: peer.reassembler,
-        membershipEpoch, callId, localDeviceId,
-        peerDeviceId: peer.peerDeviceId || id,
-        // Each peer link publishes under its own sender identity when the room supplies one;
-        // otherwise every link would claim to be the same device on the wire.
-        ...(peer.localDeviceId ? { localDeviceId: peer.localDeviceId } : {}),
-        profile: peer.profile ?? 1,
-        initiator: peer.initiator !== false,
-        sendControl: ({ profile = 1, reason }) => sendControl(id, { profile, reason }),
-        VideoEncoderCtor, VideoDecoderCtor, EncodedVideoChunkCtor, onStatus, now,
-        onFrame: frame => {
-          if (typeof peer.onFrame === 'function') {
+    let pendingRenderer = null;
+    try {
+      for (const peer of peers) {
+        const id = String(peer.id);
+        const renderer = Render.createVideoRenderer({
+          mount: peer.mount ?? null,
+          canvas: peer.canvas ?? null,
+          onStatus,
+          onDrawn: snapshot => onStatus?.(id, snapshot),
+        });
+        pendingRenderer = renderer;
+        const link = await createPeerLink({
+          core, handshake, transport: peer.transport, reassembler: peer.reassembler,
+          membershipEpoch, callId, localDeviceId,
+          peerDeviceId: peer.peerDeviceId || id,
+          // Each peer link publishes under its own sender identity when the room supplies one;
+          // otherwise every link would claim to be the same device on the wire.
+          ...(peer.localDeviceId ? { localDeviceId: peer.localDeviceId } : {}),
+          profile: peer.profile ?? 1,
+          initiator: peer.initiator !== false,
+          sendControl: ({ profile = 1, reason }) => sendControl(id, { profile, reason }),
+          VideoEncoderCtor, VideoDecoderCtor, EncodedVideoChunkCtor, onStatus, now,
+          onFrame: frame => {
+            if (typeof peer.onFrame === 'function') {
+              try {
+                peer.onFrame(frame);
+                try { frame.close?.(); } catch { /* already closed */ }
+                return;
+              } catch (error) {
+                onStatus('VIDEO FRAME SINK FAILED · VIDEO OFF', error?.message);
+              }
+            }
+            renderer.draw(frame);
+          },
+        });
+        entries.push({
+          id,
+          link,
+          renderer,
+          encoded: 0,
+          droppedForEncoder: 0,
+          failed: false,
+          lastError: null,
+        });
+        pendingRenderer = null;
+      }
+
+      /** WebCodecs clones each submitted frame internally; retain our source until
+       * every peer has been offered it, then release it exactly once. */
+      function fanOut(frame, done) {
+        try {
+          for (const entry of entries) {
+            if (closed || entry.failed) continue;
+            if (entry.link.queueSize() >= MAX_IN_FLIGHT_ENCODES) {
+              entry.droppedForEncoder += 1;
+              continue;
+            }
             try {
-              peer.onFrame(frame);
-              try { frame.close?.(); } catch { /* already closed */ }
-              return;
+              entry.link.encode(frame);
+              entry.encoded += 1;
             } catch (error) {
-              onStatus('VIDEO FRAME SINK FAILED · VIDEO OFF', error?.message);
+              entry.failed = true;
+              entry.lastError = error?.message || 'encode failed';
             }
           }
-          renderer.draw(frame);
-        },
-      });
-      entries.push({
-        id,
-        link,
-        renderer,
-        encoded: 0,
-        droppedForEncoder: 0,
-        failed: false,
-        lastError: null,
-      });
-    }
-
-    /** WebCodecs clones each submitted frame internally; retain our source until
-     * every peer has been offered it, then release it exactly once. */
-    function fanOut(frame, done) {
-      try {
-        for (const entry of entries) {
-          if (closed || entry.failed) continue;
-          if (entry.link.queueSize() >= MAX_IN_FLIGHT_ENCODES) {
-            entry.droppedForEncoder += 1;
-            continue;
-          }
-          try {
-            entry.link.encode(frame);
-            entry.encoded += 1;
-          } catch (error) {
-            entry.failed = true;
-            entry.lastError = error?.message || 'encode failed';
-          }
+        } finally {
+          try { frame.close?.(); } catch { /* already closed */ }
+          done();
         }
-      } finally {
-        try { frame.close?.(); } catch { /* already closed */ }
-        done();
       }
-    }
 
-    const capture = await Capture.createVideoCapture({
-      onStatus,
-      maxInFlight: MAX_IN_FLIGHT_ENCODES,
-      now,
-      onFrame: (frame, { done }) => fanOut(frame, done),
-      onEnded: () => onStatus('CAMERA ENDED · VIDEO OFF', 'The camera track ended; the room is not carrying video.'),
-    });
+      const capture = await Capture.createVideoCapture({
+        onStatus,
+        maxInFlight: MAX_IN_FLIGHT_ENCODES,
+        now,
+        onFrame: (frame, { done }) => fanOut(frame, done),
+        onEnded: () => onStatus('CAMERA ENDED · VIDEO OFF', 'The camera track ended; the room is not carrying video.'),
+      });
 
-    async function start() {
-      if (closed) throw new Error('The video room is closed.');
-      await Promise.all(entries.map(entry => entry.link.prepare()));
-      if (closed) throw new Error('The video room was closed during track authorization.');
-      await capture.start();
-      onStatus(null, 'VIDEO STARTED · UNVERIFIED');
-      return true;
-    }
+      let starting = null;
+      function start() {
+        if (closed) return Promise.reject(new Error('The video room is closed.'));
+        if (!starting) starting = (async () => {
+          try {
+            await Promise.all(entries.map(entry => entry.link.prepare()));
+            if (closed) throw new Error('The video room was closed during track authorization.');
+            await capture.start();
+            if (closed) throw new Error('The video room was closed during camera startup.');
+            onStatus(null, 'VIDEO STARTED · UNVERIFIED');
+            return true;
+          } catch (error) { stop(); throw error; }
+        })();
+        return starting;
+      }
 
-    function receiveObject(peerId, event) {
-      const entry = entries.find(item => item.id === String(peerId));
-      if (!entry || closed) return false;
-      return entry.link.receiveObject(event);
-    }
+      function receiveObject(peerId, event) {
+        const entry = entries.find(item => item.id === String(peerId));
+        if (!entry || closed) return false;
+        return entry.link.receiveObject(event);
+      }
 
-    function receiveControl(peerId, control) {
-      const entry = entries.find(item => item.id === String(peerId));
-      if (!entry || closed) return false;
-      return entry.link.receiveControl(control);
-    }
+      function receiveControl(peerId, control) {
+        const entry = entries.find(item => item.id === String(peerId));
+        if (!entry || closed) return false;
+        return entry.link.receiveControl(control);
+      }
 
-    function snapshot() {
-      const totals = { encoded: 0, droppedForEncoder: 0, failedPeers: 0 };
-      const peersView = entries.map(entry => {
-        totals.encoded += entry.encoded;
-        totals.droppedForEncoder += entry.droppedForEncoder;
-        if (entry.failed) totals.failedPeers += 1;
-        return Object.freeze({
-          id: entry.id,
-          failed: entry.failed,
-          lastError: entry.lastError,
-          encoded: entry.encoded,
-          droppedForEncoder: entry.droppedForEncoder,
-          session: entry.link.sessionStats(),
-          channel: entry.link.channelStats(),
-          renderer: entry.renderer.stats(),
+      function snapshot() {
+        const totals = { encoded: 0, droppedForEncoder: 0, failedPeers: 0 };
+        const peersView = entries.map(entry => {
+          totals.encoded += entry.encoded;
+          totals.droppedForEncoder += entry.droppedForEncoder;
+          if (entry.failed) totals.failedPeers += 1;
+          return Object.freeze({
+            id: entry.id,
+            failed: entry.failed,
+            lastError: entry.lastError,
+            encoded: entry.encoded,
+            droppedForEncoder: entry.droppedForEncoder,
+            session: entry.link.sessionStats(),
+            channel: entry.link.channelStats(),
+            renderer: entry.renderer.stats(),
+          });
         });
-      });
-      return Object.freeze({
-        peerCount: entries.length,
-        peerIds: Object.freeze(entries.map(entry => entry.id)),
-        membershipEpoch,
-        closed,
-        totals: Object.freeze(totals),
-        capture: capture.stats(),
-        peers: Object.freeze(peersView),
-      });
-    }
-
-    function stop() {
-      if (closed) return;
-      closed = true;
-      try { capture.stop(); } catch { /* already stopped */ }
-      for (const entry of entries) {
-        try { entry.link.close(); } catch { /* already closed */ }
-        try { entry.renderer.close(); } catch { /* already closed */ }
+        return Object.freeze({
+          peerCount: entries.length,
+          peerIds: Object.freeze(entries.map(entry => entry.id)),
+          membershipEpoch,
+          closed,
+          totals: Object.freeze(totals),
+          capture: capture.stats(),
+          peers: Object.freeze(peersView),
+        });
       }
-    }
 
-    return Object.freeze({ start, receiveObject, receiveControl, stats: snapshot, stop });
+      function stop() {
+        if (closed) return;
+        closed = true;
+        try { capture.stop(); } catch { /* already stopped */ }
+        for (const entry of entries) {
+          try { entry.link.close(); } catch { /* already closed */ }
+          try { entry.renderer.close(); } catch { /* already closed */ }
+        }
+      }
+
+      return Object.freeze({ start, receiveObject, receiveControl, stats: snapshot, stop });
+    } catch (error) {
+      try { pendingRenderer?.close(); } catch {}
+      for (const entry of entries) {
+        try { entry.link.close(); } catch {}
+        try { entry.renderer.close(); } catch {}
+      }
+      throw error;
+    }
   }
 
   global.SereinVideoCall = Object.freeze({

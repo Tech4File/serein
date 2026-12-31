@@ -211,3 +211,74 @@ test('the renderer probe refuses to claim a canvas it cannot get', () => {
   assert.equal(noContext.reason, 'no_2d_context');
   assert.equal(Render.probe({ createCanvas: () => ({ getContext: () => ({}) }) }).supported, true);
 });
+
+test('concurrent starts share one camera prompt, and stop settles both before permission resolves', async () => {
+  const win = loadModule('call-video-capture.js', { isSecureContext: true });
+  let resolveCamera, requests = 0, stopped = 0;
+  const opening = new Promise(resolve => { resolveCamera = resolve; });
+  const capture = await win.SereinVideoCapture.createVideoCapture({
+    onFrame() {}, mediaDevices: { getUserMedia() { requests++; return opening; } },
+    TrackProcessor: makeTrackProcessor({ contexts: [] }), VideoFrameCtor: function() {},
+  });
+  const one = capture.start(), two = capture.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
+  const rejected = Promise.all([assert.rejects(one, /closed/), assert.rejects(two, /closed/)]);
+  capture.stop(); await rejected;
+  resolveCamera({ getTracks: () => [{ stop() { stopped++; } }, { stop() { stopped++; } }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stopped, 2); assert.equal(capture.stats().active, false);
+});
+
+test('processor creation failure stops the acquired camera and rejects future starts', async () => {
+  const win = loadModule('call-video-capture.js'); let stops = 0;
+  const track = { stop() { stops++; }, addEventListener() {}, removeEventListener() {} };
+  const capture = await win.SereinVideoCapture.createVideoCapture({
+    stream: { getVideoTracks: () => [track], getTracks: () => [track] }, onFrame() {},
+    TrackProcessor: class { constructor() { throw new Error('processor failed'); } }, VideoFrameCtor: function() {},
+  });
+  await assert.rejects(capture.start(), /processor failed/);
+  assert.equal(stops, 1); await assert.rejects(capture.start(), /closed/);
+});
+
+test('track end and reader EOF produce one terminal event and release the track', async () => {
+  const win = loadModule('call-video-capture.js'); const state = { contexts: [] };
+  const track = makeTrack(state); let ended = 0, stops = 0;
+  track.stop = () => { stops++; };
+  const capture = await win.SereinVideoCapture.createVideoCapture({
+    stream: { getVideoTracks: () => [track], getTracks: () => [track] }, onFrame() {}, onEnded() { ended++; },
+    TrackProcessor: makeTrackProcessor(state), VideoFrameCtor: function() {},
+  });
+  await capture.start(); track.end(); track.end();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ended, 1); assert.equal(stops, 1); assert.equal(capture.stats().active, false);
+});
+
+test('completion callbacks are idempotent and cannot release another in-flight slot', async () => {
+  const win = loadModule('call-video-capture.js'); const state = { contexts: [] };
+  const track = makeTrack(state); const completions = [];
+  const capture = await win.SereinVideoCapture.createVideoCapture({
+    stream: { getVideoTracks: () => [track], getTracks: () => [track] },
+    onFrame(_frame, { done }) { completions.push(done); }, maxInFlight: 2,
+    TrackProcessor: makeTrackProcessor(state), VideoFrameCtor: function() {},
+  });
+  await capture.start(); const processor = state.contexts[0];
+  processor.push(makeFrame()); processor.push(makeFrame());
+  await new Promise(resolve => setImmediate(resolve));
+  completions[0](); completions[0]();
+  processor.push(makeFrame()); processor.push(makeFrame());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(completions.length, 3); assert.equal(capture.stats().droppedForBackpressure, 1);
+  capture.stop();
+});
+
+test('pattern source starts without a signal and closes a frame when the sink throws', async () => {
+  const win = loadModule('call-video-capture.js', { setTimeout, clearTimeout }); let frame;
+  const pattern = await win.SereinVideoCapture.createPatternSource({
+    VideoFrameCtor: class { constructor() { frame = this; } close() { this.closed = true; } },
+    createCanvas: () => ({ getContext: () => ({ fillRect() {} }) }),
+    onFrame() { throw new Error('sink failed'); },
+  });
+  assert.equal(pattern.start(), true); assert.equal(frame.closed, true);
+  assert.equal(pattern.stats().running, false); pattern.stop();
+});

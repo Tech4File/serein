@@ -23,7 +23,7 @@ test('the Web call flow is gated by the shared core call lifecycle', () => {
   assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.confirmLayer2\(\)\)/);
   // Connected requires mediaReady() AND the core reporting phase === 'connected'
   assert.match(app, /function markWebCallConnected\(\)[\s\S]*?lifecycle\.resumeConnected\(\)[\s\S]*?lifecycle\.mediaReady\(\)[\s\S]*?if\s*\(callLifecycle\.phase\s*!==\s*'connected'\)\s*\{/);
-  assert.match(app, /setActiveCallStatus\('CONNECTED · ENCRYPTED AUDIO BOTH WAYS'/);
+  assert.match(app, /setActiveCallStatus\('CONNECTED · MUTUAL MEDIA READINESS PROVEN'/);
   // every teardown path ends and frees the lifecycle
   assert.match(app, /function releaseCallLifecycle\(reason\)[\s\S]*?lifecycle\.end\(reason\)[\s\S]*?lifecycle\.close\(\)/);
   assert.match(app, /async function finishActiveCall\(label, detail, reason = 'remote_end'\)[\s\S]*?releaseCallLifecycle\(reason\)/);
@@ -51,7 +51,7 @@ test('the Web call UI shows a live duration and real mute, with the OS owning sp
   assert.match(app, /const elapsed\s*=\s*callLifecycle\?\.connectedElapsedMs;/);
   assert.match(app, /callDurationTimer\s*=\s*setInterval\(paint,\s*1000\)/);
   assert.match(app, /function stopCallDuration\(\)/);
-  assert.match(app, /async function toggleCallMute\(\)[\s\S]*?callMuted\s*=\s*callAudioSession\.setMuted\(!callMuted\);[\s\S]*?refreshWebCallControls\(\);/);
+  assert.match(app, /async function toggleCallMute\(\)[\s\S]*?callMuted\s*=\s*callAudioSession\?\.started\s*\?\s*callAudioSession\.setMuted\(!callMuted\)\s*:\s*!callMuted;[\s\S]*?refreshWebCallControls\(\);/);
   assert.match(app, /\$\('callPreviewMute'\)\.addEventListener\('click',\s*\(\)\s*=>\s*\{\s*void toggleCallMute\(\);\s*\}\);/);
   // The browser cannot pick a call output device; the control says so.
   assert.match(app, /speaker\.title\s*=\s*'A browser cannot route call audio to a specific output device; use the operating system volume\/output picker\.'/);

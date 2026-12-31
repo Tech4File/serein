@@ -50,7 +50,7 @@ report() {
   echo
   echo "A Codespace forwards TCP only, so without one of these the relay is reachable from"
   echo "inside the container but not from your desk. A tunnel may provide UDP reachability,"
-  echo "but it does not implement WebTransport or prove that a call can connect."
+  echo "but it does not configure or prove browser WebTransport interoperability."
   echo "See CODESPACES.md for the runbook."
 }
 
@@ -84,7 +84,7 @@ When the dashboard shows the public host and port, keep this terminal running.
 In the separate terminal where you launch the server, set SEREIN_QUIC_PUBLIC_ENDPOINT
 using that exact host:port, then run ./start.sh. Environment variables are not shared
 between terminal shells. A configured address is not proof of external reachability.
-The server currently lacks browser WebTransport; the tunnel will not make Web calls work.
+Browser WebTransport requires its separately configured UDP listener and certificate; a tunnel alone does not prove Web calls work.
 Browser certificate trust must be checked in the browser, not via SSL_CERT_FILE.
 
 EOF
@@ -109,7 +109,7 @@ EOF
     fi
     echo "Tailnet address: ${address}"
     echo "Advertise it: export SEREIN_QUIC_PUBLIC_ENDPOINT=${address}:${RELAY_PORT}"
-    echo "Both endpoints must be on the same tailnet; browser WebTransport is still unimplemented."
+    echo "Both endpoints must be on the same tailnet; browser WebTransport interoperability remains unverified."
     ;;
   "")
     report

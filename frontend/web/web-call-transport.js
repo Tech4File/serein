@@ -5,6 +5,7 @@
   const MAX_MEDIA_EVENTS = 256;
   const MAX_EVENTS = MAX_MEDIA_EVENTS + 128;
   const MAX_RESPONSE_BYTES = 8192;
+  const TRACK_REQUEST_TIMEOUT_MS = 15000;
   // Leave two browser I/O slots for the incoming and outgoing control streams.
   const MAX_PENDING_TRACK_REQUESTS = 14;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -49,7 +50,37 @@
     let mediaQueued = 0;
     const requestStreams = new Map();
     const closeWaiters = new Set();
+    let stopReason = null, admissionAbort = null;
+    const stopWaiters = new Set();
     const encoder = new TextEncoder();
+    // Bound active operations and release late resources on cancellation without
+    // retaining one listener for every completed operation throughout the call.
+    async function untilStopped(operation, releaseLate) {
+      if (closed || failed) throw stopReason || new Error('WebTransport call session was cancelled.');
+      let onStop;
+      const cancellation = new Promise((_, reject) => {
+        onStop = () => reject(stopReason || new Error('WebTransport call session was cancelled.'));
+        stopWaiters.add(onStop);
+      });
+      const pending = Promise.resolve().then(() => {
+        if (closed || failed) throw stopReason || new Error('WebTransport call session was cancelled.');
+        return operation();
+      }).then(value => {
+        if (closed || failed) {
+          try { releaseLate?.(value); } catch { /* session is already closed */ }
+          throw stopReason || new Error('WebTransport call session was cancelled.');
+        }
+        return value;
+      });
+      try {
+        const value = await Promise.race([pending, cancellation]);
+        if (closed || failed) {
+          try { releaseLate?.(value); } catch { /* session is already closed */ }
+          throw stopReason || new Error('WebTransport call session was cancelled.');
+        }
+        return value;
+      } finally { stopWaiters.delete(onStop); }
+    }
     function wake() { for (const resolve of closeWaiters) resolve(); closeWaiters.clear(); }
     function enqueue(event) {
       if (closed || !event) return;
@@ -64,12 +95,14 @@
     function fail(error) {
       if (closed || failed) return;
       failed = true;
+      stopReason = error instanceof Error ? error : new Error('WebTransport call session failed.');
       wake();
       try { signal?.(error instanceof Error ? error : new Error('WebTransport call session failed.')); } catch {}
       void dispose();
     }
     async function writeChunks(stream, bytes) {
-      for (let at = 0; at < bytes.length; at += 8192) await stream.write(bytes.subarray(at, at + 8192));
+      for (let at = 0; at < bytes.length; at += 8192)
+        await untilStopped(() => stream.write(bytes.subarray(at, at + 8192)));
     }
     function appendControlWrite(bytes) {
       if (!controlStream || closed) return Promise.reject(new Error('WebTransport call control stream is closed.'));
@@ -88,12 +121,13 @@
           total += chunk.length;
           if (total > 1024 * 1024) throw new Error('Peer MOQT control stream exceeded its lifetime byte bound.');
           if (!chunk.length) continue;
-          const report = rust.receiveControl(chunk);
-          if (!report || !Array.isArray(report.events) || typeof report.authenticated !== 'boolean')
-            throw new Error('Shared call session returned malformed control state.');
-          for (const event of report.events) enqueue(event);
-          if (report.authenticated) { authenticated = true; wake(); }
-          chunk.fill(0);
+          try {
+            const report = rust.receiveControl(chunk);
+            if (!report || !Array.isArray(report.events) || typeof report.authenticated !== 'boolean')
+              throw new Error('Shared call session returned malformed control state.');
+            for (const event of report.events) enqueue(event);
+            if (report.authenticated) { authenticated = true; wake(); }
+          } finally { chunk.fill(0); }
         }
       } catch (error) { fail(error); }
       finally { await stream.close().catch(() => {}); }
@@ -106,14 +140,17 @@
         if (event?.kind === 'object') enqueue(event);
       } catch (error) { fail(error); }
     }
-    async function readRequestResponse(logicalStreamId, stream) {
+    async function readRequestResponse(logicalStreamId, stream, timer) {
       const chunks = []; let total = 0;
       try {
         for (;;) {
-          const bytes = await stream.read();
+          const bytes = await untilStopped(() => stream.read(), late => late?.fill(0));
           if (bytes === null) break;
           total += bytes.length;
-          if (total > MAX_RESPONSE_BYTES) throw new Error('MOQT request response exceeded its limit.');
+          if (total > MAX_RESPONSE_BYTES) {
+            bytes.fill(0);
+            throw new Error('MOQT request response exceeded its limit.');
+          }
           chunks.push(bytes);
         }
         if (!total) throw new Error('MOQT request stream ended before a response.');
@@ -124,6 +161,7 @@
       } catch (error) { fail(error); }
       finally {
         chunks.forEach(chunk => chunk.fill(0));
+        clearTimeout(timer);
         requestStreams.delete(logicalStreamId);
         await stream.close().catch(() => {});
       }
@@ -149,17 +187,18 @@
       const origin = new URL(serverOrigin);
       if (origin.protocol !== 'https:' || origin.origin !== serverOrigin) throw new Error('Call API must be an exact HTTPS origin.');
       if (global.location.protocol !== 'https:') throw new Error('Browser origin is not authenticated HTTPS.');
-      // Verify HTTPS server identity and the challenge-bound endpoint before requesting a ticket.
-      const endpoint = await identityProvider.verifyWebTransportEndpoint(serverOrigin);
-      if (closed) throw new Error('WebTransport call session was cancelled.');
-      const localDevice = uuidBytes(deviceId);
-      const session = await global.SereinCore.createWebCallSession(localDevice);
-      if (closed) { session.close(); throw new Error('WebTransport call session was cancelled.'); }
-      rust = session;
       let timer;
       try {
+        // Bound the complete admission, including identity and shared-core loading,
+        // not just the socket setup. One-use tickets are requested only afterwards.
         timer = setTimeout(() => fail(new Error('WebTransport admission timed out.')), 14_000);
-        const opened = await global.SereinWebTransportIO.open({
+        admissionAbort = typeof global.AbortController === 'function' ? new global.AbortController() : null;
+        const endpoint = await untilStopped(() => identityProvider.verifyWebTransportEndpoint(serverOrigin));
+        const localDevice = uuidBytes(deviceId);
+        try {
+          rust = await untilStopped(() => global.SereinCore.createWebCallSession(localDevice), session => session?.close());
+        } finally { localDevice.fill(0); }
+        const opened = await untilStopped(() => global.SereinWebTransportIO.open({
           url: endpoint.url,
           certificateHashes: [endpoint.certificateHash],
           onDatagram: pumpDatagram,
@@ -171,24 +210,25 @@
           onIncomingBidirectional: () => fail(new Error('Unexpected server-initiated MOQT request stream.')),
           onFailure: fail,
           timeoutMs: 10_000,
-        });
-        if (closed) { opened.close(); throw new Error('WebTransport call session was cancelled.'); }
+        }), late => late?.close());
         io = opened;
-        controlStream = await io.openUnidirectional();
-        const ticket = await apiRequest('/api/v1/quic/session-ticket', { method: 'POST', body: '{}', cache: 'no-store' });
-        if (closed || Date.now() >= endpoint.expiresAt * 1000 || !ticket || typeof ticket.ticket !== 'string'
+        controlStream = await untilStopped(() => io.openUnidirectional(), late => { void late?.close().catch(() => {}); });
+        const ticket = await untilStopped(() => apiRequest('/api/v1/quic/session-ticket', {
+          method: 'POST', body: '{}', cache: 'no-store', ...(admissionAbort ? { signal: admissionAbort.signal } : {}),
+        }));
+        if (Date.now() >= endpoint.expiresAt * 1000 || !ticket || typeof ticket.ticket !== 'string'
           || !/^[A-Za-z0-9_-]{43}$/.test(ticket.ticket) || ticket.device_id?.toLowerCase() !== deviceId.toLowerCase()
           || !Number.isInteger(ticket.expires_in_seconds) || ticket.expires_in_seconds < 1 || ticket.expires_in_seconds > 30)
           throw new Error('Invalid or expired browser call admission.');
         const ticketBytes = encoder.encode(ticket.ticket);
         let setup;
-        try { setup = rust.setup(ticketBytes); await controlStream.write(setup); }
+        try { setup = rust.setup(ticketBytes); await untilStopped(() => controlStream.write(setup)); }
         finally { ticketBytes.fill(0); setup?.fill(0); }
-        await waitUntil(() => authenticated, 10_000);
+        await untilStopped(() => waitUntil(() => authenticated, 10_000));
       } catch (error) {
         dispose();
         throw error;
-      } finally { clearTimeout(timer); }
+      } finally { clearTimeout(timer); admissionAbort = null; }
       return Object.freeze({ quic_moq_session_ready: true, connected_call: false, media_ready: false,
         ticket_only: true, server_identity_verified: true, transport: 'webtransport_h3_moqt_22' });
     }
@@ -197,29 +237,32 @@
       let result;
       try { result = rust.request(params); }
       catch (error) { fail(error); throw error; }
-      if (!Number.isSafeInteger(result?.request_stream_id) || result.request_stream_id < 0 || typeof result.wire_b64 !== 'string')
-        throw new Error('Shared Rust track request is malformed.');
-      const wire = fromB64(result.wire_b64);
+      let wire;
+      try {
+        if (!Number.isSafeInteger(result?.request_stream_id) || result.request_stream_id < 0 ||
+            requestStreams.has(result.request_stream_id) || typeof result.wire_b64 !== 'string')
+          throw new Error('Shared Rust track request is malformed or duplicated.');
+        wire = fromB64(result.wire_b64);
+      } catch (error) { fail(error); throw error; }
       let stream;
       const streamId = result.request_stream_id;
       // Count openings too: otherwise concurrent calls all pass the bound before
       // any asynchronous browser stream creation resolves.
       requestStreams.set(streamId, null);
+      const timer = setTimeout(() => fail(new Error('WebTransport track request timed out.')), TRACK_REQUEST_TIMEOUT_MS);
       try {
-        stream = await io.openBidirectional();
-        if (closed) throw new Error('WebTransport closed while opening a track stream.');
+        stream = await untilStopped(() => io.openBidirectional(), late => { void late?.close().catch(() => {}); });
         requestStreams.set(streamId, stream);
-        await stream.write(wire);
-        await stream.finishWrite();
-        void readRequestResponse(result.request_stream_id, stream);
+        await untilStopped(() => stream.write(wire));
+        await untilStopped(() => stream.finishWrite());
+        void readRequestResponse(result.request_stream_id, stream, timer);
       } catch (error) {
-        wire.fill(0);
+        clearTimeout(timer);
         requestStreams.delete(streamId);
-        if (stream) await stream.close().catch(() => {});
+        if (stream) void stream.close().catch(() => {});
         fail(error);
         throw error;
-      }
-      wire.fill(0);
+      } finally { wire.fill(0); }
       return { request_stream_id: result.request_stream_id };
     }
     async function sendCallControl(wireB64) {
@@ -238,7 +281,7 @@
       try {
         wire = rust.object({ trackAlias, groupId, objectId, payload });
         if (!wire) return false;
-        return await io.writeDatagram(wire);
+        return await untilStopped(() => io.writeDatagram(wire));
       } finally { wire?.fill(0); }
     }
     async function poll(timeoutMs = 250) {
@@ -258,11 +301,16 @@
     }
     function dispose() {
       if (closed) return;
-      closed = true; authenticated = false; wake();
+      closed = true; authenticated = false;
+      admissionAbort?.abort();
+      for (const reject of stopWaiters) reject();
+      stopWaiters.clear(); wake();
       requestStreams.clear();
-      io?.close(); io = null;
-      rust?.close(); rust = null;
-      eventQueue = [];
+      // A broken browser adapter must not prevent the shared Rust handle or
+      // queued events from being released when a call is cancelled.
+      try { io?.close(); } catch { /* already closed */ } finally { io = null; }
+      try { rust?.close(); } catch { /* already closed */ } finally { rust = null; }
+      eventQueue = []; mediaQueued = 0;
     }
     return Object.freeze({
       connectFromWebSession,

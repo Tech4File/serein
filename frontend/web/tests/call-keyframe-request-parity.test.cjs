@@ -141,7 +141,7 @@ test('the video channel reports honestly that it is not yet available', () => {
 
 test('both mobile clients widen their signed-control guard to kind 12', () => {
   const android = read('apps/android/app/src/main/java/io/serein/chat/SereinCallSessionControl.java');
-  assert.match(android, /kind < 4 \|\| kind > 12/,
+  assert.match(android, /kind == 3 \|\| \(kind >= 4 && kind <= 12\)/,
     'Android must not reject a kind the shared core defines');
   const ios = read('apps/ios/SereinChat/SereinCallSessionControl.swift');
   assert.match(ios, /\(4\.\.\.12\)\.contains\(kind\)/,

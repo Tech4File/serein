@@ -13,28 +13,22 @@ const iosView = read('apps/ios/SereinChat/SereinCallView.swift');
 const apiMain = read('backend/src/main.rs');
 const hub = read('backend/src/call_hub.rs');
 
-test('a group invitation can never be accepted on any client', () => {
-  // Web: detect the group by participant count and disable Answer with the reason.
+test('a group invitation requires room support and does not promise connected media', () => {
   assert.match(webApp, /const groupInvite\s*=\s*Array\.isArray\(event\.participants\)\s*&&\s*event\.participants\.length\s*>\s*2;/);
-  assert.match(webApp, /\$\('callAnswerIncoming'\)\.disabled\s*=\s*groupInvite;/);
-  assert.match(webApp, /Group calls need the group key protocol, which this build does not implement\./);
-  // Android: the positive button is not offered at all for a group invite.
+  assert.match(webApp, /\$\('callAnswerIncoming'\)\.disabled\s*=\s*groupInvite && !roomCapable;/);
+  assert.match(webApp, /if \(!invite \|\| \(invite\.groupInvite && !roomCapable\) \|\| activeCallState\) return;/);
+  assert.match(webApp, /GROUP KEYS COMMITTED · MEDIA UNCONFIRMED/);
   assert.match(androidActivity, /boolean groupInvite=invitedMembers!=null&&invitedMembers\.length\(\)>2;/);
-  assert.match(androidActivity, /\.setPositiveButton\(groupInvite\?null:canAnswerVideo\?"Answer with video":"Answer",groupInvite\?null:/);
-  assert.match(androidActivity, /\.setNeutralButton\(canAnswerVideo\?"Audio only":null,canAnswerVideo\?/);
-  // iOS: accepting a group invite declines it with the reason instead of joining.
-  assert.match(iosCoordinator, /guard !incomingIsGroup else \{[\s\S]{0,200}declineIncoming\(message: "Group calling is not implemented in this iOS build\."\)/);
-  assert.match(iosView, /\.disabled\(calls\.incomingIsGroup\)/);
+  assert.match(androidActivity, /Answering stages sender keys for the new epoch/);
+  assert.match(iosCoordinator, /let groupInvite = event\.isGroup/);
+  assert.match(iosView, /calls\.incomingIsGroup \? "Join group" : "Answer"/);
 });
 
-test('a group invitation still rings and can be declined honestly', () => {
-  // Refusing silently would leave the caller ringing for the whole two-minute window.
-  assert.match(webApp, /Declining affects only your invitation and never ends an established one-to-one call\./);
+test('a group invitation still rings and can be declined', () => {
+  assert.match(webApp, /Declining affects only your invitation and never ends an established call\./);
   assert.match(webApp, /startIncomingRingtone\(\);/);
-  assert.match(androidActivity, /Declining affects only your invitation and never ends an established one-to-one call\./);
-  assert.match(iosCoordinator, /let groupInvite = event\.isGroup/);
+  assert.match(androidActivity, /Declining affects only your invitation and never ends an established call\./);
   assert.match(iosCoordinator, /incomingIsGroup = groupInvite/);
-  assert.match(iosCoordinator, /declining affects only this invitation/);
   assert.match(iosCoordinator, /SereinCallKitRinger\.shared\.reportIncoming\(callID: event\.callID, callerName: peerName,/);
 });
 
@@ -55,20 +49,19 @@ test('no client offers to place a group call it cannot complete', () => {
   assert.doesNotMatch(iosCoordinator, /createGroupCall/);
 });
 
-test('the production AddMember gate stays closed and does not promise group media', () => {
-  // The dispatcher validates an AddMember request and leaves the established
-  // room untouched until all clients can perform the sender-key cutover.
-  assert.match(apiMain, /CallControlKind::AddMember => \{[\s\S]*?Keep the invitation delivery gated until every client can complete[\s\S]*?Ok\(\(\)\)/);
-  assert.match(apiMain, /"group_from_live_call": "gated_off_group_key_cutover_transport_and_clients_pending"/);
-  assert.match(apiMain, /fn signed_call_wake_plan[\s\S]*?AddMember stays off the wake path until group clients can join the room/);
-  // Hub invitation bookkeeping and inviter-aware authorization still exist for
-  // the later connected cutover, but are test-gated off the production wire.
+test('AddMember checks membership, contact authorization, eligible device and signed route', () => {
+  const start = apiMain.indexOf('CallControlKind::AddMember => {', apiMain.indexOf('dispatch_quic_call_control_with_directory'));
+  const end = apiMain.indexOf('CallControlKind::RekeyShare => {', start);
+  assert.ok(start >= 0 && end > start);
+  const add = apiMain.slice(start, end);
+  assert.match(add, /active_media_call\(call_id\)/);
+  assert.match(add, /add_member_route\(\s*sender_user_id,\s*sender_device_id,\s*target_user_id,\s*recipient_device_id,?\s*\)/);
+  assert.match(add, /validate_call_control_envelope/);
+  assert.match(add, /directory_call_roster_is_authorized/);
+  assert.match(add, /create_targets\(sender_user_id, &\[target_user_id\]\)/);
+  assert.match(add, /!devices\.contains\(&recipient_device_id\)/);
+  assert.match(add, /invite_to_active_call_from_device/);
   assert.match(hub, /pub fn authorization_pairs\(&self, call_id: Uuid\)/);
   assert.match(hub, /invited_by: Some\(inviter_user_id\)/);
-  assert.match(hub, /#\[cfg\(test\)\]\s*#\[allow\(clippy::too_many_arguments\)\]\s*pub fn invite_to_active_call_from_device\(/);
-  assert.match(hub, /invited_by: Some\(inviter_user_id\),\s*seat_reoffer_used: false,/);
-  // A caller-only contact check would reject a valid group or keep it after the
-  // caller leaves; both authorization paths must use the per-inviter pairs.
   assert.match(apiMain, /async fn directory_call_roster_is_authorized[\s\S]*?for \(inviter_user_id, member_user_id\) in pairs/);
-  assert.match(apiMain, /async fn call_roster_authorized\(&self, call_id: Uuid\)[\s\S]*?authorization_pairs/);
 });

@@ -44,7 +44,8 @@ test('Android requests runtime notification permission and exposes a real sound 
   assert.match(manifest, /android\.permission\.POST_NOTIFICATIONS/);
   assert.match(activity, /requestPermissions\(new String\[\]\{Manifest\.permission\.POST_NOTIFICATIONS\}/);
   assert.match(activity, /notification_permission_asked/);
-  assert.match(activity, /Play notification sound/);
+  assert.match(activity, /R\.string\.ui_play_notification_sound/);
+  assert.match(read('apps/android/app/src/main/res/values/strings.xml'), /Play notification sound/);
   assert.match(engine, /SereinNotifications\.showIncoming/);
   assert.match(notifications, /CHANNEL_SOUND/);
   assert.match(notifications, /CHANNEL_SILENT/);

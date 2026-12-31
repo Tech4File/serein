@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_allow_contact_requests">Allow contact requests</string>
+    <string name="ui_blocked_saved_local_history_read_only">Blocked · saved local history · read-only</string>
+    <string name="ui_categories_unavailable_try_again_or_attach_a_local_f">Categories unavailable; try again or attach a local file.</string>
+    <string name="ui_check_connection">Check connection</string>
+    <string name="ui_check_this_server_successfully_before_saving_it">Check this server successfully before saving it.</string>
+    <string name="ui_checking_main_device_history_sync">Checking main-device history sync…</string>
+    <string name="ui_checking_secure_connection">Checking secure connection…</string>
+    <string name="ui_checking">Checking…</string>
+    <string name="ui_connecting">Connecting…</string>
+    <string name="ui_connection_accepted_open_chats_and_refresh_to_start">Connection accepted. Open Chats and refresh to start messaging.</string>
+    <string name="ui_could_not_load_gifs_try_again_or_attach_a_local_file">Could not load GIFs. Try again or attach a local file.</string>
+    <string name="ui_could_not_load_the_saved_preference_local_permission">Could not load the saved preference; local permission can still be requested.</string>
+    <string name="ui_create_account">Create account</string>
+    <string name="ui_decrypting_and_saving_the_authenticated_attachment">Decrypting and saving the authenticated attachment…</string>
+    <string name="ui_decrypting">Decrypting…</string>
+    <string name="ui_delete">Delete</string>
+    <string name="ui_deleting">Deleting…</string>
+    <string name="ui_download">Download</string>
+    <string name="ui_downloading_gif_then_encrypting_it_as_a_serein_attac">Downloading GIF, then encrypting it as a Serein attachment…</string>
+    <string name="ui_enable_message_notifications">Enable message notifications</string>
+    <string name="ui_encrypted_local_history_could_not_be_displayed">Encrypted local history could not be displayed.</string>
+    <string name="ui_encrypting_for_signed_in_recipient_devices">Encrypting for signed-in recipient devices…</string>
+    <string name="ui_enter_a_complete_exact_username_or_email_address">Enter a complete exact username or email address.</string>
+    <string name="ui_enter_a_search_phrase">Enter a search phrase.</string>
+    <string name="ui_enter_an_exact_profile_identity_partial_names_are_no">Enter an exact profile identity. Partial names are not searched.</string>
+    <string name="ui_find_me_by_verified_email">Find me by verified email</string>
+    <string name="ui_gif_could_not_be_sent_securely_try_a_different_resul">GIF could not be sent securely. Try a different result.</string>
+    <string name="ui_loading_15_gifs">Loading 15 GIFs…</string>
+    <string name="ui_loading_gif_categories">Loading GIF categories…</string>
+    <string name="ui_looking_up_this_exact_identity">Looking up this exact identity…</string>
+    <string name="ui_no_gif_categories_are_available">No GIF categories are available.</string>
+    <string name="ui_no_more_new_gifs_in_this_result_set">No more new GIFs in this result set.</string>
+    <string name="ui_no_profile_is_available_check_the_spelling_email_loo">No profile is available. Check the spelling; email lookup works only when the account allows it.</string>
+    <string name="ui_open">Open</string>
+    <string name="ui_play_notification_sound">Play notification sound</string>
+    <string name="ui_preparing_device_keys">Preparing device keys…</string>
+    <string name="ui_preparing_encrypted_gif_attachment">Preparing encrypted GIF attachment…</string>
+    <string name="ui_preparing_encrypted_file_transfer">Preparing encrypted file transfer…</string>
+    <string name="ui_profile_found_a_request_becomes_a_chat_after_the_oth">Profile found. A request becomes a chat after the other person accepts.</string>
+    <string name="ui_proving_signed_device_key_continuity">Proving signed device-key continuity…</string>
+    <string name="ui_reduce_motion">Reduce motion</string>
+    <string name="ui_resend_code">Resend code</string>
+    <string name="ui_sending">Sending…</string>
+    <string name="ui_this_connection_is_no_longer_available">This connection is no longer available.</string>
+    <string name="ui_try_again">Try again</string>
+    <string name="ui_verifying">Verifying…</string>
+    <string name="ui_pending">◷ Pending</string>
+    <string name="connection_check_result">%1$s\nAPI: %2$s · Database: %3$s · Web: %4$s · Email: %5$s</string>
+    <string name="open_chat_failed">Could not open chat: %1$s</string>
+    <string name="contact_request_sent">Request sent to @%1$s. It will appear in Requests until accepted.</string>
+    <string name="gif_search_label">Search: %1$s</string>
+    <string name="gif_results_privacy">%1$s · %2$d GIFs · search terms and request metadata go to nekos.best.</string>
+    <plurals name="document_count">
+        <item quantity="one">%d document · newest first</item>
+        <item quantity="other">%d documents · newest first</item>
+    </plurals>
+    <plurals name="media_file_count">
+        <item quantity="one">%d media file · newest first</item>
+        <item quantity="other">%d media files · newest first</item>
+    </plurals>
+</resources>

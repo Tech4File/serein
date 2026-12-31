@@ -710,7 +710,9 @@ fn dispatch_request(bytes: &[u8], host: &mut HostSession) -> Result<Vec<u8>, ser
                             // The two failures a caller can act on are told apart, so a page
                             // never retries a request that can never succeed.
                             QuicMoqClientError::SessionClosed => "quic_moq_session_closed",
-                            QuicMoqClientError::InvalidConfiguration => "moqt_request_stream_exhausted",
+                            QuicMoqClientError::InvalidConfiguration => {
+                                "moqt_request_stream_exhausted"
+                            }
                             _ => "moqt_track_request_rejected",
                         }),
                     },
@@ -933,15 +935,18 @@ fn decode_extension_key_base64(value: &str) -> Result<Vec<u8>, String> {
 /// product instead of the folder it happens to sit in; the matching private key stays out of
 /// the repository (see docs/NATIVE_CALL_COMPANION.md for how a packager signs a `.crx`).
 fn extension_id_from_manifest(manifest_path: &std::path::Path) -> Result<String, String> {
-    let metadata = fs::metadata(manifest_path)
-        .map_err(|_| format!("extension manifest not found at {}", manifest_path.display()))?;
+    let metadata = fs::metadata(manifest_path).map_err(|_| {
+        format!(
+            "extension manifest not found at {}",
+            manifest_path.display()
+        )
+    })?;
     if metadata.len() as usize > MAX_EXTENSION_MANIFEST_BYTES {
         return Err("extension manifest is larger than the permitted maximum".into());
     }
-    let value: serde_json::Value = serde_json::from_slice(
-        &fs::read(manifest_path).map_err(|error| error.to_string())?,
-    )
-    .map_err(|_| "extension manifest is not valid JSON".to_owned())?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(manifest_path).map_err(|error| error.to_string())?)
+            .map_err(|_| "extension manifest is not valid JSON".to_owned())?;
     let version = value
         .get("manifest_version")
         .and_then(serde_json::Value::as_u64)
@@ -1225,10 +1230,13 @@ fn main() {
         while index < args.len() {
             match args[index].as_str() {
                 "--extension-manifest" => {
-                    let path = args.get(index + 1).ok_or_else(|| {
-                        eprintln!("--extension-manifest requires a path");
-                        std::process::exit(2);
-                    }).unwrap();
+                    let path = args
+                        .get(index + 1)
+                        .ok_or_else(|| {
+                            eprintln!("--extension-manifest requires a path");
+                            std::process::exit(2);
+                        })
+                        .unwrap();
                     extension_manifest = Some(std::path::PathBuf::from(path));
                     index += 2;
                 }
@@ -1266,11 +1274,14 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "--extension-id") {
         // Read-only: print the ID this build's extension manifest derives, so an operator can
         // register or verify a host without guessing (and without any install side effect).
-        let path = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../apps/web-call-companion")
-                .join(EXTENSION_MANIFEST_FILE)
-        });
+        let path = args
+            .get(1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../apps/web-call-companion")
+                    .join(EXTENSION_MANIFEST_FILE)
+            });
         match extension_id_from_manifest(&path) {
             Ok(id) => println!("{id}"),
             Err(error) => {
@@ -1297,19 +1308,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_media_packet, build_track_request, encode_client_events, handle_request,
-        MAX_CALL_MEDIA_OBJECT_BYTES,
-        host_manifest, quic_connect_error_code, read_frame, resolve_quic_endpoint, run,
-        validate_extension_id, validate_identity_handoff, write_frame, Browser, ConnectParams,
-        MediaPacketParams, MoqtRequest, ObjectDatagram, QuicMoqClientError, QuicMoqClientEvent,
-        extension_id_from_manifest, resolve_extension_id, TrackRequestParams,
-        MAX_CALL_CONTROL_IPC_BYTES, MAX_MEDIA_OBJECT_PAYLOAD_BYTES, MAX_MESSAGE_BYTES,
-        FIREFOX_EXTENSION_ID, NATIVE_HOST_NAME,
+        build_media_packet, build_track_request, encode_client_events, extension_id_from_manifest,
+        handle_request, host_manifest, quic_connect_error_code, read_frame, resolve_extension_id,
+        resolve_quic_endpoint, run, validate_extension_id, validate_identity_handoff, write_frame,
+        Browser, ConnectParams, MediaPacketParams, MoqtRequest, ObjectDatagram, QuicMoqClientError,
+        QuicMoqClientEvent, TrackRequestParams, FIREFOX_EXTENSION_ID, MAX_CALL_CONTROL_IPC_BYTES,
+        MAX_CALL_MEDIA_OBJECT_BYTES, MAX_MEDIA_OBJECT_PAYLOAD_BYTES, MAX_MESSAGE_BYTES,
+        NATIVE_HOST_NAME,
     };
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-    use std::fs;
     use serein_core::server_identity::{ServerIdentityCertificate, ServerIdentityPin};
+    use std::fs;
     use std::io::{self, Cursor};
     use uuid::Uuid;
 
@@ -1362,8 +1372,13 @@ mod tests {
             .join("../frontend/web/tests/fixtures/server-identity-vectors.json");
         let document: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).expect("committed identity fixture")).unwrap();
-        let certificates = document["certificates"].as_object().expect("certificate set");
-        assert!(certificates.len() >= 3, "the fixture set must cover both servers");
+        let certificates = document["certificates"]
+            .as_object()
+            .expect("certificate set");
+        assert!(
+            certificates.len() >= 3,
+            "the fixture set must cover both servers"
+        );
         for (name, entry) in certificates {
             let certificate_wire = URL_SAFE_NO_PAD
                 .decode(entry["certificate_b64"].as_str().unwrap())
@@ -1375,7 +1390,10 @@ mod tests {
                 .pin_after_authenticated_bootstrap()
                 .unwrap_or_else(|_| panic!("{name}: certificate must be recovery-signed"));
             let encoded = URL_SAFE_NO_PAD.encode(pin.encode().unwrap());
-            assert_eq!(encoded, expected_pin, "{name}: pin diverged from the Web fixture");
+            assert_eq!(
+                encoded, expected_pin,
+                "{name}: pin diverged from the Web fixture"
+            );
             assert_eq!(encoded.len(), 126, "{name}: pin encoding length");
 
             // The companion accepts that pin as the starting trust anchor for the same
@@ -1384,7 +1402,11 @@ mod tests {
             certificate
                 .verify_update(&mut accepted)
                 .unwrap_or_else(|_| panic!("{name}: the reported pin must be a valid anchor"));
-            assert_eq!(accepted.generation(), pin.generation(), "{name}: update must not drift");
+            assert_eq!(
+                accepted.generation(),
+                pin.generation(),
+                "{name}: update must not drift"
+            );
         }
     }
 
@@ -1395,11 +1417,16 @@ mod tests {
         // resolution kept only the first entry. The whole candidate list is now returned.
         let addresses = resolve_quic_endpoint("127.0.0.1", 4433).unwrap();
         assert!(addresses.iter().all(|address| address.port() == 4433));
-        assert!(addresses.iter().all(|address| !address.ip().is_unspecified()));
+        assert!(addresses
+            .iter()
+            .all(|address| !address.ip().is_unspecified()));
         assert!(!addresses.is_empty());
 
         // A zero port is never a usable endpoint, even for a resolvable host.
-        assert_eq!(resolve_quic_endpoint("127.0.0.1", 0), Err("invalid_quic_port"));
+        assert_eq!(
+            resolve_quic_endpoint("127.0.0.1", 0),
+            Err("invalid_quic_port")
+        );
     }
 
     #[test]
@@ -1764,8 +1791,12 @@ mod tests {
             resolve_extension_id(Browser::Chrome, Some(&derived), Some(&path)).unwrap(),
             derived
         );
-        assert!(resolve_extension_id(Browser::Chrome, Some("a".repeat(32).as_str()), Some(&path))
-            .is_err_and(|error| error.contains("would register a native host no extension can reach")));
+        assert!(
+            resolve_extension_id(Browser::Chrome, Some("a".repeat(32).as_str()), Some(&path))
+                .is_err_and(
+                    |error| error.contains("would register a native host no extension can reach")
+                )
+        );
         // No ID and no manifest: refuse rather than invent one.
         assert!(resolve_extension_id(Browser::Chrome, None, None).is_err());
         // Firefox takes its ID from its own manifest, not from a key.
@@ -1792,13 +1823,18 @@ mod tests {
             "v2.json",
             r#"{"manifest_version":2,"key":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"}"#,
         );
-        assert!(extension_id_from_manifest(&v2).is_err_and(|error| error.contains("manifest_version")));
+        assert!(
+            extension_id_from_manifest(&v2).is_err_and(|error| error.contains("manifest_version"))
+        );
         // No committed key: the ID would be path-derived, which is exactly what we refuse.
         let unkeyed = write("unkeyed.json", r#"{"manifest_version":3}"#);
         assert!(extension_id_from_manifest(&unkeyed)
             .is_err_and(|error| error.contains("no committed public key")));
         // Not a key at all.
-        let corrupt = write("corrupt.json", r#"{"manifest_version":3,"key":"not base64 !!"}"#);
+        let corrupt = write(
+            "corrupt.json",
+            r#"{"manifest_version":3,"key":"not base64 !!"}"#,
+        );
         assert!(extension_id_from_manifest(&corrupt).is_err());
         // Not JSON.
         let garbage = write("garbage.json", "{");
@@ -1936,7 +1972,12 @@ mod tests {
 
     #[test]
     fn a_malformed_relay_host_is_refused_before_any_connection_is_attempted() {
-        for host in ["https://relay.example", "relay.example/path", "user@relay.example", ""] {
+        for host in [
+            "https://relay.example",
+            "relay.example/path",
+            "user@relay.example",
+            "",
+        ] {
             let mut params = signed_connect_params();
             params.quic_host = Some(host.into());
             // An empty override means "no override", which is the untunnelled default.

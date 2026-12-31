@@ -839,11 +839,18 @@ final class SereinCoreNative {
     }
 
     static CallRoomRuntime createCallRoom(byte[] callId, byte[] localDeviceId, long epoch, byte[] commitment) {
+        return createCallRoomWithSuite(callId, localDeviceId, epoch, commitment,
+                CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305);
+    }
+
+    static CallRoomRuntime createCallRoomWithSuite(byte[] callId, byte[] localDeviceId, long epoch,
+            byte[] commitment, int cipherSuite) {
         requireLoaded();
         if (callId == null || callId.length != 16 || localDeviceId == null || localDeviceId.length != 16
-                || epoch <= 0 || commitment == null || commitment.length != 32)
-            throw new IllegalArgumentException("Room runtime identity or epoch tip is invalid.");
-        long handle = nativeNewCallRoom(callId, localDeviceId, epoch, commitment);
+                || epoch <= 0 || commitment == null || commitment.length != 32
+                || !isCallSuiteImplemented(cipherSuite))
+            throw new IllegalArgumentException("Room runtime identity, epoch tip, or cipher suite is invalid.");
+        long handle = nativeNewCallRoomWithSuite(callId, localDeviceId, epoch, commitment, cipherSuite);
         if (handle == 0) throw new IllegalArgumentException("Shared core rejected the room runtime.");
         return new CallRoomRuntime(handle);
     }
@@ -898,6 +905,64 @@ final class SereinCoreNative {
         if (out == null || out.length != 64) throw new IllegalArgumentException("P-256 signature conversion failed.");
         return out;
     }
+    static final int CALL_SUITE_LEGACY_V1_AES256GCM_DUAL = 1;
+    static final int CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 = 2;
+
+    static int callSuiteSupportedMask() { requireLoaded(); return nativeCallSuiteSupportedMask(); }
+    static int callSuiteKnownMask() { requireLoaded(); return nativeCallSuiteKnownMask(); }
+    static boolean isCallSuiteImplemented(int suiteId) { requireLoaded(); return nativeCallSuiteIsImplemented(suiteId); }
+    static boolean callSuiteDistinctAlgorithms(int suiteId) { requireLoaded(); return nativeCallSuiteDistinctAlgorithms(suiteId); }
+    static int negotiateCallSuite(int localMask, int peerMask) {
+        requireLoaded();
+        int selected = nativeCallSuiteNegotiate(localMask, peerMask);
+        if (selected <= 0) throw new IllegalArgumentException("Call cipher-suite negotiation failed closed (" + selected + ").");
+        return selected;
+    }
+
+    static CallHandshakeTranscript createCallHandshakeTranscriptWithSuite(byte[] callId, long membershipEpoch, byte[] relayNonce,
+            int mediaProfile, int cipherSuite, byte[] initiatorDeviceId, byte[] initiatorLayer1Public, byte[] initiatorLayer2Public,
+            byte[] initiatorSigningPublicSec1, byte[] responderDeviceId, byte[] responderLayer1Public,
+            byte[] responderLayer2Public, byte[] responderSigningPublicSec1) {
+        requireLoaded();
+        if (!isCallSuiteImplemented(cipherSuite))
+            throw new IllegalArgumentException("Requested call cipher suite is reserved, unknown, or unimplemented.");
+        long handle = nativeCreateCallTranscriptWithSuite(callId, membershipEpoch, relayNonce, mediaProfile, cipherSuite,
+                initiatorDeviceId, initiatorLayer1Public, initiatorLayer2Public, initiatorSigningPublicSec1,
+                responderDeviceId, responderLayer1Public, responderLayer2Public, responderSigningPublicSec1);
+        if (handle == 0) throw new IllegalArgumentException("Shared core rejected suite-bound call transcript.");
+        return new CallHandshakeTranscript(handle);
+    }
+
+    static CallHandshakeTranscript createCallHandshakeTranscriptForRoomWithSuite(byte[] callId, long membershipEpoch, byte[] relayNonce,
+            int mediaProfile, int cipherSuite, byte[] roomCommitment, byte[] initiatorDeviceId, byte[] initiatorLayer1Public, byte[] initiatorLayer2Public,
+            byte[] initiatorSigningPublicSec1, byte[] responderDeviceId, byte[] responderLayer1Public,
+            byte[] responderLayer2Public, byte[] responderSigningPublicSec1) {
+        requireLoaded();
+        if (!isCallSuiteImplemented(cipherSuite))
+            throw new IllegalArgumentException("Requested call cipher suite is reserved, unknown, or unimplemented.");
+        long handle = nativeCreateCallTranscriptForRoomWithSuite(callId, membershipEpoch, relayNonce, mediaProfile, cipherSuite, roomCommitment,
+                initiatorDeviceId, initiatorLayer1Public, initiatorLayer2Public, initiatorSigningPublicSec1,
+                responderDeviceId, responderLayer1Public, responderLayer2Public, responderSigningPublicSec1);
+        if (handle == 0) throw new IllegalArgumentException("Shared core rejected suite-bound room call transcript.");
+        return new CallHandshakeTranscript(handle);
+    }
+
+    private static native int nativeCallSuiteSupportedMask();
+    private static native int nativeCallSuiteKnownMask();
+    private static native boolean nativeCallSuiteIsImplemented(int suiteId);
+    private static native boolean nativeCallSuiteDistinctAlgorithms(int suiteId);
+    private static native int nativeCallSuiteNegotiate(int localMask, int peerMask);
+    private static native long nativeCreateCallTranscriptWithSuite(byte[] callId, long epoch, byte[] relayNonce, int mediaProfile, int cipherSuite,
+            byte[] initiatorDevice, byte[] initiatorLayer1, byte[] initiatorLayer2, byte[] initiatorSigning,
+            byte[] responderDevice, byte[] responderLayer1, byte[] responderLayer2, byte[] responderSigning);
+    private static native long nativeCreateCallTranscriptForRoomWithSuite(byte[] callId, long epoch, byte[] relayNonce, int mediaProfile, int cipherSuite, byte[] commitment,
+            byte[] initiatorDevice, byte[] initiatorLayer1, byte[] initiatorLayer2, byte[] initiatorSigning,
+            byte[] responderDevice, byte[] responderLayer1, byte[] responderLayer2, byte[] responderSigning);
+    private static native int nativeCallMediaSuite(long handle);
+    private static native int nativeCallRoomSuite(long handle);
+    private static native long nativeNewCallRoomWithSuite(byte[] callId, byte[] localDeviceId, long epoch,
+            byte[] commitment, int cipherSuite);
+
     private static long readLong(byte[] packed, int offset) {
         long value = 0; for (int i = 0; i < 8; i++) value = (value << 8) | (packed[offset + i] & 255L);
         return value;

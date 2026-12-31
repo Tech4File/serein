@@ -9,14 +9,19 @@ use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, KeyInit,
 };
+use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
 use hmac::digest::KeyInit as HmacKeyInit;
+use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::{slice, sync::Mutex};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const CALL_MEDIA_VERSION: u8 = 1;
+/// Reserved wire version for suite v2 (AES-256-GCM + ChaCha20-Poly1305).
+/// Rejected with [`CallMediaError::UnsupportedSuite`] in this build; never
+/// silently reinterpreted as a v1 frame.
+pub const CALL_MEDIA_SUITE_V2_VERSION: u8 = 2;
 pub const CALL_MEDIA_HEADER_LEN: usize = 69;
 pub const CALL_MEDIA_TAG_BYTES: usize = 16;
 pub const CALL_MEDIA_MAX_AUDIO_FRAME_BYTES: usize = 64 * 1024;
@@ -26,10 +31,38 @@ pub const CALL_MEDIA_REPLAY_WINDOW: u64 = 64;
 const MAGIC: &[u8; 4] = b"SCMF";
 const LAYER1_INFO: &[u8] = b"Serein/call-media/v1/layer1\0";
 const LAYER2_INFO: &[u8] = b"Serein/call-media/v1/layer2\0";
+const V2_LAYER1_INFO: &[u8] = b"Serein/call-media/v2/layer1-aes256gcm\0";
+const V2_LAYER2_INFO: &[u8] = b"Serein/call-media/v2/layer2-chacha20poly1305\0";
 const REJOIN_LABEL: &[u8] = b"Serein/call-media/v1/rejoin\0";
 const REJOIN_KEY_LABEL: &[u8] = b"Serein/call-media/v1/rejoin-key\0";
 const LAYER1_AAD: &[u8] = b"Serein/call-frame/v1/layer1\0";
 const LAYER2_AAD: &[u8] = b"Serein/call-frame/v1/layer2\0";
+const V2_LAYER1_AAD: &[u8] = b"Serein/call-frame/v2/layer1-aes256gcm\0";
+const V2_LAYER2_AAD: &[u8] = b"Serein/call-frame/v2/layer2-chacha20poly1305\0";
+
+fn suite_frame_version(suite_id: u16) -> u8 {
+    if suite_id == crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 {
+        CALL_MEDIA_SUITE_V2_VERSION
+    } else {
+        CALL_MEDIA_VERSION
+    }
+}
+
+fn suite_layer_labels(suite_id: u16) -> (&'static [u8], &'static [u8]) {
+    if suite_id == crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 {
+        (V2_LAYER1_INFO, V2_LAYER2_INFO)
+    } else {
+        (LAYER1_INFO, LAYER2_INFO)
+    }
+}
+
+fn suite_aad_labels(suite_id: u16) -> (&'static [u8], &'static [u8]) {
+    if suite_id == crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 {
+        (V2_LAYER1_AAD, V2_LAYER2_AAD)
+    } else {
+        (LAYER1_AAD, LAYER2_AAD)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -79,6 +112,7 @@ impl CallMediaContext {
 pub enum CallMediaError {
     InvalidContext,
     InvalidSecrets,
+    UnsupportedSuite,
     KdfFailure,
     InvalidFrame,
     WrongCallOrTrack,
@@ -104,6 +138,7 @@ impl Drop for LayerKey {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FrameHeader {
+    frame_version: u8,
     context: CallMediaContext,
     sequence: u64,
     plaintext_len: u32,
@@ -113,7 +148,7 @@ impl FrameHeader {
     fn encode(self) -> [u8; CALL_MEDIA_HEADER_LEN] {
         let mut out = [0u8; CALL_MEDIA_HEADER_LEN];
         out[..4].copy_from_slice(MAGIC);
-        out[4] = CALL_MEDIA_VERSION;
+        out[4] = self.frame_version;
         out[5] = self.context.media_kind as u8;
         out[6] = self.context.direction;
         out[7..9].copy_from_slice(&self.context.codec_profile.to_be_bytes());
@@ -126,10 +161,11 @@ impl FrameHeader {
     }
 
     fn decode(input: &[u8]) -> Result<Self, CallMediaError> {
-        if input.len() < CALL_MEDIA_HEADER_LEN
-            || &input[..4] != MAGIC
-            || input[4] != CALL_MEDIA_VERSION
-        {
+        if input.len() < CALL_MEDIA_HEADER_LEN || &input[..4] != MAGIC {
+            return Err(CallMediaError::InvalidFrame);
+        }
+        let frame_version = input[4];
+        if frame_version != CALL_MEDIA_VERSION && frame_version != CALL_MEDIA_SUITE_V2_VERSION {
             return Err(CallMediaError::InvalidFrame);
         }
         let media_kind = MediaKind::try_from(input[5])?;
@@ -166,6 +202,7 @@ impl FrameHeader {
             return Err(CallMediaError::FrameTooLarge);
         }
         Ok(Self {
+            frame_version,
             context,
             sequence,
             plaintext_len,
@@ -262,7 +299,7 @@ impl ReplayWindow {
 /// Canonical, domain-separated encoding of a media context, used by the rejoin
 /// proof so a tag can never be replayed into another call, direction, media
 /// kind, codec profile, or device pair.
-fn rejoin_context_bytes(context: &CallMediaContext) -> [u8; 53] {
+fn rejoin_context_bytes(context: &CallMediaContext, frame_version: u8) -> [u8; 53] {
     let mut out = [0u8; 53];
     out[..16].copy_from_slice(&context.call_id);
     out[16..32].copy_from_slice(&context.sender_device_id);
@@ -270,13 +307,14 @@ fn rejoin_context_bytes(context: &CallMediaContext) -> [u8; 53] {
     out[48] = context.direction;
     out[49] = context.media_kind as u8;
     out[50..52].copy_from_slice(&context.codec_profile.to_be_bytes());
-    out[52] = CALL_MEDIA_VERSION;
+    out[52] = frame_version;
     out
 }
 
 /// A sender or receiver's single direction/track state. Construct one instance
 /// per call ID, direction, media kind, codec profile, and device pair.
 pub struct CallMediaSession {
+    suite: u16,
     context: CallMediaContext,
     layer1: LayerKey,
     layer2: LayerKey,
@@ -298,12 +336,49 @@ impl CallMediaSession {
             return Err(CallMediaError::InvalidSecrets);
         }
         Ok(Self {
+            suite: crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL,
             context,
             layer1: derive_layer(layer1_secret, context, LAYER1_INFO)?,
             layer2: derive_layer(layer2_secret, context, LAYER2_INFO)?,
             next_sequence: 0,
             replay: ReplayWindow::default(),
         })
+    }
+
+    /// Construct a media session for an explicit, implemented call cipher suite.
+    ///
+    /// - Suite `1` (`CALL_SUITE_LEGACY_V1_AES256GCM_DUAL`): AES-256-GCM + AES-256-GCM (`SCMF` v1).
+    /// - Suite `2` (`CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305`): AES-256-GCM + ChaCha20-Poly1305 (`SCMF` v2).
+    /// Unknown suite IDs fail closed with [`CallMediaError::UnsupportedSuite`].
+    pub fn new_for_suite(
+        suite_id: u16,
+        layer1_secret: &[u8; 32],
+        layer2_secret: &[u8; 32],
+        context: CallMediaContext,
+    ) -> Result<Self, CallMediaError> {
+        crate::call_suite::require_implemented(suite_id)
+            .map_err(|_| CallMediaError::UnsupportedSuite)?;
+        let context = context.validate()?;
+        if layer1_secret.iter().all(|byte| *byte == 0)
+            || layer2_secret.iter().all(|byte| *byte == 0)
+            || layer1_secret == layer2_secret
+        {
+            return Err(CallMediaError::InvalidSecrets);
+        }
+        let (layer1_label, layer2_label) = suite_layer_labels(suite_id);
+        Ok(Self {
+            suite: suite_id,
+            context,
+            layer1: derive_layer(layer1_secret, context, layer1_label)?,
+            layer2: derive_layer(layer2_secret, context, layer2_label)?,
+            next_sequence: 0,
+            replay: ReplayWindow::default(),
+        })
+    }
+
+    /// Negotiated call cipher suite ID owning this session.
+    pub fn suite(&self) -> u16 {
+        self.suite
     }
 
     /// Encrypt one compressed/encoded frame. The returned bytes are immutable;
@@ -315,17 +390,21 @@ impl CallMediaSession {
             return Err(CallMediaError::FrameTooLarge);
         }
         let sequence = self.next_sequence;
-        let next_sequence = sequence
+        // Reserve the nonce before either encryption layer. If a later layer
+        // fails, retrying must not reuse the inner layer's key and nonce.
+        self.next_sequence = sequence
             .checked_add(1)
             .ok_or(CallMediaError::SequenceExhausted)?;
         let header = FrameHeader {
+            frame_version: suite_frame_version(self.suite),
             context: self.context,
             sequence,
             plaintext_len: plaintext.len() as u32,
         }
         .encode();
-        let layer1_aad = aad(LAYER1_AAD, &header);
-        let layer2_aad = aad(LAYER2_AAD, &header);
+        let (layer1_label, layer2_label) = suite_aad_labels(self.suite);
+        let layer1_aad = aad(layer1_label, &header);
+        let layer2_aad = aad(layer2_label, &header);
         let layer1_cipher = Aes256Gcm::new_from_slice(&self.layer1.key)
             .map_err(|_| CallMediaError::EncryptionFailed)?
             .encrypt(
@@ -337,21 +416,35 @@ impl CallMediaSession {
             )
             .map_err(|_| CallMediaError::EncryptionFailed)?;
         let mut layer1_cipher = Zeroizing::new(layer1_cipher);
-        let layer2_cipher = Aes256Gcm::new_from_slice(&self.layer2.key)
-            .map_err(|_| CallMediaError::EncryptionFailed)?
-            .encrypt(
-                &nonce(&self.layer2, sequence).into(),
-                Payload {
-                    msg: &layer1_cipher,
-                    aad: &layer2_aad,
-                },
-            )
-            .map_err(|_| CallMediaError::EncryptionFailed)?;
+        let layer2_nonce = nonce(&self.layer2, sequence);
+        let layer2_cipher =
+            if self.suite == crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 {
+                ChaCha20Poly1305::new_from_slice(&self.layer2.key)
+                    .map_err(|_| CallMediaError::EncryptionFailed)?
+                    .encrypt(
+                        &layer2_nonce.into(),
+                        Payload {
+                            msg: &layer1_cipher,
+                            aad: &layer2_aad,
+                        },
+                    )
+                    .map_err(|_| CallMediaError::EncryptionFailed)?
+            } else {
+                Aes256Gcm::new_from_slice(&self.layer2.key)
+                    .map_err(|_| CallMediaError::EncryptionFailed)?
+                    .encrypt(
+                        &layer2_nonce.into(),
+                        Payload {
+                            msg: &layer1_cipher,
+                            aad: &layer2_aad,
+                        },
+                    )
+                    .map_err(|_| CallMediaError::EncryptionFailed)?
+            };
         layer1_cipher.zeroize();
         let mut output = Vec::with_capacity(CALL_MEDIA_HEADER_LEN + layer2_cipher.len());
         output.extend_from_slice(&header);
         output.extend_from_slice(&layer2_cipher);
-        self.next_sequence = next_sequence;
         Ok(output)
     }
 
@@ -367,6 +460,9 @@ impl CallMediaSession {
             return Err(CallMediaError::InvalidFrame);
         }
         let header = FrameHeader::decode(frame)?;
+        if header.frame_version != suite_frame_version(self.suite) {
+            return Err(CallMediaError::UnsupportedSuite);
+        }
         if header.context != self.context {
             return Err(CallMediaError::WrongCallOrTrack);
         }
@@ -378,19 +474,34 @@ impl CallMediaSession {
         let encoded_header: &[u8; CALL_MEDIA_HEADER_LEN] = frame[..CALL_MEDIA_HEADER_LEN]
             .try_into()
             .map_err(|_| CallMediaError::InvalidFrame)?;
-        let layer1_aad = aad(LAYER1_AAD, encoded_header);
-        let layer2_aad = aad(LAYER2_AAD, encoded_header);
+        let (layer1_label, layer2_label) = suite_aad_labels(self.suite);
+        let layer1_aad = aad(layer1_label, encoded_header);
+        let layer2_aad = aad(layer2_label, encoded_header);
+        let layer2_nonce = nonce(&self.layer2, header.sequence);
         let mut layer1_cipher = Zeroizing::new(
-            Aes256Gcm::new_from_slice(&self.layer2.key)
-                .map_err(|_| CallMediaError::AuthenticationFailed)?
-                .decrypt(
-                    &nonce(&self.layer2, header.sequence).into(),
-                    Payload {
-                        msg: &frame[CALL_MEDIA_HEADER_LEN..],
-                        aad: &layer2_aad,
-                    },
-                )
-                .map_err(|_| CallMediaError::AuthenticationFailed)?,
+            if self.suite == crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 {
+                ChaCha20Poly1305::new_from_slice(&self.layer2.key)
+                    .map_err(|_| CallMediaError::AuthenticationFailed)?
+                    .decrypt(
+                        &layer2_nonce.into(),
+                        Payload {
+                            msg: &frame[CALL_MEDIA_HEADER_LEN..],
+                            aad: &layer2_aad,
+                        },
+                    )
+                    .map_err(|_| CallMediaError::AuthenticationFailed)?
+            } else {
+                Aes256Gcm::new_from_slice(&self.layer2.key)
+                    .map_err(|_| CallMediaError::AuthenticationFailed)?
+                    .decrypt(
+                        &layer2_nonce.into(),
+                        Payload {
+                            msg: &frame[CALL_MEDIA_HEADER_LEN..],
+                            aad: &layer2_aad,
+                        },
+                    )
+                    .map_err(|_| CallMediaError::AuthenticationFailed)?
+            },
         );
         if layer1_cipher.len() != expected_len + CALL_MEDIA_TAG_BYTES {
             layer1_cipher.zeroize();
@@ -462,7 +573,10 @@ impl CallMediaSession {
         let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(&derived)
             .map_err(|_| CallMediaError::EncryptionFailed)?;
         mac.update(REJOIN_LABEL);
-        mac.update(&rejoin_context_bytes(&self.context));
+        mac.update(&rejoin_context_bytes(
+            &self.context,
+            suite_frame_version(self.suite),
+        ));
         mac.update(nonce);
         Ok(mac)
     }
@@ -625,8 +739,12 @@ pub unsafe extern "C" fn serein_core_call_media_decrypt(
     let wire = unsafe { slice::from_raw_parts(frame, frame_len) };
     let header = match FrameHeader::decode(&wire[..CALL_MEDIA_HEADER_LEN]) {
         Ok(value) => value,
+        Err(CallMediaError::UnsupportedSuite) => return -8,
         Err(_) => return -3,
     };
+    if header.frame_version != suite_frame_version(session.suite) {
+        return -8;
+    }
     if header.context != session.context {
         return -5;
     }
@@ -637,6 +755,7 @@ pub unsafe extern "C" fn serein_core_call_media_decrypt(
         Ok(value) => Zeroizing::new(value),
         Err(CallMediaError::ReplayOrTooOld) => return -4,
         Err(CallMediaError::WrongCallOrTrack) => return -5,
+        Err(CallMediaError::UnsupportedSuite) => return -8,
         Err(CallMediaError::FrameTooLarge | CallMediaError::InvalidFrame) => return -3,
         Err(_) => return -6,
     };
@@ -649,6 +768,20 @@ pub unsafe extern "C" fn serein_core_call_media_decrypt(
         }
     }
     plaintext.len() as isize
+}
+
+/// Return the call cipher suite ID owning this media session, or `0` on null/poisoned handle.
+/// # Safety
+/// A non-null handle must be live.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_media_suite(handle: *const SereinCallMediaSession) -> u16 {
+    if handle.is_null() {
+        return 0;
+    }
+    match unsafe { &*handle }.0.lock() {
+        Ok(session) => session.suite(),
+        Err(_) => 0,
+    }
 }
 
 /// # Safety
@@ -702,6 +835,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sender_sequences_advance_and_exhaust_without_wrapping() {
+        let (mut sender, mut receiver) = pair(MediaKind::Audio);
+        let first = sender.encrypt(b"first").unwrap();
+        let second = sender.encrypt(b"second").unwrap();
+        assert_eq!(FrameHeader::decode(&first).unwrap().sequence, 0);
+        assert_eq!(FrameHeader::decode(&second).unwrap().sequence, 1);
+        assert_eq!(receiver.decrypt(&first).unwrap(), b"first");
+        assert_eq!(receiver.decrypt(&second).unwrap(), b"second");
+        sender.next_sequence = u64::MAX;
+        assert_eq!(
+            sender.encrypt(b"exhausted"),
+            Err(CallMediaError::SequenceExhausted)
+        );
+        assert_eq!(sender.next_sequence, u64::MAX);
+    }
+
+    #[test]
+    fn both_existing_media_layers_are_required_for_audio_and_video_round_trip() {
+        // Functional coverage of the existing v1 format only: both layers use
+        // AES-GCM and do not meet the separate-types product requirement.
+        for kind in [MediaKind::Audio, MediaKind::Video] {
+            let (layer1, layer2) = secrets();
+            let mut sender = CallMediaSession::new(&layer1, &layer2, context(kind)).unwrap();
+            let frame = sender.encrypt(b"encoded test frame").unwrap();
+            let mut wrong_inner =
+                CallMediaSession::new(&[0x33; 32], &layer2, context(kind)).unwrap();
+            let mut wrong_outer =
+                CallMediaSession::new(&layer1, &[0x44; 32], context(kind)).unwrap();
+            for receiver in [&mut wrong_inner, &mut wrong_outer] {
+                assert_eq!(
+                    receiver.decrypt(&frame),
+                    Err(CallMediaError::AuthenticationFailed)
+                );
+            }
+            let mut receiver = CallMediaSession::new(&layer1, &layer2, context(kind)).unwrap();
+            assert_eq!(receiver.decrypt(&frame).unwrap(), b"encoded test frame");
+            assert_eq!(
+                receiver.decrypt(&frame),
+                Err(CallMediaError::ReplayOrTooOld)
+            );
+        }
+    }
 
     #[test]
     fn rejoin_tags_match_only_for_the_same_context_and_nonce() {
@@ -709,11 +885,17 @@ mod tests {
         let (sender, receiver) = pair(MediaKind::Audio);
         // Both endpoints construct identical sessions for a given direction, so a
         // rejoin tag proves the peer still holds the same pair of call keys.
-        assert_eq!(sender.rejoin_tag(&nonce).unwrap(), receiver.rejoin_tag(&nonce).unwrap());
+        assert_eq!(
+            sender.rejoin_tag(&nonce).unwrap(),
+            receiver.rejoin_tag(&nonce).unwrap()
+        );
 
         // A different nonce (another reconnect attempt) yields a different tag.
         let other_nonce = [0x5b; 32];
-        assert_ne!(sender.rejoin_tag(&nonce).unwrap(), sender.rejoin_tag(&other_nonce).unwrap());
+        assert_ne!(
+            sender.rejoin_tag(&nonce).unwrap(),
+            sender.rejoin_tag(&other_nonce).unwrap()
+        );
 
         // A different direction is a different context, so the tag cannot be
         // replayed from the opposite direction's session.
@@ -721,19 +903,28 @@ mod tests {
         let mut opposite_context = context(MediaKind::Audio);
         opposite_context.direction = 1;
         let opposite = CallMediaSession::new(&layer1, &layer2, opposite_context).unwrap();
-        assert_ne!(sender.rejoin_tag(&nonce).unwrap(), opposite.rejoin_tag(&nonce).unwrap());
+        assert_ne!(
+            sender.rejoin_tag(&nonce).unwrap(),
+            opposite.rejoin_tag(&nonce).unwrap()
+        );
 
         // A different codec profile is also a different context.
         let mut pcm_context = context(MediaKind::Audio);
         pcm_context.codec_profile = 2;
         let pcm = CallMediaSession::new(&layer1, &layer2, pcm_context).unwrap();
-        assert_ne!(sender.rejoin_tag(&nonce).unwrap(), pcm.rejoin_tag(&nonce).unwrap());
+        assert_ne!(
+            sender.rejoin_tag(&nonce).unwrap(),
+            pcm.rejoin_tag(&nonce).unwrap()
+        );
 
         // A different call is a different context.
         let mut other_call_context = context(MediaKind::Audio);
         other_call_context.call_id = [9; 16];
         let other_call = CallMediaSession::new(&layer1, &layer2, other_call_context).unwrap();
-        assert_ne!(sender.rejoin_tag(&nonce).unwrap(), other_call.rejoin_tag(&nonce).unwrap());
+        assert_ne!(
+            sender.rejoin_tag(&nonce).unwrap(),
+            other_call.rejoin_tag(&nonce).unwrap()
+        );
     }
 
     #[test]
@@ -743,7 +934,10 @@ mod tests {
         let mut same_context = context(MediaKind::Audio);
         same_context.call_id = [1; 16];
         let foreign = CallMediaSession::new(&[0x33; 32], &[0x44; 32], same_context).unwrap();
-        assert_ne!(sender.rejoin_tag(&[7; 32]).unwrap(), foreign.rejoin_tag(&[7; 32]).unwrap());
+        assert_ne!(
+            sender.rejoin_tag(&[7; 32]).unwrap(),
+            foreign.rejoin_tag(&[7; 32]).unwrap()
+        );
     }
 
     #[test]
@@ -818,12 +1012,32 @@ mod tests {
         let handle = &session as *const SereinCallMediaSession as *mut SereinCallMediaSession;
         let nonce = [0x11; 32];
         let mut tag = [0u8; 32];
-        assert_eq!(unsafe { serein_core_call_media_rejoin_tag(handle, nonce.as_ptr(), tag.as_mut_ptr()) }, 1);
+        assert_eq!(
+            unsafe { serein_core_call_media_rejoin_tag(handle, nonce.as_ptr(), tag.as_mut_ptr()) },
+            1
+        );
         assert_eq!(tag, session.0.lock().unwrap().rejoin_tag(&nonce).unwrap());
         let zero = [0u8; 32];
-        assert_eq!(unsafe { serein_core_call_media_rejoin_tag(handle, zero.as_ptr(), tag.as_mut_ptr()) }, -3);
-        assert_eq!(unsafe { serein_core_call_media_rejoin_tag(std::ptr::null_mut(), nonce.as_ptr(), tag.as_mut_ptr()) }, -1);
-        assert_eq!(unsafe { serein_core_call_media_rejoin_tag(handle, nonce.as_ptr(), std::ptr::null_mut()) }, -1);
+        assert_eq!(
+            unsafe { serein_core_call_media_rejoin_tag(handle, zero.as_ptr(), tag.as_mut_ptr()) },
+            -3
+        );
+        assert_eq!(
+            unsafe {
+                serein_core_call_media_rejoin_tag(
+                    std::ptr::null_mut(),
+                    nonce.as_ptr(),
+                    tag.as_mut_ptr(),
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                serein_core_call_media_rejoin_tag(handle, nonce.as_ptr(), std::ptr::null_mut())
+            },
+            -1
+        );
     }
 
     #[test]
@@ -992,9 +1206,159 @@ mod tests {
             3
         );
         assert_eq!(&plaintext, b"abc");
+        assert_eq!(
+            unsafe { serein_core_call_media_suite(sender) },
+            crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL
+        );
+        // A v2 frame header must never be silently reinterpreted as a v1 frame.
+        let mut v2_wire = wire;
+        v2_wire[4] = CALL_MEDIA_SUITE_V2_VERSION;
+        assert_eq!(
+            unsafe {
+                serein_core_call_media_decrypt(
+                    receiver,
+                    v2_wire.as_ptr(),
+                    v2_wire.len(),
+                    plaintext.as_mut_ptr(),
+                    plaintext.len(),
+                )
+            },
+            -8
+        );
         unsafe {
             serein_core_call_media_free(sender);
             serein_core_call_media_free(receiver);
+        }
+    }
+
+    #[test]
+    fn interop_vector_scmf_v1_header_and_suite_boundaries() {
+        // Cross-platform SCMF v1 test vector inputs (shared with Web/Android/iOS specs).
+        let (layer1, layer2) = secrets();
+        let ctx = context(MediaKind::Audio);
+        let mut sender = CallMediaSession::new_for_suite(
+            crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL,
+            &layer1,
+            &layer2,
+            ctx,
+        )
+        .unwrap();
+        let mut receiver = CallMediaSession::new_for_suite(
+            crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL,
+            &layer1,
+            &layer2,
+            ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            sender.suite(),
+            crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL
+        );
+        let payload = b"SEREIN-INTEROP-AUDIO-FRAME-V1";
+        let wire = sender.encrypt(payload).unwrap();
+        // Fixed SCMF v1 header layout check:
+        // [0..4]="SCMF", [4]=version(1), [5]=kind(1), [6]=dir(0), [7..9]=profile_be(1),
+        // [9..25]=call_id, [25..41]=sender_id, [41..57]=recipient_id,
+        // [57..65]=sequence_be(0), [65..69]=plaintext_len_be(29).
+        assert_eq!(&wire[..4], b"SCMF");
+        assert_eq!(wire[4], CALL_MEDIA_VERSION);
+        assert_eq!(wire[5], MediaKind::Audio as u8);
+        assert_eq!(wire[6], 0);
+        assert_eq!(u16::from_be_bytes([wire[7], wire[8]]), 1);
+        assert_eq!(&wire[9..25], &ctx.call_id);
+        assert_eq!(&wire[25..41], &ctx.sender_device_id);
+        assert_eq!(&wire[41..57], &ctx.recipient_device_id);
+        assert_eq!(u64::from_be_bytes(wire[57..65].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_be_bytes(wire[65..69].try_into().unwrap()),
+            payload.len() as u32
+        );
+        assert_eq!(
+            wire.len(),
+            CALL_MEDIA_HEADER_LEN + payload.len() + 2 * CALL_MEDIA_TAG_BYTES
+        );
+        // Reserved/other-suite frame version rejected distinctly (never reinterpreted as v1).
+        let mut v2_frame = wire.clone();
+        v2_frame[4] = CALL_MEDIA_SUITE_V2_VERSION;
+        assert_eq!(receiver.decrypt(&v2_frame), Err(CallMediaError::UnsupportedSuite));
+        // Unknown frame version rejected as invalid.
+        let mut unknown_frame = wire.clone();
+        unknown_frame[4] = 99;
+        assert_eq!(receiver.decrypt(&unknown_frame), Err(CallMediaError::InvalidFrame));
+        // Original valid v1 frame still decrypts cleanly because replay state was untouched.
+        assert_eq!(receiver.decrypt(&wire).unwrap(), payload);
+
+        // Suite 2 (AES-256-GCM inner + ChaCha20-Poly1305 outer) round-trip and strict isolation.
+        let mut v2_sender = CallMediaSession::new_for_suite(
+            crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305,
+            &layer1,
+            &layer2,
+            ctx,
+        )
+        .unwrap();
+        let mut v2_receiver = CallMediaSession::new_for_suite(
+            crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305,
+            &layer1,
+            &layer2,
+            ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            v2_sender.suite(),
+            crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305
+        );
+        let v2_wire = v2_sender.encrypt(payload).unwrap();
+        assert_eq!(v2_wire[4], CALL_MEDIA_SUITE_V2_VERSION);
+        assert_ne!(v2_wire[CALL_MEDIA_HEADER_LEN..], wire[CALL_MEDIA_HEADER_LEN..]);
+        // A suite 2 session must reject a v1 frame, and a suite 1 session rejects a v2 frame.
+        assert_eq!(v2_receiver.decrypt(&wire), Err(CallMediaError::UnsupportedSuite));
+        assert_eq!(v2_receiver.decrypt(&v2_wire).unwrap(), payload);
+        // Rejoin tags are domain-separated by suite frame version.
+        let nonce = [0x9A; 32];
+        assert_ne!(
+            v2_sender.rejoin_tag(&nonce).unwrap(),
+            sender.rejoin_tag(&nonce).unwrap()
+        );
+        // Unknown suite IDs still fail closed.
+        assert!(matches!(
+            CallMediaSession::new_for_suite(99, &layer1, &layer2, ctx),
+            Err(CallMediaError::UnsupportedSuite)
+        ));
+    }
+
+    #[test]
+    fn suite_v2_audio_and_video_round_trip_with_distinct_aead_layers() {
+        let (layer1, layer2) = secrets();
+        for (kind, payload) in [
+            (MediaKind::Audio, vec![0x42; 160]),
+            (MediaKind::Video, vec![0x76; 32 * 1024]),
+        ] {
+            let ctx = context(kind);
+            let mut sender = CallMediaSession::new_for_suite(
+                crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305,
+                &layer1,
+                &layer2,
+                ctx,
+            )
+            .unwrap();
+            let mut receiver = CallMediaSession::new_for_suite(
+                crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305,
+                &layer1,
+                &layer2,
+                ctx,
+            )
+            .unwrap();
+            let wire = sender.encrypt(&payload).unwrap();
+            assert_eq!(wire[4], CALL_MEDIA_SUITE_V2_VERSION);
+            assert_eq!(receiver.decrypt(&wire).unwrap(), payload);
+            // Flipping one outer-layer byte (ChaCha20-Poly1305) fails closed.
+            let mut tampered = wire.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0x01;
+            assert_eq!(
+                receiver.decrypt(&tampered),
+                Err(CallMediaError::AuthenticationFailed)
+            );
         }
     }
 }

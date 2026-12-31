@@ -67,11 +67,17 @@ mod tests {
     }
     #[test]
     fn refuses_other_sessions_malformed_input_and_non_client_streams() {
-        assert_eq!(decode(4, &encode(0, b"x").unwrap()), Err(DatagramError::WrongSession));
+        assert_eq!(
+            decode(4, &encode(0, b"x").unwrap()),
+            Err(DatagramError::WrongSession)
+        );
         assert_eq!(decode(0, &[]), Err(DatagramError::InvalidContext));
         assert_eq!(decode(0, &[0x40]), Err(DatagramError::InvalidContext));
         for stream in [1, 2, 3, MAX_VARINT] {
-            assert_eq!(encode(stream, b"x"), Err(DatagramError::InvalidConnectStream));
+            assert_eq!(
+                encode(stream, b"x"),
+                Err(DatagramError::InvalidConnectStream)
+            );
         }
     }
     #[test]
@@ -80,7 +86,13 @@ mod tests {
         let framed = encode(0, &data).unwrap();
         assert_eq!(framed.len(), MAX_WEBTRANSPORT_DATAGRAM_BYTES);
         assert_eq!(decode(0, &framed).unwrap(), data);
-        assert_eq!(encode(0, &[0; MAX_WEBTRANSPORT_DATAGRAM_BYTES]), Err(DatagramError::TooLarge));
-        assert_eq!(decode(0, &[0; MAX_WEBTRANSPORT_DATAGRAM_BYTES + 1]), Err(DatagramError::TooLarge));
+        assert_eq!(
+            encode(0, &[0; MAX_WEBTRANSPORT_DATAGRAM_BYTES]),
+            Err(DatagramError::TooLarge)
+        );
+        assert_eq!(
+            decode(0, &[0; MAX_WEBTRANSPORT_DATAGRAM_BYTES + 1]),
+            Err(DatagramError::TooLarge)
+        );
     }
 }

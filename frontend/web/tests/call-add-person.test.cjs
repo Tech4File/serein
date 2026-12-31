@@ -198,7 +198,7 @@ test('the module reports availability honestly from room WASM exports', () => {
   assert.match(unavailable.add_member, /ui_and_hub_wired_waiting_for_rebuilt_room_wasm/);
   const available = addPerson.availability(true);
   assert.equal(available.available, true);
-  assert.equal(available.label, 'ADD PERSON READY — STAGED SENDER-KEY ROOM WIRED (UNVERIFIED LIVE)');
+  assert.equal(available.label, 'ADD PERSON EXPERIMENTAL — STAGED ROOM WIRING UNVERIFIED LIVE');
   assert.equal(available.add_member, 'wired_staged_sender_key_epoch_cutover');
   // Approved group design uses endpoint sender keys with a fresh epoch on each membership
   // change; no build may repeat the obsolete fixed-for-lifetime call key claim.

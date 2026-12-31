@@ -185,3 +185,131 @@ test('stream refuses simultaneous reads and writes and late reads after close', 
   assert.equal(await reading, null);
   finishWrite(); await writing; io.close();
 });
+
+test('a failed writer acquisition cancels the already acquired reader and frees the slot', async () => {
+  let cancelled = 0;
+  class BrokenWriter extends FakeTransport {
+    async createBidirectionalStream() {
+      return {
+        readable: { getReader: () => ({ cancel: async () => { cancelled++; } }) },
+        writable: { getWriter: () => { throw new Error('writer locked'); }, abort: async () => {} },
+      };
+    }
+  }
+  const io = await IO.open(options({ WebTransportCtor: BrokenWriter }));
+  for (let i = 0; i < 18; i++) await assert.rejects(io.openBidirectional(), /writer locked/);
+  await tick(); assert.equal(cancelled, 18); io.close();
+});
+
+test('stream close aborts writing even when read cancellation stalls and holds the stream slot', async () => {
+  let finishCancel, aborted = 0, opened = 0;
+  class StalledCancel extends FakeTransport {
+    async createBidirectionalStream() {
+      opened++;
+      return {
+        readable: { getReader: () => ({ cancel: () => new Promise(resolve => { finishCancel = resolve; }) }) },
+        writable: { getWriter: () => ({ abort: async () => { aborted++; } }) },
+      };
+    }
+  }
+  const io = await IO.open(options({ WebTransportCtor: StalledCancel }));
+  const streams = await Promise.all(Array.from({ length: 16 }, () => io.openBidirectional()));
+  const closing = streams[0].close(); await tick();
+  assert.equal(aborted, 1, 'write side is aborted independently');
+  await assert.rejects(io.openBidirectional(), /limit/);
+  finishCancel(); await closing;
+  const next = await io.openBidirectional(); assert.equal(opened, 17);
+  io.close(); void next;
+});
+
+test('a stream opened after session shutdown rejects even if its cleanup never settles', async () => {
+  let resolveOpen, cancelled = 0, aborted = 0;
+  class LateStalled extends FakeTransport {
+    createBidirectionalStream() { return new Promise(resolve => { resolveOpen = resolve; }); }
+  }
+  const io = await IO.open(options({ WebTransportCtor: LateStalled }));
+  const opening = io.openBidirectional(); io.close();
+  resolveOpen({
+    readable: { cancel: () => { cancelled++; return new Promise(() => {}); } },
+    writable: { abort: () => { aborted++; return new Promise(() => {}); } },
+  });
+  await assert.rejects(opening, /closed/);
+  assert.equal(cancelled, 1); assert.equal(aborted, 1);
+});
+
+test('closing during a pending FIN aborts writes and holds its slot until FIN settles', async () => {
+  let finishFin, aborted = 0;
+  class StalledFin extends FakeTransport {
+    async createBidirectionalStream() {
+      return { readable: { getReader: () => ({ cancel: async () => {} }) },
+        writable: { getWriter: () => ({ close: () => new Promise(resolve => { finishFin = resolve; }), abort: async () => { aborted++; } }) } };
+    }
+  }
+  const io = await IO.open(options({ WebTransportCtor: StalledFin }));
+  const streams = await Promise.all(Array.from({ length: 16 }, () => io.openBidirectional()));
+  const finishing = streams[0].finishWrite();
+  await streams[0].close(); assert.equal(aborted, 1);
+  await assert.rejects(io.openBidirectional(), /limit/);
+  finishFin(); await finishing;
+  await io.openBidirectional(); io.close();
+});
+
+test('incoming overflow aborts the write half even when read cancellation never settles', async () => {
+  let deliverIncoming, aborted = 0, cancelled = 0;
+  class Incoming extends FakeTransport {
+    constructor(...args) {
+      super(...args);
+      this.incomingBidirectionalStreams = { getReader: () => ({
+        read: () => new Promise(resolve => { deliverIncoming = resolve; }), cancel: async () => {},
+      }) };
+    }
+  }
+  const failures = [];
+  const io = await IO.open(options({ WebTransportCtor: Incoming,
+    onIncomingBidirectional() {}, onFailure: error => failures.push(error.message) }));
+  await Promise.all(Array.from({ length: 16 }, () => io.openBidirectional()));
+  deliverIncoming({ done: false, value: {
+    readable: { cancel() { cancelled++; return new Promise(() => {}); } },
+    writable: { abort() { aborted++; return Promise.resolve(); } },
+  } });
+  await tick();
+  assert.equal(cancelled, 1); assert.equal(aborted, 1);
+  assert.equal(io.closed, true); assert.match(failures[0], /limit/);
+});
+
+test('an incoming stream delivered after session close is disposed without invoking its callback', async () => {
+  let deliverIncoming, aborted = 0, cancelled = 0, callbacks = 0;
+  class Incoming extends FakeTransport {
+    constructor(...args) {
+      super(...args);
+      this.incomingBidirectionalStreams = { getReader: () => ({
+        read: () => new Promise(resolve => { deliverIncoming = resolve; }), cancel: async () => {},
+      }) };
+    }
+  }
+  const io = await IO.open(options({ WebTransportCtor: Incoming, onIncomingBidirectional() { callbacks++; } }));
+  io.close();
+  deliverIncoming({ done: false, value: { readable: { cancel: async () => { cancelled++; } }, writable: { abort: async () => { aborted++; } } } });
+  await tick(); assert.equal(callbacks, 0); assert.equal(cancelled, 1); assert.equal(aborted, 1);
+});
+
+test('partial incoming stream acquisition cleans up both halves and fails closed', async () => {
+  let deliverIncoming, cancelled = 0, aborted = 0;
+  class Incoming extends FakeTransport {
+    constructor(...args) {
+      super(...args);
+      this.incomingBidirectionalStreams = { getReader: () => ({
+        read: () => new Promise(resolve => { deliverIncoming = resolve; }), cancel: async () => {},
+      }) };
+    }
+  }
+  const failures = [];
+  const io = await IO.open(options({ WebTransportCtor: Incoming, onIncomingBidirectional() {},
+    onFailure: error => failures.push(error.message) }));
+  deliverIncoming({ done: false, value: {
+    readable: { getReader: () => ({ cancel: async () => { cancelled++; } }) },
+    writable: { getWriter() { throw new Error('writer acquisition failed'); }, abort: async () => { aborted++; } },
+  } });
+  await tick(); assert.equal(cancelled, 1); assert.equal(aborted, 1);
+  assert.equal(io.closed, true); assert.match(failures[0], /writer acquisition failed/);
+});

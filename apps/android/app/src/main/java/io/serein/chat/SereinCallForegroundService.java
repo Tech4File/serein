@@ -68,9 +68,9 @@ public final class SereinCallForegroundService extends Service {
         try {
             Notification notification = buildNotification(intent.getStringExtra(EXTRA_PEER_NAME),
                     intent.getStringExtra("user_id"));
-            // Declare the microphone type explicitly from API 29 on; Android 14+
-            // rejects a foreground service whose type does not match its work.
-            if (Build.VERSION.SDK_INT >= 29) {
+            // Microphone and camera foreground-service type constants start at API 30.
+            // Android 14+ rejects a foreground service whose type does not match its work.
+            if (Build.VERSION.SDK_INT >= 30) {
                 int types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
                 if (Build.VERSION.SDK_INT >= 30 && intent.getBooleanExtra("video", false)
                         && checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED)

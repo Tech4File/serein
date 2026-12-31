@@ -6,7 +6,7 @@ import SwiftUI
 /// The surface only ever renders the coordinator's real phase: the timer runs
 /// only while the phase is `Connected`, and `Connected` itself appears only
 /// after both endpoint key layers are confirmed and encrypted audio has been
-/// proven in both directions. Group answering stays disabled; video appears only
+/// proven in both directions. Group readiness remains unconfirmed; video appears only
 /// after a real decoded peer frame.
 struct SereinCallOverlay: View {
     @ObservedObject var calls: SereinCallCoordinator
@@ -273,7 +273,7 @@ struct SereinCallOverlay: View {
                     ? "Join this group audio call after pinned sender-key verification."
                     : "Answer this call.")
             } else if calls.phase.isBusy {
-                if calls.phase == .connected {
+                if calls.phase == .connected || calls.groupAudioActive {
                     Button { calls.toggleMute() } label: {
                         callButtonLabel(title: calls.muted ? "Unmute" : "Mute",
                                         systemImage: calls.muted ? "mic.slash.fill" : "mic.fill",
@@ -284,9 +284,11 @@ struct SereinCallOverlay: View {
                                         systemImage: calls.speakerEnabled ? "speaker.wave.3.fill" : "speaker.fill",
                                         color: calls.speakerEnabled ? SereinPalette.green : .secondary)
                     }.buttonStyle(.plain)
-                    Button { showAddPersonPicker = true } label: {
-                        callButtonLabel(title: "Add", systemImage: "person.badge.plus", color: .secondary)
-                    }.buttonStyle(.plain)
+                    if calls.phase == .connected {
+                        Button { showAddPersonPicker = true } label: {
+                            callButtonLabel(title: "Add", systemImage: "person.badge.plus", color: .secondary)
+                        }.buttonStyle(.plain)
+                    }
                 }
                 if calls.mediaMode == 2, calls.video != nil, calls.phase == .connected {
                     Button { calls.toggleCamera() } label: {

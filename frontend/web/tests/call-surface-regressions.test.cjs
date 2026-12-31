@@ -29,8 +29,10 @@ test('minimized strip only appears for a dispatched active call and shows a time
   const nodes = Object.fromEntries(['callPreviewMinimized','callPreviewMiniBadge','callPreviewMiniTitle',
     'callPreviewMiniDetail','callPreviewResume','callPreviewDismiss'].map(id => [id, {hidden: false, setAttribute() {}}]));
   const context = {$: id => nodes[id], callPreviewState: {minimized:true, callId:'c', name:'A', mediaKind:1},
-    activeCallState:null, callLifecycle:null, formatCallDuration: () => '0:05'};
-  vm.runInNewContext(minibar[0] + '\nrenderCallPreviewMinibar()', context);
+    activeCallState:null, callLifecycle:null, callRoomSession:null, formatCallDuration: () => '0:05'};
+  const stage = app.match(/function callStagePhase\(\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(stage);
+  vm.runInNewContext(stage[0] + '\n' + minibar[0] + '\nrenderCallPreviewMinibar()', context);
   assert.equal(nodes.callPreviewMinimized.hidden, true);
   context.activeCallState = {callId:'c',requestSent:false,status:'Calling'};
   vm.runInNewContext('renderCallPreviewMinibar()',context);
@@ -43,4 +45,8 @@ test('minimized strip only appears for a dispatched active call and shows a time
   context.callLifecycle.phase='connected';
   vm.runInNewContext('renderCallPreviewMinibar()',context);
   assert.match(nodes.callPreviewMiniDetail.textContent, /0:05/);
+  context.callRoomSession = {committed:true};
+  vm.runInNewContext('renderCallPreviewMinibar()',context);
+  assert.doesNotMatch(nodes.callPreviewMiniDetail.textContent, /0:05/);
+  assert.equal(nodes.callPreviewMiniBadge.textContent, 'Call in progress');
 });

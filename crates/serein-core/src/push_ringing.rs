@@ -239,7 +239,10 @@ pub fn ring_decision(facts: &RingFacts) -> RingDecision {
     if facts.wake_support == WakeSupport::ForegroundOnly {
         return Suppress(RingSuppression::WakeNeedsLiveApp);
     }
-    if !matches!(facts.wake_support, WakeSupport::WhenLocked | WakeSupport::WakeWhenWorkerAlive) {
+    if !matches!(
+        facts.wake_support,
+        WakeSupport::WhenLocked | WakeSupport::WakeWhenWorkerAlive
+    ) {
         return Suppress(RingSuppression::CannotWake);
     }
     if facts.pushes_in_window >= MAX_RING_PUSHES_PER_WINDOW {
@@ -278,7 +281,13 @@ mod tests {
         assert_eq!(body.len(), RING_PUSH_BYTES);
         assert_eq!(body[0], RING_PUSH_VERSION);
         assert_eq!(body[1], RING_PUSH_KIND_INVITE);
-        assert_eq!(decode_ring_push(&body), Ok(RingPush { kind: RING_PUSH_KIND_INVITE, nonce }));
+        assert_eq!(
+            decode_ring_push(&body),
+            Ok(RingPush {
+                kind: RING_PUSH_KIND_INVITE,
+                nonce
+            })
+        );
         // Nothing user-, call- or mode-shaped can fit in a fixed 18-byte envelope.
         assert_eq!(RING_PUSH_BYTES, 18);
     }
@@ -286,8 +295,14 @@ mod tests {
     #[test]
     fn malformed_payloads_are_rejected() {
         let mut body = encode_ring_push(&[1_u8; RING_PUSH_NONCE_BYTES]);
-        assert_eq!(decode_ring_push(&body[..RING_PUSH_BYTES - 1]), Err(RingPushError::InvalidLength));
-        assert_eq!(decode_ring_push(&[body.as_ref(), &[0]].concat()), Err(RingPushError::InvalidLength));
+        assert_eq!(
+            decode_ring_push(&body[..RING_PUSH_BYTES - 1]),
+            Err(RingPushError::InvalidLength)
+        );
+        assert_eq!(
+            decode_ring_push(&[body.as_ref(), &[0]].concat()),
+            Err(RingPushError::InvalidLength)
+        );
         assert_eq!(decode_ring_push(&[]), Err(RingPushError::InvalidLength));
 
         body[0] = 2;
@@ -356,17 +371,26 @@ mod tests {
         //   companion  → suppressed, because a push adds nothing to a client that polls
         //   browser    → PUSHED, because a backgrounded tab has no session to poll with
         assert_eq!(
-            ring_decision(&RingFacts { wake_support: WakeSupport::ForegroundOnly, ..ready() }),
+            ring_decision(&RingFacts {
+                wake_support: WakeSupport::ForegroundOnly,
+                ..ready()
+            }),
             RingDecision::Suppress(RingSuppression::WakeNeedsLiveApp),
         );
         assert_eq!(
-            ring_decision(&RingFacts { wake_support: WakeSupport::WakeWhenWorkerAlive, ..ready() }),
+            ring_decision(&RingFacts {
+                wake_support: WakeSupport::WakeWhenWorkerAlive,
+                ..ready()
+            }),
             RingDecision::Push,
             "a live browser worker is exactly what a wake-up is for",
         );
         let wake_support = WakeSupport::None;
         assert_eq!(
-            ring_decision(&RingFacts { wake_support, ..ready() }),
+            ring_decision(&RingFacts {
+                wake_support,
+                ..ready()
+            }),
             RingDecision::Suppress(RingSuppression::CannotWake),
             "wake support {wake_support:?} must not be pushed"
         );

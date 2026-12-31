@@ -139,6 +139,7 @@ test('every client routes the verified peer proof into its own reconnect window'
 });
 
 test('a reconnecting call is only resumed after the transport and audio are really back', () => {
+  const app = webApp;
   const androidController = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallController.java');
   const androidWindow = read('apps/android/app/src/main/java/io/serein/chat/SereinCallReconnectWindow.java');
   const androidMedia = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaController.java');
@@ -146,10 +147,10 @@ test('a reconnecting call is only resumed after the transport and audio are real
 
   // Android ordering: pause → rebuild session → relay proof → reattach audio → resume.
   assert.match(androidController, /private SereinCallReconnectWindow openReconnectWindow\(String reason\)/);
-  assert.match(androidController, /if \(audio != null\) audio\.closeWithoutEndingCall\(\);/);
+  assert.match(androidController, /if \(audio != null\) \{\s*nextAudioObjectId = Math\.max\(nextAudioObjectId, audio\.nextObjectId\(\)\);\s*audio\.closeWithoutEndingCall\(\);\s*\}/);
   assert.match(androidMedia, /void closeWithoutEndingCall\(\) \{\s*if \(!closed\.compareAndSet\(false, true\)\) return;\s*media\.close\(\);/);
   assert.match(androidController, /private void rebuildTransportForReconnect\(SereinCallReconnectWindow window\)/);
-  assert.match(androidController, /replacement = SereinCallNativeTransport\.connect\(context, api, engine\.localDeviceId\(\)\)/);
+  assert.match(androidController, /replacement = SereinCallConnectionAwait\.await\(\s*SereinCallNativeTransport\.connect\(context, api, engine\.localDeviceId\(\)\), 30, TimeUnit\.SECONDS\)/);
   assert.match(androidController, /if \(!window\.transportReady\(outboundAudioHandle, inboundAudioHandle\)\)/);
   assert.match(androidController, /private void startReconnectAudio\(\)/);
   assert.match(androidController, /new SereinAndroidCallMediaController\(context, requireTransport\(\),\s*outboundAudioHandle, inboundAudioHandle, activeCallId,/);

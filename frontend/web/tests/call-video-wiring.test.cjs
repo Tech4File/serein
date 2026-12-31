@@ -108,7 +108,7 @@ test('the stage keeps its video canvases when its tile grid re-renders', () => {
   const app = source('app.js');
   assert.match(functionBody(app, 'renderCallVideoStage'), /root:\s*\$\('callVideoStageTiles'\)\s*\|\|\s*mount/);
   // A live camera keeps the stage visible even when the last state render only knew audio.
-  assert.match(functionBody(app, 'renderCallVideoStage'), /!!activeCallState\s*&&\s*\(callStageParticipants\(\)\.length\s*>\s*2\s*\|\|\s*!!callVideoMediaChannel\)/);
+  assert.match(functionBody(app, 'renderCallVideoStage'), /!!activeCallState\s*&&\s*\(callStageParticipants\(\)\.length\s*>\s*2\s*\|\|\s*!!callVideoMediaChannel\s*\|\|\s*!!callRoomMedia\?\.videoProfile\)/);
 });
 
 test('the self-test can run on a device with no camera and labels those frames', () => {

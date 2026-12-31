@@ -29,6 +29,7 @@ use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, KeyInit,
 };
+use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use p256::ecdsa::{
     signature::{Signer, Verifier},
@@ -43,18 +44,22 @@ pub const ROOM_SENDER_KEY_BYTES: usize = 32;
 pub const ROOM_WRAP_NONCE_BYTES: usize = 12;
 /// Authentication tag on each wrapped layer.
 pub const ROOM_WRAP_TAG_BYTES: usize = 16;
-/// Envelope format version.
+/// Envelope format version for legacy suite 1 (dual AES-256-GCM).
 pub const ROOM_KEY_VERSION: u8 = 1;
+/// Envelope format version for suite 2 (AES-256-GCM + ChaCha20-Poly1305).
+pub const ROOM_KEY_V2_VERSION: u8 = 2;
 /// One wrapped layer: nonce, ciphertext, tag.
 pub const ROOM_SEALED_LAYER_BYTES: usize =
     ROOM_WRAP_NONCE_BYTES + ROOM_SENDER_KEY_BYTES + ROOM_WRAP_TAG_BYTES;
 /// Version, epoch, sender device, roster digest, then two wrapped layers.
-pub const ROOM_SEALED_KEYS_BYTES: usize =
-    1 + 8 + 16 + 32 + 2 * ROOM_SEALED_LAYER_BYTES;
+pub const ROOM_SEALED_KEYS_BYTES: usize = 1 + 8 + 16 + 32 + 2 * ROOM_SEALED_LAYER_BYTES;
 /// The approved design starts at eight joined accounts.
 pub const ROOM_MAX_DEVICES: usize = 8;
 /// Signature envelope around one encrypted group frame.
 pub const ROOM_FRAME_VERSION: u8 = 1;
+/// Reserved group-frame version for suite v2 (AES-256-GCM + ChaCha20-Poly1305).
+/// Rejected with [`RoomKeyError::UnsupportedSuite`]; never reinterpreted as v1.
+pub const ROOM_FRAME_SUITE_V2_VERSION: u8 = 2;
 /// Maximum DER P-256 signature accepted on a group frame.
 pub const ROOM_SIGNATURE_MAX_BYTES: usize = 72;
 /// Minimum DER P-256 signature accepted on a group frame.
@@ -72,8 +77,21 @@ pub const ROOM_FRAME_SIGNING_BYTES: usize = FRAME_DOMAIN.len() + 120;
 
 const SEAL_DOMAIN: &[u8] = b"Serein/call-room/v1/seal\0";
 const AAD_DOMAIN: &[u8] = b"Serein/call-room/v1/aad\0";
+const V2_SEAL_DOMAIN: &[u8] = b"Serein/call-room/v2/seal\0";
+const V2_AAD_DOMAIN: &[u8] = b"Serein/call-room/v2/aad\0";
 const ROSTER_DOMAIN: &[u8] = b"Serein/call-room/v1/roster\0";
 const FRAME_DOMAIN: &[u8] = b"Serein/call-room/v1/frame\0";
+
+fn room_key_version_for_suite(suite_id: u16) -> Result<u8, RoomKeyError> {
+    crate::call_suite::require_implemented(suite_id).map_err(|_| RoomKeyError::UnsupportedSuite)?;
+    Ok(
+        if suite_id == crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 {
+            ROOM_KEY_V2_VERSION
+        } else {
+            ROOM_KEY_VERSION
+        },
+    )
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RoomKeyError {
@@ -93,6 +111,8 @@ pub enum RoomKeyError {
     InvalidFrame,
     /// The signature did not verify against the claimed sender identity.
     InvalidSignature,
+    /// Frame or envelope version belongs to an unimplemented call cipher suite.
+    UnsupportedSuite,
 }
 
 impl core::fmt::Display for RoomKeyError {
@@ -110,6 +130,9 @@ impl core::fmt::Display for RoomKeyError {
             Self::InvalidRoster => f.write_str("invalid call-room roster"),
             Self::InvalidFrame => f.write_str("invalid signed call-room frame"),
             Self::InvalidSignature => f.write_str("call-room frame signature did not verify"),
+            Self::UnsupportedSuite => {
+                f.write_str("unsupported or unimplemented call-room cipher suite")
+            }
         }
     }
 }
@@ -140,14 +163,24 @@ impl RoomSenderKeys {
         if layer1[..] == layer2[..] {
             return Err(RoomKeyError::LayersNotIndependent);
         }
-        Ok(Self { layer1, layer2, sender_claims: std::sync::Mutex::new(0) })
+        Ok(Self {
+            layer1,
+            layer2,
+            sender_claims: std::sync::Mutex::new(0),
+        })
     }
 
     pub(crate) fn claim_sender_track(&self, kind: u8, profile: u16) -> bool {
-        if !matches!(kind, 1 | 2) || !matches!(profile, 1 | 2) { return false; }
+        if !matches!(kind, 1 | 2) || !matches!(profile, 1 | 2) {
+            return false;
+        }
         let bit = 1u8 << ((kind - 1) * 2 + profile as u8 - 1);
-        let Ok(mut claims) = self.sender_claims.lock() else { return false; };
-        if *claims & bit != 0 { return false; }
+        let Ok(mut claims) = self.sender_claims.lock() else {
+            return false;
+        };
+        if *claims & bit != 0 {
+            return false;
+        }
         *claims |= bit;
         true
     }
@@ -175,10 +208,7 @@ pub struct RoomRosterEntry {
 }
 
 impl RoomRosterEntry {
-    pub fn new(
-        device_id: [u8; 16],
-        signing_fingerprint: [u8; 32],
-    ) -> Result<Self, RoomKeyError> {
+    pub fn new(device_id: [u8; 16], signing_fingerprint: [u8; 32]) -> Result<Self, RoomKeyError> {
         if is_zero(&device_id[..]) || is_zero(&signing_fingerprint[..]) {
             return Err(RoomKeyError::InvalidInput);
         }
@@ -196,7 +226,9 @@ impl RoomRosterEntry {
 /// device twice.
 pub fn room_roster_digest(entries: &[RoomRosterEntry]) -> Result<[u8; 32], RoomKeyError> {
     if !(2..=ROOM_MAX_DEVICES).contains(&entries.len())
-        || entries.iter().any(|entry| is_zero(&entry.device_id) || is_zero(&entry.signing_fingerprint))
+        || entries
+            .iter()
+            .any(|entry| is_zero(&entry.device_id) || is_zero(&entry.signing_fingerprint))
     {
         return Err(RoomKeyError::InvalidRoster);
     }
@@ -227,8 +259,29 @@ fn layer_aad(
     sender_device: &[u8; 16],
     recipient_device: &[u8; 16],
 ) -> [u8; 32] {
+    layer_aad_for_domain(
+        AAD_DOMAIN,
+        layer,
+        call_id,
+        epoch,
+        roster_digest,
+        sender_device,
+        recipient_device,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layer_aad_for_domain(
+    domain: &[u8],
+    layer: u8,
+    call_id: &[u8; 16],
+    epoch: u64,
+    roster_digest: &[u8; 32],
+    sender_device: &[u8; 16],
+    recipient_device: &[u8; 16],
+) -> [u8; 32] {
     let mut digest = Sha256::new();
-    digest.update(AAD_DOMAIN);
+    digest.update(domain);
     digest.update([layer]);
     digest.update(call_id);
     digest.update(epoch.to_be_bytes());
@@ -238,15 +291,16 @@ fn layer_aad(
     digest.finalize().into()
 }
 
-fn wrapping_key(
+fn wrapping_key_for_domain(
+    domain: &[u8],
     wrapping_secret: &[u8; 32],
     aad: &[u8; 32],
     layer: u8,
 ) -> Result<Zeroizing<[u8; 32]>, RoomKeyError> {
     let hkdf = Hkdf::<Sha256>::new(Some(aad), wrapping_secret);
     let mut key = Zeroizing::new([0_u8; 32]);
-    let mut info = Vec::with_capacity(SEAL_DOMAIN.len() + 1);
-    info.extend_from_slice(SEAL_DOMAIN);
+    let mut info = Vec::with_capacity(domain.len() + 1);
+    info.extend_from_slice(domain);
     info.push(layer);
     hkdf.expand(&info, &mut *key)
         .map_err(|_| RoomKeyError::InvalidInput)?;
@@ -291,7 +345,52 @@ pub(crate) fn seal_sender_keys(
     nonce1: [u8; ROOM_WRAP_NONCE_BYTES],
     nonce2: [u8; ROOM_WRAP_NONCE_BYTES],
 ) -> Result<Vec<u8>, RoomKeyError> {
-    validate_context(call_id, epoch, roster_digest, sender_device, recipient_device)?;
+    seal_sender_keys_for_suite(
+        crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL,
+        keys,
+        call_id,
+        epoch,
+        roster_digest,
+        sender_device,
+        recipient_device,
+        wrapping_layer1,
+        wrapping_layer2,
+        nonce1,
+        nonce2,
+    )
+}
+
+/// Suite-aware sender-key envelope seal.
+/// Suite `1` wraps both layers with `AES-256-GCM` (`version = 1`).
+/// Suite `2` wraps Layer 1 with `AES-256-GCM` and Layer 2 with `ChaCha20-Poly1305` (`version = 2`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seal_sender_keys_for_suite(
+    suite_id: u16,
+    keys: &RoomSenderKeys,
+    call_id: &[u8; 16],
+    epoch: u64,
+    roster_digest: &[u8; 32],
+    sender_device: &[u8; 16],
+    recipient_device: &[u8; 16],
+    wrapping_layer1: &[u8; 32],
+    wrapping_layer2: &[u8; 32],
+    nonce1: [u8; ROOM_WRAP_NONCE_BYTES],
+    nonce2: [u8; ROOM_WRAP_NONCE_BYTES],
+) -> Result<Vec<u8>, RoomKeyError> {
+    let version = room_key_version_for_suite(suite_id)?;
+    let (aad_domain, seal_domain) =
+        if suite_id == crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 {
+            (V2_AAD_DOMAIN, V2_SEAL_DOMAIN)
+        } else {
+            (AAD_DOMAIN, SEAL_DOMAIN)
+        };
+    validate_context(
+        call_id,
+        epoch,
+        roster_digest,
+        sender_device,
+        recipient_device,
+    )?;
     if is_zero(wrapping_layer1) || is_zero(wrapping_layer2) {
         return Err(RoomKeyError::InvalidInput);
     }
@@ -303,7 +402,7 @@ pub(crate) fn seal_sender_keys(
     }
 
     let mut envelope = Vec::with_capacity(ROOM_SEALED_KEYS_BYTES);
-    envelope.push(ROOM_KEY_VERSION);
+    envelope.push(version);
     envelope.extend_from_slice(&epoch.to_be_bytes());
     envelope.extend_from_slice(sender_device);
     envelope.extend_from_slice(roster_digest);
@@ -313,7 +412,8 @@ pub(crate) fn seal_sender_keys(
         (2_u8, wrapping_layer2, &nonce2, keys.layer2()),
     ];
     for (layer, wrapping, nonce, secret) in layers {
-        let aad = layer_aad(
+        let aad = layer_aad_for_domain(
+            aad_domain,
             layer,
             call_id,
             epoch,
@@ -321,17 +421,32 @@ pub(crate) fn seal_sender_keys(
             sender_device,
             recipient_device,
         );
-        let key = wrapping_key(wrapping, &aad, layer)?;
-        let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| RoomKeyError::InvalidInput)?;
-        let ciphertext = cipher
-            .encrypt(
-                nonce.into(),
-                Payload {
-                    msg: secret,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| RoomKeyError::InvalidInput)?;
+        let key = wrapping_key_for_domain(seal_domain, wrapping, &aad, layer)?;
+        let ciphertext = if layer == 2
+            && suite_id == crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305
+        {
+            ChaCha20Poly1305::new_from_slice(&key[..])
+                .map_err(|_| RoomKeyError::InvalidInput)?
+                .encrypt(
+                    nonce.into(),
+                    Payload {
+                        msg: secret,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| RoomKeyError::InvalidInput)?
+        } else {
+            Aes256Gcm::new_from_slice(&key[..])
+                .map_err(|_| RoomKeyError::InvalidInput)?
+                .encrypt(
+                    nonce.into(),
+                    Payload {
+                        msg: secret,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| RoomKeyError::InvalidInput)?
+        };
         if ciphertext.len() != ROOM_SENDER_KEY_BYTES + ROOM_WRAP_TAG_BYTES {
             return Err(RoomKeyError::InvalidInput);
         }
@@ -356,15 +471,62 @@ pub(crate) fn open_sender_keys(
     wrapping_layer1: &[u8; 32],
     wrapping_layer2: &[u8; 32],
 ) -> Result<RoomSenderKeys, RoomKeyError> {
-    validate_context(call_id, epoch, roster_digest, sender_device, recipient_device)?;
+    open_sender_keys_for_suite(
+        crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL,
+        envelope,
+        call_id,
+        epoch,
+        roster_digest,
+        sender_device,
+        recipient_device,
+        wrapping_layer1,
+        wrapping_layer2,
+    )
+}
+
+/// Suite-aware sender-key envelope open. Enforces exact version match so a v1
+/// envelope can never be reinterpreted under suite `2` or vice versa.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_sender_keys_for_suite(
+    suite_id: u16,
+    envelope: &[u8],
+    call_id: &[u8; 16],
+    epoch: u64,
+    roster_digest: &[u8; 32],
+    sender_device: &[u8; 16],
+    recipient_device: &[u8; 16],
+    wrapping_layer1: &[u8; 32],
+    wrapping_layer2: &[u8; 32],
+) -> Result<RoomSenderKeys, RoomKeyError> {
+    let expected_version = room_key_version_for_suite(suite_id)?;
+    let (aad_domain, seal_domain) =
+        if suite_id == crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 {
+            (V2_AAD_DOMAIN, V2_SEAL_DOMAIN)
+        } else {
+            (AAD_DOMAIN, SEAL_DOMAIN)
+        };
+    validate_context(
+        call_id,
+        epoch,
+        roster_digest,
+        sender_device,
+        recipient_device,
+    )?;
     if is_zero(wrapping_layer1) || is_zero(wrapping_layer2) {
         return Err(RoomKeyError::InvalidInput);
     }
     if wrapping_layer1 == wrapping_layer2 {
         return Err(RoomKeyError::UnsafeWrappingMaterial);
     }
-    if envelope.len() != ROOM_SEALED_KEYS_BYTES || envelope[0] != ROOM_KEY_VERSION {
+    if envelope.len() != ROOM_SEALED_KEYS_BYTES {
         return Err(RoomKeyError::MalformedEnvelope);
+    }
+    if envelope[0] != expected_version {
+        return if envelope[0] == ROOM_KEY_VERSION || envelope[0] == ROOM_KEY_V2_VERSION {
+            Err(RoomKeyError::UnsupportedSuite)
+        } else {
+            Err(RoomKeyError::MalformedEnvelope)
+        };
     }
     let sealed_epoch = u64::from_be_bytes(
         envelope[1..9]
@@ -377,10 +539,7 @@ pub(crate) fn open_sender_keys(
     let sealed_roster: [u8; 32] = envelope[25..57]
         .try_into()
         .map_err(|_| RoomKeyError::MalformedEnvelope)?;
-    if sealed_epoch != epoch
-        || &sealed_sender != sender_device
-        || &sealed_roster != roster_digest
-    {
+    if sealed_epoch != epoch || &sealed_sender != sender_device || &sealed_roster != roster_digest {
         return Err(RoomKeyError::MalformedEnvelope);
     }
 
@@ -397,13 +556,14 @@ pub(crate) fn open_sender_keys(
     let wrappings = [wrapping_layer1, wrapping_layer2];
     for index in 0..2_usize {
         let offset = 57 + index * ROOM_SEALED_LAYER_BYTES;
-        let nonce: [u8; ROOM_WRAP_NONCE_BYTES] = envelope
-            [offset..offset + ROOM_WRAP_NONCE_BYTES]
+        let nonce: [u8; ROOM_WRAP_NONCE_BYTES] = envelope[offset..offset + ROOM_WRAP_NONCE_BYTES]
             .try_into()
             .map_err(|_| RoomKeyError::MalformedEnvelope)?;
-        let ciphertext = &envelope[offset + ROOM_WRAP_NONCE_BYTES..offset + ROOM_SEALED_LAYER_BYTES];
+        let ciphertext =
+            &envelope[offset + ROOM_WRAP_NONCE_BYTES..offset + ROOM_SEALED_LAYER_BYTES];
         let layer = (index + 1) as u8;
-        let aad = layer_aad(
+        let aad = layer_aad_for_domain(
+            aad_domain,
             layer,
             call_id,
             epoch,
@@ -411,17 +571,34 @@ pub(crate) fn open_sender_keys(
             sender_device,
             recipient_device,
         );
-        let key = wrapping_key(wrappings[index], &aad, layer)?;
-        let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| RoomKeyError::OpenFailed)?;
-        let plaintext = Zeroizing::new(cipher
-            .decrypt(
-                (&nonce).into(),
-                Payload {
-                    msg: ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| RoomKeyError::OpenFailed)?);
+        let key = wrapping_key_for_domain(seal_domain, wrappings[index], &aad, layer)?;
+        let plaintext = Zeroizing::new(
+            if layer == 2
+                && suite_id == crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305
+            {
+                ChaCha20Poly1305::new_from_slice(&key[..])
+                    .map_err(|_| RoomKeyError::OpenFailed)?
+                    .decrypt(
+                        (&nonce).into(),
+                        Payload {
+                            msg: ciphertext,
+                            aad: &aad,
+                        },
+                    )
+                    .map_err(|_| RoomKeyError::OpenFailed)?
+            } else {
+                Aes256Gcm::new_from_slice(&key[..])
+                    .map_err(|_| RoomKeyError::OpenFailed)?
+                    .decrypt(
+                        (&nonce).into(),
+                        Payload {
+                            msg: ciphertext,
+                            aad: &aad,
+                        },
+                    )
+                    .map_err(|_| RoomKeyError::OpenFailed)?
+            },
+        );
         if plaintext.len() != ROOM_SENDER_KEY_BYTES {
             return Err(RoomKeyError::OpenFailed);
         }
@@ -696,32 +873,62 @@ mod tests {
         let roster_digest = roster(0x51);
         assert!(matches!(
             seal_sender_keys(
-                &sender_keys, &CALL, 1, &roster_digest, &SENDER, &ALICE,
-                &[0x71; 32], &[0x71; 32],
-                [0x81; 12], [0x82; 12],
+                &sender_keys,
+                &CALL,
+                1,
+                &roster_digest,
+                &SENDER,
+                &ALICE,
+                &[0x71; 32],
+                &[0x71; 32],
+                [0x81; 12],
+                [0x82; 12],
             ),
             Err(RoomKeyError::UnsafeWrappingMaterial)
         ));
         assert!(matches!(
             seal_sender_keys(
-                &sender_keys, &CALL, 1, &roster_digest, &SENDER, &ALICE,
-                &[0x71; 32], &[0x72; 32],
-                [0x81; 12], [0x81; 12],
+                &sender_keys,
+                &CALL,
+                1,
+                &roster_digest,
+                &SENDER,
+                &ALICE,
+                &[0x71; 32],
+                &[0x72; 32],
+                [0x81; 12],
+                [0x81; 12],
             ),
             Err(RoomKeyError::UnsafeWrappingMaterial)
         ));
         assert!(matches!(
             seal_sender_keys(
-                &sender_keys, &CALL, 0, &roster_digest, &SENDER, &ALICE,
-                &[0x71; 32], &[0x72; 32], [0x81; 12], [0x82; 12],
+                &sender_keys,
+                &CALL,
+                0,
+                &roster_digest,
+                &SENDER,
+                &ALICE,
+                &[0x71; 32],
+                &[0x72; 32],
+                [0x81; 12],
+                [0x82; 12],
             ),
             Err(RoomKeyError::InvalidInput)
         ));
         // A device cannot seal its own sender keys to itself.
         assert!(matches!(
             seal_sender_keys(
-                &sender_keys, &CALL, 1, &roster_digest, &SENDER, &SENDER,
-                &[0x71; 32], &[0x72; 32], [0x81; 12], [0x82; 12],
+                &sender_keys,
+                &CALL,
+                1,
+                &roster_digest,
+                &SENDER,
+                &SENDER,
+                &[0x71; 32],
+                &[0x72; 32],
+                [0x81; 12],
+                [0x82; 12],
             ),
             Err(RoomKeyError::InvalidInput)
         ));
@@ -750,9 +957,15 @@ mod tests {
             room_roster_digest(&[a, b]).unwrap(),
             room_roster_digest(&[b, a]).unwrap()
         );
-        assert!(matches!(room_roster_digest(&[]), Err(RoomKeyError::InvalidRoster)));
+        assert!(matches!(
+            room_roster_digest(&[]),
+            Err(RoomKeyError::InvalidRoster)
+        ));
         let duplicate_id = RoomRosterEntry::new(ALICE, [0x63; 32]).unwrap();
-        assert_eq!(room_roster_digest(&[a, duplicate_id]), Err(RoomKeyError::InvalidRoster));
+        assert_eq!(
+            room_roster_digest(&[a, duplicate_id]),
+            Err(RoomKeyError::InvalidRoster)
+        );
         assert!(matches!(
             room_roster_digest(&[a, a]),
             Err(RoomKeyError::InvalidRoster)
@@ -771,8 +984,10 @@ mod tests {
     }
 
     fn public_sec1(key: &SigningKey) -> Vec<u8> {
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
-        key.verifying_key().to_encoded_point(false).as_bytes().to_vec()
+        key.verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec()
     }
 
     #[test]
@@ -780,13 +995,19 @@ mod tests {
         let sender = signing_key(0x71);
         let roster_digest = roster(0x51);
         let frame = vec![0xAA; 512];
-        let signed = sign_group_frame(
-            &sender, &CALL, 7, &roster_digest, &SENDER, 1, 1, 42, &frame,
-        )
-        .unwrap();
+        let signed =
+            sign_group_frame(&sender, &CALL, 7, &roster_digest, &SENDER, 1, 1, 42, &frame).unwrap();
         let public = public_sec1(&sender);
         let recovered = verify_group_frame(
-            &public, &signed, &CALL, 7, &roster_digest, &SENDER, 1, 1, 42,
+            &public,
+            &signed,
+            &CALL,
+            7,
+            &roster_digest,
+            &SENDER,
+            1,
+            1,
+            42,
         )
         .unwrap();
         assert_eq!(recovered, &frame[..]);
@@ -804,11 +1025,24 @@ mod tests {
         let public = public_sec1(&sender);
         let roster_digest = roster(0x51);
         let signed = sign_group_frame(
-            &sender, &CALL, 8, &roster_digest, &SENDER, 2, 2, 9, &[0x55; 900],
+            &sender,
+            &CALL,
+            8,
+            &roster_digest,
+            &SENDER,
+            2,
+            2,
+            9,
+            &[0x55; 900],
         )
         .unwrap();
-        let verify = |call: [u8; 16], epoch: u64, roster: [u8; 32], sender_id: [u8; 16],
-                      kind: u8, profile: u16, sequence: u64| {
+        let verify = |call: [u8; 16],
+                      epoch: u64,
+                      roster: [u8; 32],
+                      sender_id: [u8; 16],
+                      kind: u8,
+                      profile: u16,
+                      sequence: u64| {
             verify_group_frame(
                 &public, &signed, &call, epoch, &roster, &sender_id, kind, profile, sequence,
             )
@@ -830,7 +1064,15 @@ mod tests {
         let public = public_sec1(&sender);
         let roster_digest = roster(0x51);
         let signed = sign_group_frame(
-            &sender, &CALL, 1, &roster_digest, &SENDER, 1, 1, 1, &[0x11; 32],
+            &sender,
+            &CALL,
+            1,
+            &roster_digest,
+            &SENDER,
+            1,
+            1,
+            1,
+            &[0x11; 32],
         )
         .unwrap();
         let verify = |value: &[u8]| {
@@ -857,7 +1099,13 @@ mod tests {
         // Oversized frames and empty frames are rejected before signing.
         assert!(matches!(
             group_frame_signing_bytes(
-                &CALL, 1, &roster_digest, &SENDER, 1, 1, 1,
+                &CALL,
+                1,
+                &roster_digest,
+                &SENDER,
+                1,
+                1,
+                1,
                 &vec![0_u8; ROOM_MAX_SIGNED_BYTES + 1],
             ),
             Err(RoomKeyError::InvalidFrame)
@@ -867,7 +1115,17 @@ mod tests {
             Err(RoomKeyError::InvalidFrame)
         ));
         assert!(matches!(
-            verify_group_frame(b"not-a-key", &signed, &CALL, 1, &roster_digest, &SENDER, 1, 1, 1),
+            verify_group_frame(
+                b"not-a-key",
+                &signed,
+                &CALL,
+                1,
+                &roster_digest,
+                &SENDER,
+                1,
+                1,
+                1
+            ),
             Err(RoomKeyError::InvalidInput)
         ));
     }

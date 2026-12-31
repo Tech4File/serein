@@ -21,8 +21,9 @@ jobs:
         with:
           python-version: '3.12'
       - uses: ./.github/actions/sync-version
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.94.0
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
       - name: Cross-check app versions before building
         run: python3 scripts/check_versions.py

@@ -34,13 +34,19 @@ final class SereinCallRoomSession implements AutoCloseable {
         final UUID userId;
         final UUID deviceId;
         final int platform;
+        final int videoCapabilities; // -1 = unspecified; bit 1 = VP8, bit 2 = H.264 AVCC
         final byte[] signingPublicSec1;
         final byte[] signingFingerprint;
 
         Member(UUID userId, UUID deviceId, int platform, byte[] sec1, byte[] fp) {
+            this(userId, deviceId, platform, -1, sec1, fp);
+        }
+
+        Member(UUID userId, UUID deviceId, int platform, int videoCapabilities, byte[] sec1, byte[] fp) {
             this.userId = userId;
             this.deviceId = deviceId;
             this.platform = platform;
+            this.videoCapabilities = videoCapabilities;
             this.signingPublicSec1 = sec1.clone();
             this.signingFingerprint = fp.clone();
         }
@@ -123,6 +129,7 @@ final class SereinCallRoomSession implements AutoCloseable {
     private final Callbacks callbacks;
 
     private SereinCoreNative.CallRoomRuntime runtime;
+    private final int cipherSuite = SereinCoreNative.CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305;
     private long activeEpoch;
     private byte[] activeCommitment;
     private List<Member> activeRoster = Collections.emptyList();
@@ -178,8 +185,16 @@ final class SereinCallRoomSession implements AutoCloseable {
 
     static int chooseVideoProfile(List<Member> roster, int mediaMode) {
         if (mediaMode != 2) return 0;
-        for (Member m : roster) if (m.platform != 2 && m.platform != 3) return 0;
-        return SereinCoreNative.VIDEO_PROFILE_H264_AVCC;
+        boolean allHaveCaps = true;
+        boolean allHaveH264 = true;
+        boolean allNative = true;
+        for (Member m : roster) {
+            if (m.videoCapabilities < 0) allHaveCaps = false;
+            else if ((m.videoCapabilities & 2) == 0) allHaveH264 = false;
+            if (m.platform != 2 && m.platform != 3) allNative = false;
+        }
+        if (allHaveCaps && allHaveH264) return SereinCoreNative.VIDEO_PROFILE_H264_AVCC;
+        return allNative ? SereinCoreNative.VIDEO_PROFILE_H264_AVCC : 0;
     }
 
     synchronized boolean proposeCandidate(long currentEpoch, List<Member> joinedBefore,
@@ -409,7 +424,7 @@ final class SereinCallRoomSession implements AutoCloseable {
     private void stageLocal(byte[] candidateBody, long predEpoch, byte[] predCommit, long targetEpoch,
                             List<Member> roster, List<Member> joinedBefore, int audioProfile, int videoProfile) {
         if (runtime == null) {
-            runtime = SereinCoreNative.createCallRoom(callIdBytes, localDeviceBytes, predEpoch, predCommit);
+            runtime = SereinCoreNative.createCallRoomWithSuite(callIdBytes, localDeviceBytes, predEpoch, predCommit, cipherSuite);
         }
         byte[] l1 = new byte[32], l2 = new byte[32];
         try {
@@ -437,7 +452,7 @@ final class SereinCallRoomSession implements AutoCloseable {
             SereinCallHandshakeCoordinator pair = new SereinCallHandshakeCoordinator(
                     callId, localDeviceId, m.deviceId,
                     current.targetEpoch, current.predecessorEpoch, current.commitment,
-                    1, packedProfile, initiator, relayNonce,
+                    1, packedProfile, cipherSuite, initiator, relayNonce,
                     localSigningSec1, localSigningPair.getPrivate(), m.signingPublicSec1,
                     localPlatform, m.platform, 0);
             current.pairs.put(m.deviceId, pair);

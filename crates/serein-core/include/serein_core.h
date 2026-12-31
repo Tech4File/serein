@@ -256,6 +256,24 @@ void serein_core_call_control_replay_guard_free(CallControlReplayGuard *guard);
  * authenticated directory/pin policy, one-time call/nonce freshness, and
  * transporting setup messages. Not group calling or post-quantum security.
  */
+/* Versioned call cipher-suite registry and negotiation.
+ * Suite 2 (v2_aes256gcm_chacha20poly1305, preferred default) uses Layer 1
+ * AES-256-GCM + Layer 2 ChaCha20-Poly1305 with independent keys across Web
+ * (WASM), Android, and iOS (implemented = 1, distinct_algorithms = 1).
+ * Suite 1 (legacy_v1_dual_aes256gcm) uses two separate keys, both AES-256-GCM
+ * (implemented = 1, distinct_algorithms = 0), retained for explicit v1 compat. */
+#define SEREIN_CALL_SUITE_LEGACY_V1_AES256GCM_DUAL 1
+#define SEREIN_CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 2
+#define SEREIN_CALL_SUITE_BIT_LEGACY_V1 (1u << 0)
+#define SEREIN_CALL_SUITE_BIT_V2_AES_CHACHA (1u << 1)
+uint16_t serein_core_call_suite_supported_mask(void);
+uint16_t serein_core_call_suite_known_mask(void);
+uint8_t serein_core_call_suite_is_implemented(uint16_t suite_id);
+uint8_t serein_core_call_suite_distinct_algorithms(uint16_t suite_id);
+/* Returns positive suite ID, or -1 empty mask, -2 unknown bit, -3 unimplemented
+ * mutual suite, -4 no mutual suite. */
+int32_t serein_core_call_suite_negotiate(uint16_t local_mask, uint16_t peer_mask);
+
 typedef struct SereinCallMediaSession SereinCallMediaSession;
 typedef struct SereinCallHandshakeTranscript SereinCallHandshakeTranscript;
 typedef struct SereinCallEphemeralKeys SereinCallEphemeralKeys;
@@ -263,6 +281,13 @@ typedef struct SereinEstablishedCallHandshake SereinEstablishedCallHandshake;
 SereinCallHandshakeTranscript *serein_core_call_handshake_transcript_new(
     const uint8_t call_id[16], uint64_t membership_epoch, const uint8_t relay_nonce[32],
     uint16_t media_profile, const uint8_t initiator_device_id[16],
+    const uint8_t initiator_layer1_public[32], const uint8_t initiator_layer2_public[32],
+    const uint8_t initiator_signing_public_sec1[65], const uint8_t responder_device_id[16],
+    const uint8_t responder_layer1_public[32], const uint8_t responder_layer2_public[32],
+    const uint8_t responder_signing_public_sec1[65]);
+SereinCallHandshakeTranscript *serein_core_call_handshake_transcript_new_with_suite(
+    const uint8_t call_id[16], uint64_t membership_epoch, const uint8_t relay_nonce[32],
+    uint16_t media_profile, uint16_t cipher_suite, const uint8_t initiator_device_id[16],
     const uint8_t initiator_layer1_public[32], const uint8_t initiator_layer2_public[32],
     const uint8_t initiator_signing_public_sec1[65], const uint8_t responder_device_id[16],
     const uint8_t responder_layer1_public[32], const uint8_t responder_layer2_public[32],
@@ -275,6 +300,16 @@ SereinCallHandshakeTranscript *serein_core_call_handshake_transcript_for_room(
     const uint8_t initiator_signing_public_sec1[65], const uint8_t responder_device_id[16],
     const uint8_t responder_layer1_public[32], const uint8_t responder_layer2_public[32],
     const uint8_t responder_signing_public_sec1[65]);
+SereinCallHandshakeTranscript *serein_core_call_handshake_transcript_for_room_with_suite(
+    const uint8_t call_id[16], uint64_t membership_epoch, const uint8_t relay_nonce[32],
+    uint16_t media_profile, uint16_t cipher_suite, const uint8_t room_commitment[32],
+    const uint8_t initiator_device_id[16],
+    const uint8_t initiator_layer1_public[32], const uint8_t initiator_layer2_public[32],
+    const uint8_t initiator_signing_public_sec1[65], const uint8_t responder_device_id[16],
+    const uint8_t responder_layer1_public[32], const uint8_t responder_layer2_public[32],
+    const uint8_t responder_signing_public_sec1[65]);
+uint16_t serein_core_call_handshake_transcript_suite(const SereinCallHandshakeTranscript *handle);
+uint16_t serein_core_call_handshake_suite(const SereinEstablishedCallHandshake *handle);
 size_t serein_core_call_handshake_transcript_len(const SereinCallHandshakeTranscript *handle);
 intptr_t serein_core_call_handshake_transcript_copy(const SereinCallHandshakeTranscript *handle,
     uint8_t *output, size_t capacity);
@@ -306,6 +341,7 @@ void serein_core_call_handshake_free(SereinEstablishedCallHandshake *handle);
  * handshake API above; raw media secrets never cross this ABI. Returned plaintext
  * is caller-owned. */
 #define SEREIN_CALL_MEDIA_VERSION 1
+#define SEREIN_CALL_MEDIA_SUITE_V2_VERSION 2
 #define SEREIN_CALL_MEDIA_HEADER_LEN 69
 #define SEREIN_CALL_MEDIA_MAX_AUDIO_FRAME_BYTES (64u * 1024u)
 #define SEREIN_CALL_MEDIA_MAX_VIDEO_FRAME_BYTES (2u * 1024u * 1024u - SEREIN_CALL_MEDIA_HEADER_LEN - 32u)
@@ -320,10 +356,12 @@ intptr_t serein_core_call_media_encrypt(SereinCallMediaSession *handle,
 /* Decrypt checks call/track binding, both AEAD layers and a 64-frame replay
  * window; receive state commits only after both tags authenticate. Errors:
  * -1 invalid arguments, -2 invalid state, -3 malformed/bounds, -4 replay,
- * -5 call/track mismatch, -6 authentication, -7 output too small. */
+ * -5 call/track mismatch, -6 authentication, -7 output too small,
+ * -8 unsupported/unimplemented suite version. */
 intptr_t serein_core_call_media_decrypt(SereinCallMediaSession *handle,
     const uint8_t *wire_frame, size_t wire_frame_len,
     uint8_t *encoded_frame_out, size_t output_capacity);
+uint16_t serein_core_call_media_suite(const SereinCallMediaSession *handle);
 void serein_core_call_media_free(SereinCallMediaSession *handle);
 /* Reconnect ("rejoin") proof for this direction/track. Derives a 32-byte tag from
  * both endpoint media keys, bound to the full media context and to a fresh
@@ -409,6 +447,10 @@ void serein_core_call_packet_reassembler_free(SereinCallPacketReassembler *handl
 typedef struct SereinRoomMediaRuntime SereinRoomMediaRuntime;
 SereinRoomMediaRuntime *serein_core_call_room_new(const uint8_t call_id[16],
     const uint8_t local_device_id[16], uint64_t epoch, const uint8_t commitment[32]);
+SereinRoomMediaRuntime *serein_core_call_room_new_with_suite(const uint8_t call_id[16],
+    const uint8_t local_device_id[16], uint64_t epoch, const uint8_t commitment[32],
+    uint16_t cipher_suite);
+uint16_t serein_core_call_room_suite(const SereinRoomMediaRuntime *handle);
 int32_t serein_core_call_room_tip(const SereinRoomMediaRuntime *handle,
     uint64_t *epoch_out, uint8_t commitment_out[32]);
 /* pin_block: u8 count || count * (device_id[16] || signing_public_sec1[65]).

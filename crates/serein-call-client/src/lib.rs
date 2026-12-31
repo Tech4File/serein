@@ -31,7 +31,8 @@ const MAX_TIMEOUT_MS: u64 = 500;
 const MAX_TRACK_REQUESTS: usize = 32;
 const MAX_NATIVE_EVENTS: usize = 64;
 const MAX_NATIVE_EVENT_BATCH_BYTES: usize = 128 * 1024;
-const MAX_MEDIA_OBJECT_PAYLOAD_BYTES: usize = serein_core::call_room_packet::ROOM_MEDIA_OBJECT_MAX_BYTES;
+const MAX_MEDIA_OBJECT_PAYLOAD_BYTES: usize =
+    serein_core::call_room_packet::ROOM_MEDIA_OBJECT_MAX_BYTES;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct DirectTrackBinding {
@@ -291,7 +292,8 @@ fn verify_identity(config: &ClientConfigWire, token: &str) -> Result<String, &'s
     cert.verify_server_proof(&challenge, &signature)
         .map_err(|_| "invalid_server_identity_proof")?;
     if token.len() != 43
-        || !token.bytes()
+        || !token
+            .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return Err("invalid_session_ticket");
@@ -327,8 +329,10 @@ pub unsafe extern "C" fn serein_call_client_connect(
         let token = zeroize::Zeroizing::new(std::mem::take(&mut config.session_token));
         let host = verify_identity(&config, &token)?;
         let endpoint = serein_core::call_endpoint::CallEndpoint::new(
-            config.quic_host.as_deref().unwrap_or(&host), config.quic_port,
-        ).map_err(|_| "invalid_quic_relay_endpoint")?;
+            config.quic_host.as_deref().unwrap_or(&host),
+            config.quic_port,
+        )
+        .map_err(|_| "invalid_quic_relay_endpoint")?;
         let device_id = parse_uuid(&config.device_id)?;
         let mut dcid = decode_b64(&config.initial_destination_cid_b64, 8, 20)?;
         let mut scid = decode_b64(&config.local_cid_b64, 8, 20)?;
@@ -624,9 +628,18 @@ pub unsafe extern "C" fn serein_call_client_send_track_request(
     }
 }
 
-fn clear_published_tracks(bindings: &mut HashMap<u64, TrackBinding>, object_ids: &mut HashMap<u64, u64>, call_id: [u8; 16]) {
+fn clear_published_tracks(
+    bindings: &mut HashMap<u64, TrackBinding>,
+    object_ids: &mut HashMap<u64, u64>,
+    call_id: [u8; 16],
+) {
     bindings.retain(|alias, binding| {
-        if binding.call_id() == call_id { object_ids.remove(alias); false } else { true }
+        if binding.call_id() == call_id {
+            object_ids.remove(alias);
+            false
+        } else {
+            true
+        }
     });
 }
 
@@ -678,9 +691,10 @@ pub unsafe extern "C" fn serein_call_client_send_room_track_request(
             2 => CallMediaKind::Video,
             _ => return Err("invalid_room_media_kind"),
         };
-        let track = RoomCallTrack::new(call_id, membership_epoch, track_device, kind, codec_profile)
-            .and_then(RoomCallTrack::to_full_track_name)
-            .map_err(|_| "invalid_room_track")?;
+        let track =
+            RoomCallTrack::new(call_id, membership_epoch, track_device, kind, codec_profile)
+                .and_then(RoomCallTrack::to_full_track_name)
+                .map_err(|_| "invalid_room_track")?;
         let target_binding = TrackBinding::Room(RoomTrackBinding {
             call_id,
             membership_epoch,
@@ -704,7 +718,10 @@ pub unsafe extern "C" fn serein_call_client_send_room_track_request(
             2 if track_device != handle.local_device_id
                 && track_alias == 0
                 && handle.subscribed_aliases.len() < MAX_TRACK_REQUESTS
-                && !handle.subscribed_aliases.values().any(|b| *b == target_binding)
+                && !handle
+                    .subscribed_aliases
+                    .values()
+                    .any(|b| *b == target_binding)
                 && !handle
                     .pending_track_requests
                     .values()
@@ -783,7 +800,11 @@ pub unsafe extern "C" fn serein_call_client_clear_call_tracks(
     let handle = unsafe { &mut *handle };
     // Capture aliases before removal: their object-id state must be cleared too,
     // otherwise the next call's alias 1 starts at object 1 and is rejected.
-    clear_published_tracks(&mut handle.published_aliases, &mut handle.published_last_object_ids, call_id);
+    clear_published_tracks(
+        &mut handle.published_aliases,
+        &mut handle.published_last_object_ids,
+        call_id,
+    );
     let subscribed_aliases: Vec<u64> = handle
         .subscribed_aliases
         .iter()
@@ -912,10 +933,17 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                 // Aliases are local to the subscriber/relay. Attribute by the
                 // core-validated public track, not by the publisher's alias.
                 let subscription_alias = object.track_alias;
-                let Some(&binding) = client_handle.subscribed_aliases.get(&subscription_alias) else { continue };
+                let Some(&binding) = client_handle.subscribed_aliases.get(&subscription_alias)
+                else {
+                    continue;
+                };
                 let (media_kind, namespace, sender_device_id, codec_profile) = match binding {
                     TrackBinding::Direct(expected) => {
-                        let Ok((track, _)) = serein_core::call_packet::decode_media_object(&object.payload) else { continue };
+                        let Ok((track, _)) =
+                            serein_core::call_packet::decode_media_object(&object.payload)
+                        else {
+                            continue;
+                        };
                         if expected.call_id != track.call_id
                             || expected.membership_epoch != track.membership_epoch
                             || expected.sender_device != track.sender_device_id
@@ -926,7 +954,13 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                         (track.media_kind, "calls", None, None)
                     }
                     TrackBinding::Room(expected) => {
-                        let Ok((track, _)) = serein_core::call_room_packet::decode_room_media_object(&object.payload) else { continue };
+                        let Ok((track, _)) =
+                            serein_core::call_room_packet::decode_room_media_object(
+                                &object.payload,
+                            )
+                        else {
+                            continue;
+                        };
                         if expected.call_id != track.call_id
                             || expected.membership_epoch != track.membership_epoch
                             || expected.sender_device != track.sender_device_id
@@ -935,7 +969,12 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                         {
                             continue;
                         }
-                        (track.media_kind, "rooms", Some(uuid_string(track.sender_device_id)), Some(track.codec_profile))
+                        (
+                            track.media_kind,
+                            "rooms",
+                            Some(uuid_string(track.sender_device_id)),
+                            Some(track.codec_profile),
+                        )
                     }
                 };
                 let Some(object_id) = object.object_id else {
@@ -1000,12 +1039,17 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                 if let Some(pending) = client_handle.pending_track_requests.remove(&stream_id) {
                     let (namespace, sender_device_id, codec_profile) = match pending.binding {
                         TrackBinding::Direct(_) => ("calls", None, None),
-                        TrackBinding::Room(room) => ("rooms", Some(uuid_string(room.sender_device)), Some(room.codec_profile)),
+                        TrackBinding::Room(room) => (
+                            "rooms",
+                            Some(uuid_string(room.sender_device)),
+                            Some(room.codec_profile),
+                        ),
                     };
                     match response {
                         moqt::RequestResponse::Error(error) => {
                             let mut item = serde_json::json!({"kind":"request_error","namespace":namespace,"stream_id":stream_id,"operation":pending.operation,"membership_epoch":pending.binding.membership_epoch(),"media_kind":pending.binding.media_kind(),"error_code":error.error_code,"retry_interval":error.retry_interval,"reason":error.reason});
-                            if let (Some(sender), Some(profile)) = (sender_device_id, codec_profile) {
+                            if let (Some(sender), Some(profile)) = (sender_device_id, codec_profile)
+                            {
                                 item["sender_device_id"] = serde_json::json!(sender);
                                 item["codec_profile"] = serde_json::json!(profile);
                             }
@@ -1021,7 +1065,8 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                                 return ptr::null_mut();
                             }
                             let mut item = serde_json::json!({"kind":"publish_ok","namespace":namespace,"stream_id":stream_id,"track_alias":pending.requested_alias,"membership_epoch":pending.binding.membership_epoch(),"media_kind":pending.binding.media_kind()});
-                            if let (Some(sender), Some(profile)) = (sender_device_id, codec_profile) {
+                            if let (Some(sender), Some(profile)) = (sender_device_id, codec_profile)
+                            {
                                 item["sender_device_id"] = serde_json::json!(sender);
                                 item["codec_profile"] = serde_json::json!(profile);
                             }
@@ -1044,7 +1089,8 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
                                 .received_object_replay
                                 .insert(ok.track_alias, ObjectReplayWindow::default());
                             let mut item = serde_json::json!({"kind":"subscribe_ok","namespace":namespace,"stream_id":stream_id,"track_alias":ok.track_alias,"membership_epoch":pending.binding.membership_epoch(),"media_kind":pending.binding.media_kind()});
-                            if let (Some(sender), Some(profile)) = (sender_device_id, codec_profile) {
+                            if let (Some(sender), Some(profile)) = (sender_device_id, codec_profile)
+                            {
                                 item["sender_device_id"] = serde_json::json!(sender);
                                 item["codec_profile"] = serde_json::json!(profile);
                             }
@@ -1075,18 +1121,23 @@ pub unsafe extern "C" fn serein_call_client_poll_json(
         encoded.push(item);
     }
     set_error("");
-    CString::new(serde_json::json!({
-        "events": encoded,
-        "quic_moq_session_ready": true,
-        // The companion carries media but never decides readiness: it cannot prove
-        // the peer decoded a frame. It reports what it observed instead, and the
-        // client's shared-core readiness state machine plus the lifecycle decide.
-        "call_connected": false,
-        "media_ready": false,
-        "media_readiness_authority": "client_shared_core",
-        "published_objects": client_handle.published_objects,
-        "received_objects": client_handle.received_objects,
-    }).to_string()).map(CString::into_raw).unwrap_or(ptr::null_mut())
+    CString::new(
+        serde_json::json!({
+            "events": encoded,
+            "quic_moq_session_ready": true,
+            // The companion carries media but never decides readiness: it cannot prove
+            // the peer decoded a frame. It reports what it observed instead, and the
+            // client's shared-core readiness state machine plus the lifecycle decide.
+            "call_connected": false,
+            "media_ready": false,
+            "media_readiness_authority": "client_shared_core",
+            "published_objects": client_handle.published_objects,
+            "received_objects": client_handle.received_objects,
+        })
+        .to_string(),
+    )
+    .map(CString::into_raw)
+    .unwrap_or(ptr::null_mut())
 }
 
 /// # Safety
@@ -1149,8 +1200,15 @@ mod tests {
     use super::*;
     #[test]
     fn clearing_published_call_removes_only_its_alias_and_object_counter() {
-        let binding = |call_id| TrackBinding::Direct(DirectTrackBinding { call_id, membership_epoch: 1,
-            sender_device: [3; 16], recipient_device: [4; 16], media_kind: 1 });
+        let binding = |call_id| {
+            TrackBinding::Direct(DirectTrackBinding {
+                call_id,
+                membership_epoch: 1,
+                sender_device: [3; 16],
+                recipient_device: [4; 16],
+                media_kind: 1,
+            })
+        };
         let mut bindings = HashMap::from([(1, binding([1; 16])), (2, binding([2; 16]))]);
         let mut ids = HashMap::from([(1, 88), (2, 99)]);
         clear_published_tracks(&mut bindings, &mut ids, [1; 16]);
@@ -1249,7 +1307,12 @@ mod tests {
             let fragment = serein_core::call_packet::parse_fragment(packet).unwrap();
             let object_id = fragment.object_id().unwrap();
             assert_eq!(object_id, 77 + index as u64);
-            let track = serein_core::call_packet::MediaObjectTrack { media_kind: 1, call_id, membership_epoch: 9, sender_device_id: sender };
+            let track = serein_core::call_packet::MediaObjectTrack {
+                media_kind: 1,
+                call_id,
+                membership_epoch: 9,
+                sender_device_id: sender,
+            };
             let wire = serein_core::call_packet::encode_media_object(&track, packet).unwrap();
             assert!(!fragment_matches_binding(packet, object_id, 9, binding));
             assert!(fragment_matches_binding(&wire, object_id, 9, binding));
@@ -1260,7 +1323,10 @@ mod tests {
                 9,
                 TrackBinding::Direct(DirectTrackBinding {
                     recipient_device: [6; 16],
-                    ..match binding { TrackBinding::Direct(inner) => inner, _ => unreachable!() }
+                    ..match binding {
+                        TrackBinding::Direct(inner) => inner,
+                        _ => unreachable!(),
+                    }
                 })
             ));
             assert!(!fragment_matches_binding(&wire, object_id + 1, 9, binding));
@@ -1290,7 +1356,9 @@ mod tests {
         header[76..84].copy_from_slice(&1u64.to_be_bytes());
         header[84..88].copy_from_slice(&64u32.to_be_bytes());
         frame.extend_from_slice(&header);
-        frame.extend_from_slice(&[0xaau8; 64 + 2 * serein_core::call_room_media::ROOM_FRAME_TAG_BYTES]);
+        frame.extend_from_slice(
+            &[0xaau8; 64 + 2 * serein_core::call_room_media::ROOM_FRAME_TAG_BYTES],
+        );
         let packets = serein_core::call_room_packet::packetize_room_frame(&frame, 10).unwrap();
         let binding = TrackBinding::Room(RoomTrackBinding {
             call_id,
@@ -1308,7 +1376,8 @@ mod tests {
         };
         for (index, packet) in packets.iter().enumerate() {
             let object_id = 10 + index as u64;
-            let wire = serein_core::call_room_packet::encode_room_media_object(&track, packet).unwrap();
+            let wire =
+                serein_core::call_room_packet::encode_room_media_object(&track, packet).unwrap();
             assert!(wire.len() <= MAX_MEDIA_OBJECT_PAYLOAD_BYTES);
             assert!(fragment_matches_binding(&wire, object_id, 4, binding));
             assert!(!fragment_matches_binding(&wire, object_id, 3, binding));
@@ -1318,7 +1387,10 @@ mod tests {
                 4,
                 TrackBinding::Room(RoomTrackBinding {
                     codec_profile: 1,
-                    ..match binding { TrackBinding::Room(inner) => inner, _ => unreachable!() }
+                    ..match binding {
+                        TrackBinding::Room(inner) => inner,
+                        _ => unreachable!(),
+                    }
                 })
             ));
             assert!(!fragment_matches_binding(
@@ -1327,7 +1399,10 @@ mod tests {
                 4,
                 TrackBinding::Room(RoomTrackBinding {
                     sender_device: [0x33u8; 16],
-                    ..match binding { TrackBinding::Room(inner) => inner, _ => unreachable!() }
+                    ..match binding {
+                        TrackBinding::Room(inner) => inner,
+                        _ => unreachable!(),
+                    }
                 })
             ));
         }

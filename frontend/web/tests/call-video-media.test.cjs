@@ -7,6 +7,7 @@
 // the packet accounting are the shared core, loaded from the same bundle the browser
 // loads.
 const test = require('node:test');
+const fixture = require('./video-fixture.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -102,12 +103,7 @@ function makeSealer() {
      */
     async frameEncodedObjects(encrypted, nextObjectId, metadata) {
       frameMetadata.push(metadata);
-      // Two packets per frame, so reassembly is genuinely exercised.
-      const half = Math.ceil(encrypted.length / 2);
-      return [
-        { objectId: nextObjectId, payload: encrypted.slice(0, half) },
-        { objectId: nextObjectId + 1, payload: encrypted.slice(half) },
-      ];
+      return fixture.split(encrypted, nextObjectId);
     },
   };
 }
@@ -117,24 +113,7 @@ function makeOpener() {
 }
 
 /** Reassembler stand-in mirroring the shared one: null until the last fragment. */
-function makeReassembler() {
-  const pending = new Map();
-  return {
-    push({ objectId, payload }) {
-      const first = objectId % 2 === 0 ? objectId : objectId - 1;
-      const entry = pending.get(first) || [];
-      entry.push(Uint8Array.from(payload));
-      pending.set(first, entry);
-      if (entry.length < 2) return null;
-      pending.delete(first);
-      const merged = new Uint8Array(entry.reduce((sum, part) => sum + part.length, 0));
-      let offset = 0;
-      for (const part of entry) { merged.set(part, offset); offset += part.length; }
-      return merged;
-    },
-    close() { pending.clear(); },
-  };
-}
+function makeReassembler() { return fixture.reassembler(); }
 
 const CALL_ID = '123e4567-e89b-42d3-a456-426614174000';
 /// The publishing device, which the public track header must name.
@@ -146,16 +125,7 @@ const DEVICE_ID = '123e4567-e89b-42d3-a456-426614174001';
  * a channel that trusted the alias would drop this object.
  */
 function relayedObject(fragment, { mediaKind = 2, callId = CALL_ID, epoch = 7, alias = 9 } = {}) {
-  const hex = value => value.replace(/-/g, '').match(/../g).map(pair => parseInt(pair, 16));
-  const header = new Uint8Array(46);
-  header.set([0x53, 0x52, 0x4d, 0x4f, 1, mediaKind], 0);
-  header.set(hex(callId), 6);
-  new DataView(header.buffer).setBigUint64(22, BigInt(epoch), false);
-  header.set(hex('123e4567-e89b-42d3-a456-426614174002'), 30);
-  const object = new Uint8Array(header.length + fragment.length);
-  object.set(header, 0);
-  object.set(fragment, header.length);
-  return { object, alias };
+  return { object: fixture.object(fragment, { callId, sender: '123e4567-e89b-42d3-a456-426614174002', epoch, mediaKind }), alias };
 }
 
 const b64 = bytes => Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -213,11 +183,7 @@ function sealForWire(sealer, framed, { objectId = 2, timestamp = 0n, duration = 
   view.setUint32(8, duration, false);
   clear[12] = version;
   clear.set(framed, 13);
-  const encrypted = sealer.encryptEncodedFrame(clear), half = Math.ceil(encrypted.length / 2);
-  return [
-    { objectId, payload: encrypted.slice(0, half) },
-    { objectId: objectId + 1, payload: encrypted.slice(half) },
-  ];
+  return fixture.split(sealer.encryptEncodedFrame(clear), objectId);
 }
 
 function post(channel, packets, { alias = 9, groupId = 7, mediaKind = 2, callId = CALL_ID } = {}) {
@@ -430,4 +396,20 @@ test('a demand with no local encoder is refused, not silently counted as honoure
     assert.equal(channel.stats().demandsHonoured, 0);
     assert.equal(channel.stats().controlsRefused, 1);
   } finally { channel.close(); }
+});
+
+test('closing the video media channel cancels stalled track authorization', async () => {
+  const core = await loadCore(); const module = loadModule('call-video-media.js').SereinVideoMediaChannel;
+  let resolveRequest, requests = 0, reassemblerClosed = false;
+  const wait = new Promise(resolve => { resolveRequest = resolve; });
+  const channel = await module.createVideoMediaChannel({
+    core, transport: { requestTrack() { requests++; return wait; }, async sendMediaPacket() {} },
+    seal: makeSealer(), open: makeOpener(), reassembler: { push() {}, close() { reassemblerClosed = true; } },
+    membershipEpoch: 7, callId: CALL_ID, localDeviceId: DEVICE_ID,
+    peerDeviceId: '123e4567-e89b-42d3-a456-426614174002', sendControl: async () => {},
+  });
+  const starting = channel.prepare(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 2); const rejected = assert.rejects(starting, /closed/);
+  channel.close(); await rejected; assert.equal(reassemblerClosed, true);
+  resolveRequest({ request_stream_id: 4 }); await new Promise(resolve => setImmediate(resolve));
 });

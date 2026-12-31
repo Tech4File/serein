@@ -43,6 +43,8 @@
     fcm_key_missing: ['FCM key not set', 'bad'],
     fcm_key_not_rsa: ['FCM key rejected · not an RSA key', 'bad'],
     partial_client_specific_unverified: ['Audio only · unverified', 'warn'],
+    legacy_v1_dual_aes256gcm: ['Suite 1 · legacy dual AES-256-GCM', 'warn'],
+    v2_aes256gcm_chacha20poly1305: ['Suite 2 · AES-256-GCM + ChaCha20-Poly1305 (source · unverified)', 'warn'],
     not_verified: ['Not verified', 'unknown'],
     none_by_design: ['None by design', 'good'],
     disabled_fail_closed: ['Disabled · fails closed', 'warn'],
@@ -96,6 +98,11 @@
       video_pipeline: 'capture_encode_seal_transport_gate_decode_render_wired_unverified_hardware',
       video_stage: 'one_to_one_and_group_layouts_wired_source_only_unverified_media',
       call_data_persistence: 'none_by_design',
+      call_media_suite_active: 'v2_aes256gcm_chacha20poly1305',
+      call_media_distinct_algorithms: true,
+      call_media_suite_v2_aes256gcm_chacha20poly1305: 'source_implemented_unverified_pending_cargo_lock_and_builds',
+      call_media_suite_negotiation: 'implemented_in_shared_core_unverified',
+      call_media_migration_policy: 'prefer_v2_aes256gcm_chacha20poly1305_legacy_v1_explicit_only_fail_closed_on_mismatch',
     },
   };
 
@@ -151,6 +158,7 @@
     setStatus('call-device-sessions', calls.device_session_coordination || 'unknown');
     setStatus('call-ringing', calls.push_ringing || 'unknown');
     setStatus('call-ring-delivery', calls.push_ring_delivery || 'unknown');
+    if (byId('call-suite')) setStatus('call-suite', calls.call_media_suite_active || 'unknown');
   }
 
   async function refresh() {

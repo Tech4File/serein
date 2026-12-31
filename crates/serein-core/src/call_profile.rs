@@ -56,12 +56,17 @@ pub const fn call_media_profiles_supported(packed: u16) -> bool {
     let audio = packed & 0xff;
     let video = packed >> 8;
     (audio == CALL_AUDIO_PROFILE_OPUS || audio == CALL_AUDIO_PROFILE_PCM16)
-        && (video == 0 || video == CALL_VIDEO_PROFILE_VP8_640X480_15
+        && (video == 0
+            || video == CALL_VIDEO_PROFILE_VP8_640X480_15
             || video == CALL_VIDEO_PROFILE_H264_BASELINE_AVCC_640X480_15)
 }
 
 pub const fn call_audio_profile_from_transcript(packed: u16) -> u16 {
-    if packed > 0xff { packed & 0xff } else { packed }
+    if packed > 0xff {
+        packed & 0xff
+    } else {
+        packed
+    }
 }
 
 pub const fn call_video_profile_from_transcript(packed: u16) -> u16 {
@@ -76,7 +81,8 @@ pub fn call_video_profile_for_pair(
     local_capabilities: u8,
     peer_capabilities: u8,
 ) -> u16 {
-    if local_platform == CALL_PLATFORM_WEB && peer_platform == CALL_PLATFORM_WEB
+    if local_platform == CALL_PLATFORM_WEB
+        && peer_platform == CALL_PLATFORM_WEB
         && local_capabilities & CALL_VIDEO_CAP_VP8 != 0
         && peer_capabilities & CALL_VIDEO_CAP_VP8 != 0
     {
@@ -125,23 +131,44 @@ pub extern "C" fn serein_core_call_media_profiles(
     local_video_capabilities: u8,
     peer_video_capabilities: u8,
 ) -> u16 {
-    let local = if local_platform > CALL_PLATFORM_IOS { CALL_PLATFORM_UNKNOWN } else { local_platform };
-    let peer = if peer_platform > CALL_PLATFORM_IOS { CALL_PLATFORM_UNKNOWN } else { peer_platform };
+    let local = if local_platform > CALL_PLATFORM_IOS {
+        CALL_PLATFORM_UNKNOWN
+    } else {
+        local_platform
+    };
+    let peer = if peer_platform > CALL_PLATFORM_IOS {
+        CALL_PLATFORM_UNKNOWN
+    } else {
+        peer_platform
+    };
     let audio = call_audio_profile_for_platforms(local, peer);
-    let video = call_video_profile_for_pair(local, peer, local_video_capabilities, peer_video_capabilities);
+    let video = call_video_profile_for_pair(
+        local,
+        peer,
+        local_video_capabilities,
+        peer_video_capabilities,
+    );
     pack_call_media_profiles(audio, video).unwrap_or(audio)
 }
 
 /// Audio profile from a canonical packed transcript profile; 0 when invalid.
 #[no_mangle]
 pub extern "C" fn serein_core_call_media_audio_profile(packed: u16) -> u16 {
-    if call_media_profiles_supported(packed) { call_audio_profile_from_transcript(packed) } else { 0 }
+    if call_media_profiles_supported(packed) {
+        call_audio_profile_from_transcript(packed)
+    } else {
+        0
+    }
 }
 
 /// Video profile from a canonical packed transcript profile; 0 for audio-only or invalid.
 #[no_mangle]
 pub extern "C" fn serein_core_call_media_video_profile(packed: u16) -> u16 {
-    if call_media_profiles_supported(packed) { call_video_profile_from_transcript(packed) } else { 0 }
+    if call_media_profiles_supported(packed) {
+        call_video_profile_from_transcript(packed)
+    } else {
+        0
+    }
 }
 
 /// Profile selection for the C ABI. Returns the profile (1 or 2) and never
@@ -149,8 +176,16 @@ pub extern "C" fn serein_core_call_media_video_profile(packed: u16) -> u16 {
 /// bytes are treated as "unknown".
 #[no_mangle]
 pub extern "C" fn serein_core_call_audio_profile(local_platform: u8, peer_platform: u8) -> i32 {
-    let local = if local_platform > CALL_PLATFORM_IOS { CALL_PLATFORM_UNKNOWN } else { local_platform };
-    let peer = if peer_platform > CALL_PLATFORM_IOS { CALL_PLATFORM_UNKNOWN } else { peer_platform };
+    let local = if local_platform > CALL_PLATFORM_IOS {
+        CALL_PLATFORM_UNKNOWN
+    } else {
+        local_platform
+    };
+    let peer = if peer_platform > CALL_PLATFORM_IOS {
+        CALL_PLATFORM_UNKNOWN
+    } else {
+        peer_platform
+    };
     call_audio_profile_for_platforms(local, peer) as i32
 }
 
@@ -171,7 +206,11 @@ mod tests {
     #[test]
     fn packed_media_profiles_are_canonical_and_round_trip() {
         for audio in [CALL_AUDIO_PROFILE_OPUS, CALL_AUDIO_PROFILE_PCM16] {
-            for video in [0, CALL_VIDEO_PROFILE_VP8_640X480_15, CALL_VIDEO_PROFILE_H264_BASELINE_AVCC_640X480_15] {
+            for video in [
+                0,
+                CALL_VIDEO_PROFILE_VP8_640X480_15,
+                CALL_VIDEO_PROFILE_H264_BASELINE_AVCC_640X480_15,
+            ] {
                 let packed = pack_call_media_profiles(audio, video).unwrap();
                 assert!(call_media_profiles_supported(packed));
                 assert_eq!(call_audio_profile_from_transcript(packed), audio);
@@ -187,28 +226,61 @@ mod tests {
     fn video_profile_selection_is_symmetric_and_prefers_vp8_only_for_web_pairs() {
         let vp8 = CALL_VIDEO_CAP_VP8;
         let h264 = CALL_VIDEO_CAP_H264_BASELINE_AVCC;
-        assert_eq!(call_video_profile_for_pair(CALL_PLATFORM_WEB, CALL_PLATFORM_WEB, vp8 | h264, vp8 | h264), 1);
-        assert_eq!(call_video_profile_for_pair(CALL_PLATFORM_WEB, CALL_PLATFORM_ANDROID, vp8 | h264, h264), 2);
-        assert_eq!(call_video_profile_for_pair(CALL_PLATFORM_IOS, CALL_PLATFORM_ANDROID, h264, h264), 2);
-        assert_eq!(call_video_profile_for_pair(CALL_PLATFORM_WEB, CALL_PLATFORM_IOS, vp8, 0), 0);
-        for (a, b, ac, bc) in [
-            (1, 1, 3, 3), (1, 2, 3, 2), (2, 3, 2, 2), (3, 2, 2, 2),
-        ] {
-            assert_eq!(call_video_profile_for_pair(a, b, ac, bc), call_video_profile_for_pair(b, a, bc, ac));
+        assert_eq!(
+            call_video_profile_for_pair(
+                CALL_PLATFORM_WEB,
+                CALL_PLATFORM_WEB,
+                vp8 | h264,
+                vp8 | h264
+            ),
+            1
+        );
+        assert_eq!(
+            call_video_profile_for_pair(CALL_PLATFORM_WEB, CALL_PLATFORM_ANDROID, vp8 | h264, h264),
+            2
+        );
+        assert_eq!(
+            call_video_profile_for_pair(CALL_PLATFORM_IOS, CALL_PLATFORM_ANDROID, h264, h264),
+            2
+        );
+        assert_eq!(
+            call_video_profile_for_pair(CALL_PLATFORM_WEB, CALL_PLATFORM_IOS, vp8, 0),
+            0
+        );
+        for (a, b, ac, bc) in [(1, 1, 3, 3), (1, 2, 3, 2), (2, 3, 2, 2), (3, 2, 2, 2)] {
+            assert_eq!(
+                call_video_profile_for_pair(a, b, ac, bc),
+                call_video_profile_for_pair(b, a, bc, ac)
+            );
         }
     }
 
     #[test]
     fn ios_endpoint_on_either_side_forces_pcm16() {
-        assert_eq!(call_audio_profile_for_platforms(CALL_PLATFORM_IOS, CALL_PLATFORM_ANDROID), CALL_AUDIO_PROFILE_PCM16);
-        assert_eq!(call_audio_profile_for_platforms(CALL_PLATFORM_WEB, CALL_PLATFORM_IOS), CALL_AUDIO_PROFILE_PCM16);
-        assert_eq!(call_audio_profile_for_platforms(CALL_PLATFORM_IOS, CALL_PLATFORM_IOS), CALL_AUDIO_PROFILE_PCM16);
+        assert_eq!(
+            call_audio_profile_for_platforms(CALL_PLATFORM_IOS, CALL_PLATFORM_ANDROID),
+            CALL_AUDIO_PROFILE_PCM16
+        );
+        assert_eq!(
+            call_audio_profile_for_platforms(CALL_PLATFORM_WEB, CALL_PLATFORM_IOS),
+            CALL_AUDIO_PROFILE_PCM16
+        );
+        assert_eq!(
+            call_audio_profile_for_platforms(CALL_PLATFORM_IOS, CALL_PLATFORM_IOS),
+            CALL_AUDIO_PROFILE_PCM16
+        );
     }
 
     #[test]
     fn web_and_android_endpoints_keep_opus() {
-        assert_eq!(call_audio_profile_for_platforms(CALL_PLATFORM_WEB, CALL_PLATFORM_ANDROID), CALL_AUDIO_PROFILE_OPUS);
-        assert_eq!(call_audio_profile_for_platforms(CALL_PLATFORM_ANDROID, CALL_PLATFORM_ANDROID), CALL_AUDIO_PROFILE_OPUS);
+        assert_eq!(
+            call_audio_profile_for_platforms(CALL_PLATFORM_WEB, CALL_PLATFORM_ANDROID),
+            CALL_AUDIO_PROFILE_OPUS
+        );
+        assert_eq!(
+            call_audio_profile_for_platforms(CALL_PLATFORM_ANDROID, CALL_PLATFORM_ANDROID),
+            CALL_AUDIO_PROFILE_OPUS
+        );
         // Unknown platforms never silently downgrade a call to PCM16.
         assert_eq!(
             call_audio_profile_for_platforms(CALL_PLATFORM_UNKNOWN, CALL_PLATFORM_UNKNOWN),
@@ -247,10 +319,22 @@ mod tests {
 
     #[test]
     fn ffi_entry_point_clamps_out_of_range_platforms() {
-        assert_eq!(serein_core_call_audio_profile(CALL_PLATFORM_IOS, 200), CALL_AUDIO_PROFILE_PCM16 as i32);
-        assert_eq!(serein_core_call_audio_profile(200, CALL_PLATFORM_WEB), CALL_AUDIO_PROFILE_OPUS as i32);
-        assert_eq!(serein_core_call_audio_frame_bytes(CALL_AUDIO_PROFILE_PCM16), CALL_PCM16_FRAME_BYTES);
-        assert_eq!(serein_core_call_audio_frame_bytes(CALL_AUDIO_PROFILE_OPUS), 0);
+        assert_eq!(
+            serein_core_call_audio_profile(CALL_PLATFORM_IOS, 200),
+            CALL_AUDIO_PROFILE_PCM16 as i32
+        );
+        assert_eq!(
+            serein_core_call_audio_profile(200, CALL_PLATFORM_WEB),
+            CALL_AUDIO_PROFILE_OPUS as i32
+        );
+        assert_eq!(
+            serein_core_call_audio_frame_bytes(CALL_AUDIO_PROFILE_PCM16),
+            CALL_PCM16_FRAME_BYTES
+        );
+        assert_eq!(
+            serein_core_call_audio_frame_bytes(CALL_AUDIO_PROFILE_OPUS),
+            0
+        );
         assert!(call_audio_profile_supported(CALL_AUDIO_PROFILE_PCM16));
         assert!(!call_audio_profile_supported(99));
     }
@@ -258,12 +342,32 @@ mod tests {
     #[test]
     fn ffi_media_profile_selector_packs_and_unpacks_canonically() {
         let both = CALL_VIDEO_CAP_VP8 | CALL_VIDEO_CAP_H264_BASELINE_AVCC;
-        assert_eq!(serein_core_call_media_profiles(CALL_PLATFORM_WEB, CALL_PLATFORM_WEB, both, both), 0x0101);
-        assert_eq!(serein_core_call_media_profiles(CALL_PLATFORM_WEB, CALL_PLATFORM_IOS, both, CALL_VIDEO_CAP_H264_BASELINE_AVCC), 0x0202);
-        assert_eq!(serein_core_call_media_profiles(CALL_PLATFORM_ANDROID, CALL_PLATFORM_ANDROID, 2, 2), 0x0201);
+        assert_eq!(
+            serein_core_call_media_profiles(CALL_PLATFORM_WEB, CALL_PLATFORM_WEB, both, both),
+            0x0101
+        );
+        assert_eq!(
+            serein_core_call_media_profiles(
+                CALL_PLATFORM_WEB,
+                CALL_PLATFORM_IOS,
+                both,
+                CALL_VIDEO_CAP_H264_BASELINE_AVCC
+            ),
+            0x0202
+        );
+        assert_eq!(
+            serein_core_call_media_profiles(CALL_PLATFORM_ANDROID, CALL_PLATFORM_ANDROID, 2, 2),
+            0x0201
+        );
         // No shared codec stays the legacy audio-only value.
-        assert_eq!(serein_core_call_media_profiles(CALL_PLATFORM_ANDROID, CALL_PLATFORM_IOS, 0, 2), 2);
-        assert_eq!(serein_core_call_media_profiles(200, 201, both, both), 0x0201);
+        assert_eq!(
+            serein_core_call_media_profiles(CALL_PLATFORM_ANDROID, CALL_PLATFORM_IOS, 0, 2),
+            2
+        );
+        assert_eq!(
+            serein_core_call_media_profiles(200, 201, both, both),
+            0x0201
+        );
         assert_eq!(serein_core_call_media_audio_profile(0x0202), 2);
         assert_eq!(serein_core_call_media_video_profile(0x0202), 2);
         assert_eq!(serein_core_call_media_video_profile(1), 0);

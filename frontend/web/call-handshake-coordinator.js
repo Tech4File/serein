@@ -3,6 +3,8 @@
 
   const KEY_SHARE = 1;
   const KEY_CONFIRMATION = 2;
+  const CALL_SUITE_LEGACY_V1_AES256GCM_DUAL = 1;
+  const CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305 = 2;
 
   function asBytes(value, size, name) {
     if (!(value instanceof Uint8Array) || (size != null && value.length !== size))
@@ -23,10 +25,14 @@
   function wipe(...values) { for (const value of values) if (value instanceof Uint8Array) value.fill(0); }
 
   function createCallHandshakeCoordinator({ core, deviceCrypto, callId, membershipEpoch, envelopeMembershipEpoch = membershipEpoch, relayNonce,
-    mediaMode, initiator, localDeviceId, peerDeviceId, mediaProfile, localVideoCapabilities = 0,
-    localPlatform = 0, peerPlatform = 0, roomCommitment = null, localSigningKeyPair,
+    mediaMode, initiator, localDeviceId, peerDeviceId, mediaProfile, cipherSuite = CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305,
+    localVideoCapabilities = 0, localPlatform = 0, peerPlatform = 0, roomCommitment = null, localSigningKeyPair,
     peerSigningPublicJwk, sendControl }) {
     if (!core || !deviceCrypto || typeof sendControl !== 'function') throw new TypeError('Shared core, device crypto, and QUIC/MOQT control sender are required.');
+    if (!Number.isInteger(cipherSuite)
+      || (cipherSuite !== CALL_SUITE_LEGACY_V1_AES256GCM_DUAL
+        && cipherSuite !== CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305))
+      throw new RangeError('Requested call cipher suite is unknown or unsupported in this build.');
     if (!Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1 || !Number.isSafeInteger(envelopeMembershipEpoch) || envelopeMembershipEpoch < 1 || ![1, 2].includes(mediaMode)) throw new RangeError('Call epoch or media mode is invalid.');
     if (!Number.isInteger(mediaProfile) || mediaProfile < 1 || mediaProfile > 65535
       || (mediaMode === 1 && (mediaProfile >>> 8) !== 0))
@@ -63,7 +69,7 @@
       if (transcript) return transcript;
       if (!localLayer1 || !localLayer2 || !peerLayer1 || !peerLayer2) throw new Error('Both endpoint key shares are required.');
       transcript = await core.createCallHandshakeTranscript({
-        callId: call, membershipEpoch, relayNonce: nonce, mediaProfile,
+        callId: call, membershipEpoch, relayNonce: nonce, mediaProfile, cipherSuite,
         ...(commitment ? { roomCommitment: commitment } : {}),
         initiatorDeviceId: initiator ? local : peer,
         initiatorLayer1Public: initiator ? localLayer1 : peerLayer1,
@@ -225,6 +231,7 @@
     return Object.freeze({ begin, accept, mediaSession,
       get establishedHandshake() { return !closed && mediaReady ? established : null; },
       get mediaReady() { return !closed && mediaReady; },
+      get cipherSuite() { return cipherSuite; },
       get audioProfile() { return mediaProfile & 255; },
       get videoProfile() { return mediaProfile >>> 8; }, close });
   }

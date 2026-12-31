@@ -18,6 +18,7 @@
 //!  -9 replay or too-old media frame
 //! -10 invalid media signature
 //! -11 media sequence exhausted
+//! -12 unsupported or unimplemented call cipher suite
 
 use std::sync::Mutex;
 
@@ -33,8 +34,8 @@ use crate::call_room_control::{
 };
 use crate::call_room_keys::{RoomSenderKeys, ROOM_MAX_DEVICES, ROOM_SEALED_KEYS_BYTES};
 use crate::call_room_media::{
-    PinnedRoomMember, RoomMediaError, RoomMediaRuntime, RoomRuntimeError,
-    ROOM_FRAME_HEADER_BYTES, ROOM_FRAME_TAG_BYTES,
+    PinnedRoomMember, RoomMediaError, RoomMediaRuntime, RoomRuntimeError, ROOM_FRAME_HEADER_BYTES,
+    ROOM_FRAME_TAG_BYTES,
 };
 
 const MAX_PIN_BLOCK_BYTES: usize = 1 + ROOM_MAX_DEVICES * (16 + 65);
@@ -65,6 +66,50 @@ pub unsafe extern "C" fn serein_core_call_room_new(
     match RoomMediaRuntime::new(call, local, RoomEpochTip { epoch, commitment }) {
         Ok(runtime) => Box::into_raw(Box::new(SereinRoomMediaRuntime(Mutex::new(runtime)))),
         Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Create a runtime at an already authenticated bootstrap/committed tip bound
+/// to an explicit, implemented call cipher suite. Returns null for reserved or
+/// unknown suites.
+///
+/// # Safety
+/// `call_id`, `local_device_id`, and `commitment` must be readable for 16, 16,
+/// and 32 bytes respectively.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_room_new_with_suite(
+    call_id: *const u8,
+    local_device_id: *const u8,
+    epoch: u64,
+    commitment: *const u8,
+    cipher_suite: u16,
+) -> *mut SereinRoomMediaRuntime {
+    let (Some(call), Some(local), Some(commitment)) = (
+        unsafe { read_array::<16>(call_id) },
+        unsafe { read_array::<16>(local_device_id) },
+        unsafe { read_array::<32>(commitment) },
+    ) else {
+        return core::ptr::null_mut();
+    };
+    match RoomMediaRuntime::new_for_suite(cipher_suite, call, local, RoomEpochTip { epoch, commitment }) {
+        Ok(runtime) => Box::into_raw(Box::new(SereinRoomMediaRuntime(Mutex::new(runtime)))),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Return the negotiated call cipher suite ID active for this room runtime, or
+/// `0` for a null/poisoned handle.
+///
+/// # Safety
+/// A non-null handle must be live.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_room_suite(handle: *const SereinRoomMediaRuntime) -> u16 {
+    if handle.is_null() {
+        return 0;
+    }
+    match unsafe { &*handle }.0.lock() {
+        Ok(runtime) => runtime.cipher_suite(),
+        Err(_) => 0,
     }
 }
 
@@ -128,15 +173,15 @@ pub unsafe extern "C" fn serein_core_call_room_stage(
     let Ok(announcement) = decode_room_candidate(body) else {
         return -3;
     };
-    let Some(pin_bytes) =
-        (unsafe { read_bytes(pin_block, pin_block_len, MAX_PIN_BLOCK_BYTES) })
+    let Some(pin_bytes) = (unsafe { read_bytes(pin_block, pin_block_len, MAX_PIN_BLOCK_BYTES) })
     else {
         return -1;
     };
-    let (Some(layer1), Some(layer2)) = (
-        unsafe { read_array::<32>(local_layer1_private) },
-        unsafe { read_array::<32>(local_layer2_private) },
-    ) else {
+    let (Some(layer1), Some(layer2)) =
+        (unsafe { read_array::<32>(local_layer1_private) }, unsafe {
+            read_array::<32>(local_layer2_private)
+        })
+    else {
         return -1;
     };
     let Ok(local_keys) = RoomSenderKeys::from_bytes(layer1, layer2) else {
@@ -294,7 +339,10 @@ pub unsafe extern "C" fn serein_core_call_room_abort(
         Ok(runtime) => runtime,
         Err(_) => return -2,
     };
-    i32::from(runtime.abort(RoomEpochTip { epoch: target_epoch, commitment: target_commitment }))
+    i32::from(runtime.abort(RoomEpochTip {
+        epoch: target_epoch,
+        commitment: target_commitment,
+    }))
 }
 
 /// Commit the staged candidate to become the active media epoch.
@@ -333,7 +381,10 @@ pub unsafe extern "C" fn serein_core_call_room_commit(
         Err(_) => return -2,
     };
     match runtime.commit(
-        RoomEpochTip { epoch: target_epoch, commitment: target_commitment },
+        RoomEpochTip {
+            epoch: target_epoch,
+            commitment: target_commitment,
+        },
         &decoded,
     ) {
         Ok(()) => 1,
@@ -444,8 +495,9 @@ pub unsafe extern "C" fn serein_core_call_room_attach_signature(
         Err(_) => return -2,
     };
     match runtime.attach_signed_frame(sealed, signature) {
-        Ok(frame) => unsafe { write_output(&frame, output, output_capacity) }
-            .unwrap_or_else(|error| error),
+        Ok(frame) => {
+            unsafe { write_output(&frame, output, output_capacity) }.unwrap_or_else(|error| error)
+        }
         Err(error) => map_runtime_error(error) as isize,
     }
 }
@@ -533,11 +585,10 @@ pub unsafe extern "C" fn serein_core_call_room_p256_fixed_signature(
 }
 
 const MAX_ROSTER_BLOCK_BYTES: usize = 1 + ROOM_MAX_DEVICES * (16 + 16 + 32);
-const MAX_ROUTE_BLOCK_BYTES: usize = 1 + ROOM_MAX_DEVICES * 4 * (16 + 1 + 2 + 1 + ROOM_MAX_DEVICES * 16);
+const MAX_ROUTE_BLOCK_BYTES: usize =
+    1 + ROOM_MAX_DEVICES * 4 * (16 + 1 + 2 + 1 + ROOM_MAX_DEVICES * 16);
 
-fn decode_roster_block(
-    bytes: &[u8],
-) -> Option<Vec<RoomMember>> {
+fn decode_roster_block(bytes: &[u8]) -> Option<Vec<RoomMember>> {
     let count = *bytes.first()? as usize;
     if !(2..=ROOM_MAX_DEVICES).contains(&count) {
         return None;
@@ -555,7 +606,11 @@ fn decode_roster_block(
         device.copy_from_slice(&bytes[start + 16..start + 32]);
         let mut signing_fingerprint = [0u8; 32];
         signing_fingerprint.copy_from_slice(&bytes[start + 32..start + entry]);
-        roster.push(RoomMember { account, device, signing_fingerprint });
+        roster.push(RoomMember {
+            account,
+            device,
+            signing_fingerprint,
+        });
     }
     Some(roster)
 }
@@ -592,7 +647,12 @@ fn decode_route_block(bytes: &[u8]) -> Option<Vec<RoomTrackRoute>> {
             cursor += 16;
             recipients.push(device);
         }
-        routes.push(RoomTrackRoute { sender, kind, profile, recipients });
+        routes.push(RoomTrackRoute {
+            sender,
+            kind,
+            profile,
+            recipients,
+        });
     }
     (cursor == bytes.len()).then_some(routes)
 }
@@ -633,20 +693,25 @@ pub unsafe extern "C" fn serein_core_call_room_candidate_encode(
     else {
         return -1;
     };
-    let (Some(roster), Some(routes)) =
-        (decode_roster_block(roster_bytes), decode_route_block(route_bytes))
-    else {
+    let (Some(roster), Some(routes)) = (
+        decode_roster_block(roster_bytes),
+        decode_route_block(route_bytes),
+    ) else {
         return -3;
     };
     let announcement = RoomCandidateAnnouncement {
-        predecessor: RoomEpochTip { epoch: predecessor_epoch, commitment: predecessor_commitment },
+        predecessor: RoomEpochTip {
+            epoch: predecessor_epoch,
+            commitment: predecessor_commitment,
+        },
         target_epoch,
         roster,
         routes,
     };
     match encode_room_candidate(&announcement) {
-        Ok(body) => unsafe { write_output(&body, output, output_capacity) }
-            .unwrap_or_else(|error| error),
+        Ok(body) => {
+            unsafe { write_output(&body, output, output_capacity) }.unwrap_or_else(|error| error)
+        }
         Err(_) => -3,
     }
 }
@@ -707,15 +772,20 @@ pub unsafe extern "C" fn serein_core_call_room_key_envelope_encode(
     if output.is_null() {
         return -1;
     }
-    let (Some(commitment), Some(sender_device_id)) = (
-        unsafe { read_array::<32>(commitment) },
-        unsafe { read_array::<16>(sender_device_id) },
-    ) else {
+    let (Some(commitment), Some(sender_device_id)) =
+        (unsafe { read_array::<32>(commitment) }, unsafe {
+            read_array::<16>(sender_device_id)
+        })
+    else {
         return -1;
     };
-    let Some(envelope) =
-        (unsafe { read_bytes(sealed_envelope, ROOM_SEALED_KEYS_BYTES, ROOM_SEALED_KEYS_BYTES) })
-    else {
+    let Some(envelope) = (unsafe {
+        read_bytes(
+            sealed_envelope,
+            ROOM_SEALED_KEYS_BYTES,
+            ROOM_SEALED_KEYS_BYTES,
+        )
+    }) else {
         return -1;
     };
     let body = RoomKeyEnvelopeBody {
@@ -725,8 +795,9 @@ pub unsafe extern "C" fn serein_core_call_room_key_envelope_encode(
         envelope: envelope.to_vec(),
     };
     match encode_room_key_envelope(&body) {
-        Ok(encoded) => unsafe { write_output(&encoded, output, output_capacity) }
-            .unwrap_or_else(|error| error),
+        Ok(encoded) => {
+            unsafe { write_output(&encoded, output, output_capacity) }.unwrap_or_else(|error| error)
+        }
         Err(_) => -3,
     }
 }
@@ -747,16 +818,20 @@ pub unsafe extern "C" fn serein_core_call_room_ready_encode(
     if output.is_null() {
         return -1;
     }
-    let (Some(commitment), Some(signature)) = (
-        unsafe { read_array::<32>(commitment) },
-        unsafe { read_array::<64>(signature_fixed) },
-    ) else {
+    let (Some(commitment), Some(signature)) = (unsafe { read_array::<32>(commitment) }, unsafe {
+        read_array::<64>(signature_fixed)
+    }) else {
         return -1;
     };
-    let body = RoomReadyBody { target_epoch, commitment, signature };
+    let body = RoomReadyBody {
+        target_epoch,
+        commitment,
+        signature,
+    };
     match encode_room_ready(&body) {
-        Ok(encoded) => unsafe { write_output(&encoded, output, output_capacity) }
-            .unwrap_or_else(|error| error),
+        Ok(encoded) => {
+            unsafe { write_output(&encoded, output, output_capacity) }.unwrap_or_else(|error| error)
+        }
         Err(_) => -3,
     }
 }
@@ -784,12 +859,19 @@ pub unsafe extern "C" fn serein_core_call_room_commit_encode(
         return -1;
     };
     let body = RoomCommitBody {
-        predecessor: RoomEpochTip { epoch: predecessor_epoch, commitment: predecessor_commitment },
-        target: RoomEpochTip { epoch: target_epoch, commitment: target_commitment },
+        predecessor: RoomEpochTip {
+            epoch: predecessor_epoch,
+            commitment: predecessor_commitment,
+        },
+        target: RoomEpochTip {
+            epoch: target_epoch,
+            commitment: target_commitment,
+        },
     };
     match encode_room_commit(&body) {
-        Ok(encoded) => unsafe { write_output(&encoded, output, output_capacity) }
-            .unwrap_or_else(|error| error),
+        Ok(encoded) => {
+            unsafe { write_output(&encoded, output, output_capacity) }.unwrap_or_else(|error| error)
+        }
         Err(_) => -3,
     }
 }
@@ -991,10 +1073,7 @@ pub unsafe extern "C" fn serein_core_call_room_key_envelope_inspect(
     commitment_out: *mut u8,
     sender_device_id_out: *mut u8,
 ) -> i32 {
-    if target_epoch_out.is_null()
-        || commitment_out.is_null()
-        || sender_device_id_out.is_null()
-    {
+    if target_epoch_out.is_null() || commitment_out.is_null() || sender_device_id_out.is_null() {
         return -1;
     }
     let Some(body) = (unsafe { read_bytes(body, body_len, ROOM_CONTROL_MAX_BODY_BYTES) }) else {
@@ -1074,7 +1153,11 @@ pub unsafe extern "C" fn serein_core_call_room_commit_inspect(
             32,
         );
         target_epoch_out.write(decoded.target.epoch);
-        std::ptr::copy_nonoverlapping(decoded.target.commitment.as_ptr(), target_commitment_out, 32);
+        std::ptr::copy_nonoverlapping(
+            decoded.target.commitment.as_ptr(),
+            target_commitment_out,
+            32,
+        );
     }
     1
 }
@@ -1109,7 +1192,11 @@ pub unsafe extern "C" fn serein_core_call_room_packetize(
         return -1;
     }
     let Some(frame) = (unsafe {
-        read_bytes(signed_frame, frame_len, crate::call_room_packet::ROOM_PACKET_MAX_FRAME_BYTES)
+        read_bytes(
+            signed_frame,
+            frame_len,
+            crate::call_room_packet::ROOM_PACKET_MAX_FRAME_BYTES,
+        )
     }) else {
         return -1;
     };
@@ -1167,10 +1254,9 @@ pub unsafe extern "C" fn serein_core_call_room_media_objects_encode(
     let Some(records) = (unsafe { read_bytes(records, records_len, 4 * 1024 * 1024) }) else {
         return -1;
     };
-    let (Some(call_id), Some(sender_device_id)) = (
-        unsafe { read_array::<16>(call_id) },
-        unsafe { read_array::<16>(sender_id) },
-    ) else {
+    let (Some(call_id), Some(sender_device_id)) = (unsafe { read_array::<16>(call_id) }, unsafe {
+        read_array::<16>(sender_id)
+    }) else {
         return -1;
     };
     let track = crate::call_room_packet::RoomObjectTrack {
@@ -1186,7 +1272,10 @@ pub unsafe extern "C" fn serein_core_call_room_media_objects_encode(
         if records_len - source < 10 {
             return -3;
         }
-        let len = usize::from(u16::from_be_bytes([records[source + 8], records[source + 9]]));
+        let len = usize::from(u16::from_be_bytes([
+            records[source + 8],
+            records[source + 9],
+        ]));
         if len == 0
             || len > crate::call_room_packet::ROOM_PACKET_MAX_OBJECT_BYTES
             || records_len - source - 10 < len
@@ -1201,8 +1290,14 @@ pub unsafe extern "C" fn serein_core_call_room_media_objects_encode(
             || u16::from_be_bytes([packet.header[2], packet.header[3]]) != codec_profile
             || &packet.header[4..20] != call_id.as_slice()
             || u64::from_be_bytes([
-                packet.header[20], packet.header[21], packet.header[22], packet.header[23],
-                packet.header[24], packet.header[25], packet.header[26], packet.header[27],
+                packet.header[20],
+                packet.header[21],
+                packet.header[22],
+                packet.header[23],
+                packet.header[24],
+                packet.header[25],
+                packet.header[26],
+                packet.header[27],
             ]) != epoch
             || &packet.header[60..76] != sender_device_id.as_slice()
         {
@@ -1210,7 +1305,9 @@ pub unsafe extern "C" fn serein_core_call_room_media_objects_encode(
         }
         let Some(next) = required
             .checked_add(10)
-            .and_then(|value| value.checked_add(crate::call_room_packet::ROOM_MEDIA_OBJECT_HEADER_BYTES))
+            .and_then(|value| {
+                value.checked_add(crate::call_room_packet::ROOM_MEDIA_OBJECT_HEADER_BYTES)
+            })
             .and_then(|value| value.checked_add(len))
         else {
             return -3;
@@ -1264,14 +1361,19 @@ pub unsafe extern "C" fn serein_core_call_room_media_object_extract(
         return -1;
     }
     let Some(data) = (unsafe {
-        read_bytes(object, object_len, crate::call_room_packet::ROOM_MEDIA_OBJECT_MAX_BYTES)
+        read_bytes(
+            object,
+            object_len,
+            crate::call_room_packet::ROOM_MEDIA_OBJECT_MAX_BYTES,
+        )
     }) else {
         return -1;
     };
-    let (Some(expected_call), Some(expected_sender)) = (
-        unsafe { read_array::<16>(call_id) },
-        unsafe { read_array::<16>(sender_id) },
-    ) else {
+    let (Some(expected_call), Some(expected_sender)) =
+        (unsafe { read_array::<16>(call_id) }, unsafe {
+            read_array::<16>(sender_id)
+        })
+    else {
         return -1;
     };
     let Ok((track, fragment)) = crate::call_room_packet::decode_room_media_object(data) else {
@@ -1289,7 +1391,8 @@ pub unsafe extern "C" fn serein_core_call_room_media_object_extract(
 }
 
 #[no_mangle]
-pub extern "C" fn serein_core_call_room_packet_reassembler_new() -> *mut SereinRoomPacketReassembler {
+pub extern "C" fn serein_core_call_room_packet_reassembler_new() -> *mut SereinRoomPacketReassembler
+{
     Box::into_raw(Box::new(SereinRoomPacketReassembler(Mutex::new(
         crate::call_room_packet::RoomPacketReassembler::default(),
     ))))
@@ -1315,7 +1418,11 @@ pub unsafe extern "C" fn serein_core_call_room_packet_reassembler_push(
         return -1;
     }
     let Some(packet) = (unsafe {
-        read_bytes(packet, packet_len, crate::call_room_packet::ROOM_PACKET_MAX_OBJECT_BYTES)
+        read_bytes(
+            packet,
+            packet_len,
+            crate::call_room_packet::ROOM_PACKET_MAX_OBJECT_BYTES,
+        )
     }) else {
         return -1;
     };
@@ -1384,7 +1491,7 @@ fn decode_pins(
     roster: &[crate::call_room_candidate::RoomMember],
 ) -> Option<Vec<PinnedRoomMember>> {
     let count = *bytes.first()? as usize;
-    if count != roster.len() || count < 2 || count > ROOM_MAX_DEVICES {
+    if count != roster.len() || !(2..=ROOM_MAX_DEVICES).contains(&count) {
         return None;
     }
     let entry = 16 + 65;
@@ -1407,14 +1514,17 @@ fn decode_pins(
         if signing_key[0] != 4 {
             return None;
         }
-        pins.push(PinnedRoomMember { member: *member, signing_key });
+        pins.push(PinnedRoomMember {
+            member: *member,
+            signing_key,
+        });
     }
     (pins.len() == roster.len()).then_some(pins)
 }
 
 fn decode_proofs(bytes: &[u8]) -> Option<Vec<([u8; 16], [u8; 64])>> {
     let count = *bytes.first()? as usize;
-    if count < 2 || count > ROOM_MAX_DEVICES {
+    if !(2..=ROOM_MAX_DEVICES).contains(&count) {
         return None;
     }
     let entry = 16 + 64;
@@ -1441,6 +1551,7 @@ fn map_media_error(error: RoomMediaError) -> i32 {
         RoomMediaError::ReplayOrTooOld => -9,
         RoomMediaError::InvalidSignature => -10,
         RoomMediaError::SequenceExhausted => -11,
+        RoomMediaError::UnsupportedSuite => -12,
     }
 }
 
@@ -1465,14 +1576,38 @@ mod tests {
         let local = [0x51u8; 16];
         let commitment = [0x61u8; 32];
         let handle = unsafe {
-            serein_core_call_room_new(
+            serein_core_call_room_new(call.as_ptr(), local.as_ptr(), 3, commitment.as_ptr())
+        };
+        assert!(!handle.is_null());
+        assert_eq!(
+            unsafe { serein_core_call_room_suite(handle) },
+            crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL
+        );
+        let v2_handle = unsafe {
+            serein_core_call_room_new_with_suite(
                 call.as_ptr(),
                 local.as_ptr(),
                 3,
                 commitment.as_ptr(),
+                crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305,
             )
         };
-        assert!(!handle.is_null());
+        assert!(!v2_handle.is_null());
+        assert_eq!(
+            unsafe { serein_core_call_room_suite(v2_handle) },
+            crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305
+        );
+        unsafe { serein_core_call_room_free(v2_handle) };
+        assert!(unsafe {
+            serein_core_call_room_new_with_suite(
+                call.as_ptr(),
+                local.as_ptr(),
+                3,
+                commitment.as_ptr(),
+                99,
+            )
+        }
+        .is_null());
         let mut epoch = 0u64;
         let mut out = [0u8; 32];
         assert_eq!(
@@ -1490,7 +1625,10 @@ mod tests {
             unsafe { serein_core_call_room_abort(core::ptr::null_mut(), 3, commitment.as_ptr()) },
             -1
         );
-        assert!(unsafe { serein_core_call_room_new(core::ptr::null(), local.as_ptr(), 1, commitment.as_ptr()) }.is_null());
+        assert!(unsafe {
+            serein_core_call_room_new(core::ptr::null(), local.as_ptr(), 1, commitment.as_ptr())
+        }
+        .is_null());
         unsafe { serein_core_call_room_free(handle) };
         unsafe { serein_core_call_room_free(core::ptr::null_mut()) };
     }
@@ -1501,12 +1639,7 @@ mod tests {
         let local = [0x51u8; 16];
         let commitment = [0x61u8; 32];
         let handle = unsafe {
-            serein_core_call_room_new(
-                call.as_ptr(),
-                local.as_ptr(),
-                2,
-                commitment.as_ptr(),
-            )
+            serein_core_call_room_new(call.as_ptr(), local.as_ptr(), 2, commitment.as_ptr())
         };
         assert!(!handle.is_null());
         let candidate = [1u8, 1, 0];
@@ -1618,8 +1751,12 @@ mod tests {
             pin_block.extend_from_slice(&pubkey);
         }
 
-        let room_a = unsafe { serein_core_call_room_new(call.as_ptr(), dev_a.as_ptr(), 2, pred_commit.as_ptr()) };
-        let room_b = unsafe { serein_core_call_room_new(call.as_ptr(), dev_b.as_ptr(), 2, pred_commit.as_ptr()) };
+        let room_a = unsafe {
+            serein_core_call_room_new(call.as_ptr(), dev_a.as_ptr(), 2, pred_commit.as_ptr())
+        };
+        let room_b = unsafe {
+            serein_core_call_room_new(call.as_ptr(), dev_b.as_ptr(), 2, pred_commit.as_ptr())
+        };
         assert!(!room_a.is_null() && !room_b.is_null());
 
         let (mut epoch_a, mut epoch_b) = (0u64, 0u64);
@@ -1659,89 +1796,325 @@ mod tests {
         assert_eq!((epoch_a, commit_a), (3, commit_b));
 
         // Pairwise room-bound handshake using transcript_for_room.
-        let eph_a = unsafe { crate::call_handshake::serein_core_call_handshake_ephemeral_new([0x51u8; 32].as_ptr(), [0x52u8; 32].as_ptr()) };
-        let eph_b = unsafe { crate::call_handshake::serein_core_call_handshake_ephemeral_new([0x61u8; 32].as_ptr(), [0x62u8; 32].as_ptr()) };
+        let eph_a = unsafe {
+            crate::call_handshake::serein_core_call_handshake_ephemeral_new(
+                [0x51u8; 32].as_ptr(),
+                [0x52u8; 32].as_ptr(),
+            )
+        };
+        let eph_b = unsafe {
+            crate::call_handshake::serein_core_call_handshake_ephemeral_new(
+                [0x61u8; 32].as_ptr(),
+                [0x62u8; 32].as_ptr(),
+            )
+        };
         let (mut a1, mut a2, mut b1, mut b2) = ([0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32]);
-        assert_eq!(unsafe { crate::call_handshake::serein_core_call_handshake_ephemeral_public(eph_a, a1.as_mut_ptr(), a2.as_mut_ptr()) }, 1);
-        assert_eq!(unsafe { crate::call_handshake::serein_core_call_handshake_ephemeral_public(eph_b, b1.as_mut_ptr(), b2.as_mut_ptr()) }, 1);
+        assert_eq!(
+            unsafe {
+                crate::call_handshake::serein_core_call_handshake_ephemeral_public(
+                    eph_a,
+                    a1.as_mut_ptr(),
+                    a2.as_mut_ptr(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                crate::call_handshake::serein_core_call_handshake_ephemeral_public(
+                    eph_b,
+                    b1.as_mut_ptr(),
+                    b2.as_mut_ptr(),
+                )
+            },
+            1
+        );
         let transcript = unsafe {
             crate::call_handshake::serein_core_call_handshake_transcript_for_room(
-                call.as_ptr(), 3, nonce.as_ptr(), 2, commit_a.as_ptr(),
-                dev_a.as_ptr(), a1.as_ptr(), a2.as_ptr(), pub_a.as_ptr(),
-                dev_b.as_ptr(), b1.as_ptr(), b2.as_ptr(), pub_b.as_ptr(),
+                call.as_ptr(),
+                3,
+                nonce.as_ptr(),
+                2,
+                commit_a.as_ptr(),
+                dev_a.as_ptr(),
+                a1.as_ptr(),
+                a2.as_ptr(),
+                pub_a.as_ptr(),
+                dev_b.as_ptr(),
+                b1.as_ptr(),
+                b2.as_ptr(),
+                pub_b.as_ptr(),
             )
         };
         assert!(!transcript.is_null());
-        let t_len = unsafe { crate::call_handshake::serein_core_call_handshake_transcript_len(transcript) };
+        let t_len =
+            unsafe { crate::call_handshake::serein_core_call_handshake_transcript_len(transcript) };
         let mut t_bytes = vec![0u8; t_len];
-        assert_eq!(unsafe { crate::call_handshake::serein_core_call_handshake_transcript_copy(transcript, t_bytes.as_mut_ptr(), t_bytes.len()) }, t_len as isize);
+        assert_eq!(
+            unsafe {
+                crate::call_handshake::serein_core_call_handshake_transcript_copy(
+                    transcript,
+                    t_bytes.as_mut_ptr(),
+                    t_bytes.len(),
+                )
+            },
+            t_len as isize
+        );
         let sig_a: p256::ecdsa::Signature = key_a.sign(&t_bytes);
         let sig_b: p256::ecdsa::Signature = key_b.sign(&t_bytes);
         let sig_a_der = sig_a.to_der();
         let sig_b_der = sig_b.to_der();
         let est_a = unsafe {
             crate::call_handshake::serein_core_call_handshake_establish(
-                eph_a, transcript, 0, dev_a.as_ptr(),
-                pub_a.as_ptr(), sig_a_der.as_bytes().as_ptr(), sig_a_der.as_bytes().len(),
-                pub_b.as_ptr(), sig_b_der.as_bytes().as_ptr(), sig_b_der.as_bytes().len(),
+                eph_a,
+                transcript,
+                0,
+                dev_a.as_ptr(),
+                pub_a.as_ptr(),
+                sig_a_der.as_bytes().as_ptr(),
+                sig_a_der.as_bytes().len(),
+                pub_b.as_ptr(),
+                sig_b_der.as_bytes().as_ptr(),
+                sig_b_der.as_bytes().len(),
             )
         };
         let est_b = unsafe {
             crate::call_handshake::serein_core_call_handshake_establish(
-                eph_b, transcript, 1, dev_b.as_ptr(),
-                pub_a.as_ptr(), sig_a_der.as_bytes().as_ptr(), sig_a_der.as_bytes().len(),
-                pub_b.as_ptr(), sig_b_der.as_bytes().as_ptr(), sig_b_der.as_bytes().len(),
+                eph_b,
+                transcript,
+                1,
+                dev_b.as_ptr(),
+                pub_a.as_ptr(),
+                sig_a_der.as_bytes().as_ptr(),
+                sig_a_der.as_bytes().len(),
+                pub_b.as_ptr(),
+                sig_b_der.as_bytes().as_ptr(),
+                sig_b_der.as_bytes().len(),
             )
         };
         assert!(!est_a.is_null() && !est_b.is_null());
         let (mut conf_a, mut conf_b) = ([0u8; 64], [0u8; 64]);
-        assert_eq!(unsafe { crate::call_handshake::serein_core_call_handshake_make_confirmation(est_a, conf_a.as_mut_ptr()) }, 1);
-        assert_eq!(unsafe { crate::call_handshake::serein_core_call_handshake_make_confirmation(est_b, conf_b.as_mut_ptr()) }, 1);
-        assert_eq!(unsafe { crate::call_handshake::serein_core_call_handshake_verify_confirmation(est_a, conf_b.as_ptr()) }, 1);
-        assert_eq!(unsafe { crate::call_handshake::serein_core_call_handshake_verify_confirmation(est_b, conf_a.as_ptr()) }, 1);
+        assert_eq!(
+            unsafe {
+                crate::call_handshake::serein_core_call_handshake_make_confirmation(
+                    est_a,
+                    conf_a.as_mut_ptr(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                crate::call_handshake::serein_core_call_handshake_make_confirmation(
+                    est_b,
+                    conf_b.as_mut_ptr(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                crate::call_handshake::serein_core_call_handshake_verify_confirmation(
+                    est_a,
+                    conf_b.as_ptr(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                crate::call_handshake::serein_core_call_handshake_verify_confirmation(
+                    est_b,
+                    conf_a.as_ptr(),
+                )
+            },
+            1
+        );
 
         let (mut env_ab, mut env_ba) = ([0u8; 177], [0u8; 177]);
-        assert_eq!(unsafe { serein_core_call_room_wrap_for(room_a, dev_b.as_ptr(), est_a, [1u8; 12].as_ptr(), [2u8; 12].as_ptr(), env_ab.as_mut_ptr(), env_ab.len()) }, 177);
-        assert_eq!(unsafe { serein_core_call_room_wrap_for(room_b, dev_a.as_ptr(), est_b, [3u8; 12].as_ptr(), [4u8; 12].as_ptr(), env_ba.as_mut_ptr(), env_ba.len()) }, 177);
-        assert_eq!(unsafe { serein_core_call_room_install_from(room_b, dev_a.as_ptr(), est_b, env_ab.as_ptr(), env_ab.len()) }, 1);
-        assert_eq!(unsafe { serein_core_call_room_install_from(room_a, dev_b.as_ptr(), est_a, env_ba.as_ptr(), env_ba.len()) }, 1);
+        assert_eq!(
+            unsafe {
+                serein_core_call_room_wrap_for(
+                    room_a,
+                    dev_b.as_ptr(),
+                    est_a,
+                    [1u8; 12].as_ptr(),
+                    [2u8; 12].as_ptr(),
+                    env_ab.as_mut_ptr(),
+                    env_ab.len(),
+                )
+            },
+            177
+        );
+        assert_eq!(
+            unsafe {
+                serein_core_call_room_wrap_for(
+                    room_b,
+                    dev_a.as_ptr(),
+                    est_b,
+                    [3u8; 12].as_ptr(),
+                    [4u8; 12].as_ptr(),
+                    env_ba.as_mut_ptr(),
+                    env_ba.len(),
+                )
+            },
+            177
+        );
+        assert_eq!(
+            unsafe {
+                serein_core_call_room_install_from(
+                    room_b,
+                    dev_a.as_ptr(),
+                    est_b,
+                    env_ab.as_ptr(),
+                    env_ab.len(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                serein_core_call_room_install_from(
+                    room_a,
+                    dev_b.as_ptr(),
+                    est_a,
+                    env_ba.as_ptr(),
+                    env_ba.len(),
+                )
+            },
+            1
+        );
 
         let (mut ready_a_bytes, mut ready_b_bytes) = ([0u8; 256], [0u8; 256]);
-        let rlen_a = unsafe { serein_core_call_room_ready_signing_bytes(room_a, ready_a_bytes.as_mut_ptr(), ready_a_bytes.len()) };
-        let rlen_b = unsafe { serein_core_call_room_ready_signing_bytes(room_b, ready_b_bytes.as_mut_ptr(), ready_b_bytes.len()) };
+        let rlen_a = unsafe {
+            serein_core_call_room_ready_signing_bytes(
+                room_a,
+                ready_a_bytes.as_mut_ptr(),
+                ready_a_bytes.len(),
+            )
+        };
+        let rlen_b = unsafe {
+            serein_core_call_room_ready_signing_bytes(
+                room_b,
+                ready_b_bytes.as_mut_ptr(),
+                ready_b_bytes.len(),
+            )
+        };
         assert!(rlen_a > 0 && rlen_b > 0);
         let rsig_a: p256::ecdsa::Signature = key_a.sign(&ready_a_bytes[..rlen_a as usize]);
         let rsig_b: p256::ecdsa::Signature = key_b.sign(&ready_b_bytes[..rlen_b as usize]);
         let (mut fixed_a, mut fixed_b) = ([0u8; 64], [0u8; 64]);
-        assert_eq!(unsafe { serein_core_call_room_p256_fixed_signature(rsig_a.to_der().as_bytes().as_ptr(), rsig_a.to_der().as_bytes().len(), fixed_a.as_mut_ptr()) }, 1);
-        assert_eq!(unsafe { serein_core_call_room_p256_fixed_signature(rsig_b.to_der().as_bytes().as_ptr(), rsig_b.to_der().as_bytes().len(), fixed_b.as_mut_ptr()) }, 1);
+        assert_eq!(
+            unsafe {
+                serein_core_call_room_p256_fixed_signature(
+                    rsig_a.to_der().as_bytes().as_ptr(),
+                    rsig_a.to_der().as_bytes().len(),
+                    fixed_a.as_mut_ptr(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                serein_core_call_room_p256_fixed_signature(
+                    rsig_b.to_der().as_bytes().as_ptr(),
+                    rsig_b.to_der().as_bytes().len(),
+                    fixed_b.as_mut_ptr(),
+                )
+            },
+            1
+        );
         let mut proofs = vec![2u8];
         for (dev, sig) in [(dev_a, fixed_a), (dev_b, fixed_b)] {
             proofs.extend_from_slice(&dev);
             proofs.extend_from_slice(&sig);
         }
-        assert_eq!(unsafe { serein_core_call_room_commit(room_a, 3, commit_a.as_ptr(), proofs.as_ptr(), proofs.len()) }, 1);
-        assert_eq!(unsafe { serein_core_call_room_commit(room_b, 3, commit_b.as_ptr(), proofs.as_ptr(), proofs.len()) }, 1);
+        assert_eq!(
+            unsafe {
+                serein_core_call_room_commit(
+                    room_a,
+                    3,
+                    commit_a.as_ptr(),
+                    proofs.as_ptr(),
+                    proofs.len(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                serein_core_call_room_commit(
+                    room_b,
+                    3,
+                    commit_b.as_ptr(),
+                    proofs.as_ptr(),
+                    proofs.len(),
+                )
+            },
+            1
+        );
 
         // Seal -> sign -> attach -> packetize -> encode SRGM -> extract -> reassemble -> open.
         let plaintext = vec![0x7au8; 640];
         let mut sealed = vec![0u8; plaintext.len() + 88 + 32];
         let mut signing = [0u8; 146];
-        let slen = unsafe { serein_core_call_room_seal_for_signature(room_a, 1, 2, plaintext.as_ptr(), plaintext.len(), sealed.as_mut_ptr(), sealed.len(), signing.as_mut_ptr(), signing.len()) };
+        let slen = unsafe {
+            serein_core_call_room_seal_for_signature(
+                room_a,
+                1,
+                2,
+                plaintext.as_ptr(),
+                plaintext.len(),
+                sealed.as_mut_ptr(),
+                sealed.len(),
+                signing.as_mut_ptr(),
+                signing.len(),
+            )
+        };
         assert!(slen > 0);
         let fsig: p256::ecdsa::Signature = key_a.sign(&signing);
         let fsig_der = fsig.to_der();
         let mut signed = vec![0u8; slen as usize + fsig_der.as_bytes().len() + 2];
-        let signed_len = unsafe { serein_core_call_room_attach_signature(room_a, sealed.as_ptr(), slen as usize, fsig_der.as_bytes().as_ptr(), fsig_der.as_bytes().len(), signed.as_mut_ptr(), signed.len()) };
+        let signed_len = unsafe {
+            serein_core_call_room_attach_signature(
+                room_a,
+                sealed.as_ptr(),
+                slen as usize,
+                fsig_der.as_bytes().as_ptr(),
+                fsig_der.as_bytes().len(),
+                signed.as_mut_ptr(),
+                signed.len(),
+            )
+        };
         assert!(signed_len > 0);
         signed.truncate(signed_len as usize);
 
         let mut records = vec![0u8; 4096];
-        let rec_len = unsafe { serein_core_call_room_packetize(signed.as_ptr(), signed.len(), 1, records.as_mut_ptr(), records.len()) };
+        let rec_len = unsafe {
+            serein_core_call_room_packetize(
+                signed.as_ptr(),
+                signed.len(),
+                1,
+                records.as_mut_ptr(),
+                records.len(),
+            )
+        };
         assert!(rec_len > 0);
         records.truncate(rec_len as usize);
         let mut objects = vec![0u8; 8192];
-        let obj_len = unsafe { serein_core_call_room_media_objects_encode(records.as_ptr(), records.len(), 1, 2, call.as_ptr(), 3, dev_a.as_ptr(), objects.as_mut_ptr(), objects.len()) };
+        let obj_len = unsafe {
+            serein_core_call_room_media_objects_encode(
+                records.as_ptr(),
+                records.len(),
+                1,
+                2,
+                call.as_ptr(),
+                3,
+                dev_a.as_ptr(),
+                objects.as_mut_ptr(),
+                objects.len(),
+            )
+        };
         assert!(obj_len > 0);
         objects.truncate(obj_len as usize);
 
@@ -1756,12 +2129,62 @@ mod tests {
             cursor += 10 + olen;
             // Wrong profile/epoch must fail extraction.
             let mut frag = vec![0u8; 900];
-            assert!(unsafe { serein_core_call_room_media_object_extract(obj.as_ptr(), obj.len(), 1, 1, call.as_ptr(), 3, dev_a.as_ptr(), frag.as_mut_ptr(), frag.len()) } < 0);
-            assert!(unsafe { serein_core_call_room_media_object_extract(obj.as_ptr(), obj.len(), 1, 2, call.as_ptr(), 2, dev_a.as_ptr(), frag.as_mut_ptr(), frag.len()) } < 0);
-            let flen = unsafe { serein_core_call_room_media_object_extract(obj.as_ptr(), obj.len(), 1, 2, call.as_ptr(), 3, dev_a.as_ptr(), frag.as_mut_ptr(), frag.len()) };
+            assert!(
+                unsafe {
+                    serein_core_call_room_media_object_extract(
+                        obj.as_ptr(),
+                        obj.len(),
+                        1,
+                        1,
+                        call.as_ptr(),
+                        3,
+                        dev_a.as_ptr(),
+                        frag.as_mut_ptr(),
+                        frag.len(),
+                    )
+                } < 0
+            );
+            assert!(
+                unsafe {
+                    serein_core_call_room_media_object_extract(
+                        obj.as_ptr(),
+                        obj.len(),
+                        1,
+                        2,
+                        call.as_ptr(),
+                        2,
+                        dev_a.as_ptr(),
+                        frag.as_mut_ptr(),
+                        frag.len(),
+                    )
+                } < 0
+            );
+            let flen = unsafe {
+                serein_core_call_room_media_object_extract(
+                    obj.as_ptr(),
+                    obj.len(),
+                    1,
+                    2,
+                    call.as_ptr(),
+                    3,
+                    dev_a.as_ptr(),
+                    frag.as_mut_ptr(),
+                    frag.len(),
+                )
+            };
             assert!(flen > 0);
             let mut out = vec![0u8; signed.len()];
-            let push = unsafe { serein_core_call_room_packet_reassembler_push(reasm, frag.as_ptr(), flen as usize, oid, 1000, out.as_mut_ptr(), out.len()) };
+            let push = unsafe {
+                serein_core_call_room_packet_reassembler_push(
+                    reasm,
+                    frag.as_ptr(),
+                    flen as usize,
+                    oid,
+                    1000,
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            };
             assert!(push >= 0);
             if push > 0 {
                 out.truncate(push as usize);
@@ -1770,7 +2193,18 @@ mod tests {
         }
         let completed = reassembled.expect("room frame reassembled");
         let mut clear = vec![0u8; plaintext.len()];
-        let clen = unsafe { serein_core_call_room_open(room_b, 1, 2, dev_a.as_ptr(), completed.as_ptr(), completed.len(), clear.as_mut_ptr(), clear.len()) };
+        let clen = unsafe {
+            serein_core_call_room_open(
+                room_b,
+                1,
+                2,
+                dev_a.as_ptr(),
+                completed.as_ptr(),
+                completed.len(),
+                clear.as_mut_ptr(),
+                clear.len(),
+            )
+        };
         assert_eq!(clen, plaintext.len() as isize);
         assert_eq!(clear, plaintext);
 

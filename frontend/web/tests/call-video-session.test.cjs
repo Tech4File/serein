@@ -247,3 +247,17 @@ test('a closed session refuses to encode, receive or self-test', async () => {
   assert.equal(stats.demand, null);
   void core;
 });
+
+test('late codec callbacks after close do not publish, render or request keyframes', async () => {
+  const { core, session, state, sent, frames, keyframeRequests } = await makeSession();
+  session.encodeFrame({});
+  session.receive(await frameBytes(core, { keyframe: true }));
+  const encoder = state.encoders[0], decoder = state.decoders[0];
+  session.close(); const count = sent.length, countFrames = frames.length;
+  const late = { closed: false, close() { this.closed = true; } };
+  decoder.output(late); decoder.onError(new Error('late'));
+  encoder.output({ type: 'key', byteLength: 1, copyTo() { throw new Error('should not copy'); } }, { type: 'key' });
+  encoder.error(new Error('late'));
+  assert.equal(late.closed, true); assert.equal(sent.length, count);
+  assert.equal(frames.length, countFrames); assert.equal(keyframeRequests.length, 0);
+});

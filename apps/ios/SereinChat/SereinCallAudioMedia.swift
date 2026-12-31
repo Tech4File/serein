@@ -293,9 +293,13 @@ final class SereinCallAudioMedia {
         guard !packets.isEmpty, packets.count <= 300 else { throw SereinCoreBridge.RatchetError.operationFailed }
         var next = nextObjectID
         for packet in packets {
+            // Sending suspends the main actor. A stopped leg must not resume
+            // publishing on a replacement connection or report stale readiness.
+            guard !closed else { return }
             guard packet.objectID == next else { throw SereinCoreBridge.RatchetError.operationFailed }
             try await controller.sendMediaObject(trackAlias: Self.publishAlias, membershipEpoch: membershipEpoch,
                                                  objectID: packet.objectID, encryptedFragment: packet.payload)
+            guard !closed else { return }
             next += 1
         }
         nextObjectID = next

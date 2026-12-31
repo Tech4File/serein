@@ -43,8 +43,8 @@ use std::{
     env,
     io::Read,
     net::SocketAddr,
-    sync::Arc,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -59,6 +59,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[allow(dead_code)] // Volatile hub remains testable while its non-QUIC HTTP routes are disabled.
 mod call_hub;
+#[allow(dead_code)]
+mod h3_call_connection;
 mod mail;
 mod push_delivery;
 mod push_http;
@@ -80,8 +82,6 @@ mod quic_transport;
 mod server_identity;
 #[allow(dead_code)] // Bridge helpers are partly test-only.
 mod webtransport_session;
-#[allow(dead_code)]
-mod h3_call_connection;
 
 use call_hub::{
     CallHub, ControlPayload, ControlRoute, MediaMode, PushPlatform, RingPlanEntry, RoutedMediaFrame,
@@ -220,7 +220,9 @@ impl QuicCallMediaSession {
         }
         // All shipped endpoints publish audio/video on aliases 1/2. Keep those
         // available even when subscription reaches the relay first.
-        if self.next_subscriber_alias < 2 { self.next_subscriber_alias = 2; }
+        if self.next_subscriber_alias < 2 {
+            self.next_subscriber_alias = 2;
+        }
         for _ in 0..=MAX_QUIC_CALL_MEDIA_ALIASES_PER_SESSION {
             self.next_subscriber_alias = self.next_subscriber_alias.wrapping_add(1);
             if self.next_subscriber_alias == 0 {
@@ -248,12 +250,11 @@ impl QuicCallMediaSession {
 
     /// Packetize one sender-key room frame for a subscriber alias, advancing the
     /// alias's bounded object-id counter by the exact fragment count.
-    fn packetize_room_for_subscriber(
-        &mut self,
-        alias: u64,
-        frame: &[u8],
-    ) -> Option<Vec<Vec<u8>>> {
-        let next = self.next_room_subscriber_object_id.entry(alias).or_insert(0);
+    fn packetize_room_for_subscriber(&mut self, alias: u64, frame: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let next = self
+            .next_room_subscriber_object_id
+            .entry(alias)
+            .or_insert(0);
         let packets = serein_core::call_room_packet::packetize_room_frame(frame, *next).ok()?;
         let advance = packets.len() as u64;
         *next = next.checked_add(advance)?;
@@ -321,7 +322,9 @@ impl QuicCallTicketStore {
         }
         let mut tickets = self.tickets.lock().ok()?;
         let hash = token_hash(token);
-        if tickets.get(&hash)?.browser_only != browser { return None; }
+        if tickets.get(&hash)?.browser_only != browser {
+            return None;
+        }
         let ticket = tickets.remove(&hash)?;
         (ticket.expires_at > now).then_some(ticket.context)
     }
@@ -506,7 +509,12 @@ struct WebPushSubscriptionInput {
 }
 
 impl WebPushSubscriptionInput {
-    fn parsed(&self) -> Result<serein_core::push_webpush::WebPushSubscription, serein_core::push_webpush::WebPushError> {
+    fn parsed(
+        &self,
+    ) -> Result<
+        serein_core::push_webpush::WebPushSubscription,
+        serein_core::push_webpush::WebPushError,
+    > {
         let subscription = serein_core::push_webpush::WebPushSubscription {
             endpoint: self.endpoint.trim().to_owned(),
             p256dh: self.p256dh.trim().to_owned(),
@@ -1016,8 +1024,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Arc::new(push_delivery::NoProviderTransport)
     };
+    info!(
+        provider = push_transport.provider(),
+        "call wake-up transport initialized"
+    );
     if !push_configured {
-        info!(state = push_transport_state, "call wake-ups will not be delivered by this process");
+        info!(
+            state = push_transport_state,
+            "call wake-ups will not be delivered by this process"
+        );
     }
     let state = AppState {
         peers: Arc::new(PeerMap::new()),
@@ -1098,7 +1113,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (Some(false), _) => native_commands_tx.send(command).await.is_ok(),
                     (None, browser) => {
                         let copy = match &command {
-                            C::RevokeDevice { device_id } => C::RevokeDevice { device_id: *device_id },
+                            C::RevokeDevice { device_id } => C::RevokeDevice {
+                                device_id: *device_id,
+                            },
                             _ => C::RevokeAll,
                         };
                         if let Some(browser) = browser {
@@ -1204,7 +1221,9 @@ fn quic_ticket_origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -
     // non-CORS custom header; authentication and active-session checks below
     // remain mandatory. A browser cannot send this header without preflight.
     let native_client = matches!(
-        headers.get("x-serein-native-client").and_then(|value| value.to_str().ok()),
+        headers
+            .get("x-serein-native-client")
+            .and_then(|value| value.to_str().ok()),
         Some("android-v1" | "ios-v1")
     );
     let allowed_web_origin =
@@ -1248,13 +1267,22 @@ async fn issue_quic_call_ticket(State(state): State<AppState>, headers: HeaderMa
             )
         }
     };
-    if browser && !state.webtransport.as_ref().is_some_and(|listener| {
-        headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(listener.origin.as_str())
-            && push_provider::unix_now() < listener.not_after
-    }) {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "browser calling is unavailable for this origin");
+    if browser
+        && !state.webtransport.as_ref().is_some_and(|listener| {
+            headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+                == Some(listener.origin.as_str())
+                && push_provider::unix_now() < listener.not_after
+        })
+    {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "browser calling is unavailable for this origin",
+        );
     }
-    let ticket = match state.quic_call_tickets.issue(&context, Instant::now(), browser) {
+    let ticket = match state
+        .quic_call_tickets
+        .issue(&context, Instant::now(), browser)
+    {
         Ok(ticket) => ticket,
         Err(()) => {
             return api_error(
@@ -1324,12 +1352,16 @@ async fn issue_quic_call_ticket(State(state): State<AppState>, headers: HeaderMa
 ///
 /// Every form is validated by the shared `CallEndpoint`, so a misconfiguration refuses to issue a
 /// ticket instead of pointing a call at a wrong destination.
-fn call_relay_endpoint(headers: &HeaderMap, quic_port: u16) -> Option<serein_core::call_endpoint::CallEndpoint> {
+fn call_relay_endpoint(
+    headers: &HeaderMap,
+    quic_port: u16,
+) -> Option<serein_core::call_endpoint::CallEndpoint> {
     use serein_core::call_endpoint::CallEndpoint;
     if let Ok(value) = env::var("SEREIN_QUIC_PUBLIC_ENDPOINT") {
         let value = value.trim();
         if !value.is_empty() {
-            return split_host_port(value).and_then(|(host, port)| CallEndpoint::new(host, port).ok());
+            return split_host_port(value)
+                .and_then(|(host, port)| CallEndpoint::new(host, port).ok());
         }
     }
     match env::var("SEREIN_QUIC_PUBLIC_HOST") {
@@ -1409,13 +1441,22 @@ async fn webtransport_binding(
         .filter(|origin| *origin == listener.origin.as_str())
         .map(str::to_owned)
     else {
-        return api_error(StatusCode::FORBIDDEN, "an allowlisted HTTPS origin is required");
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "an allowlisted HTTPS origin is required",
+        );
     };
     let Ok(challenge) = URL_SAFE_NO_PAD.decode(input.challenge.as_bytes()) else {
-        return api_error(StatusCode::BAD_REQUEST, "challenge must be canonical base64url");
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "challenge must be canonical base64url",
+        );
     };
     if challenge.len() != 32 || URL_SAFE_NO_PAD.encode(&challenge) != input.challenge {
-        return api_error(StatusCode::BAD_REQUEST, "challenge must be 32 canonical bytes");
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "challenge must be 32 canonical bytes",
+        );
     }
     let binding = serein_core::server_identity::WebTransportBinding {
         origin,
@@ -1436,7 +1477,10 @@ async fn webtransport_binding(
         );
     };
     (
-        [(header::CACHE_CONTROL, "no-store"), (header::CONTENT_TYPE, "application/json")],
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
         Json(serde_json::json!({
             "origin": binding.origin,
             "url": format!("https://{}{}", binding.authority, binding.path),
@@ -1483,9 +1527,9 @@ async fn server_identity_challenge(
 }
 
 fn frontend_web_root() -> PathBuf {
-    env::var_os("SEREIN_WEB_ROOT").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../frontend/web")
-    })
+    env::var_os("SEREIN_WEB_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../frontend/web"))
 }
 
 fn frontend_assets_available() -> bool {
@@ -1496,7 +1540,11 @@ fn frontend_assets_available() -> bool {
 }
 
 fn health_status(database_ready: bool) -> StatusCode {
-    if database_ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
+    if database_ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
 }
 
 fn health_payload(database_ready: bool, frontend_available: bool, email_configured: bool) -> Value {
@@ -1527,7 +1575,14 @@ fn health_with_call_relay(
     if let Some(components) = health.get_mut("components").and_then(Value::as_object_mut) {
         components.insert(
             "call_relay".to_owned(),
-            Value::String(if relay.enabled { "ready" } else { "unavailable" }.to_owned()),
+            Value::String(
+                if relay.enabled {
+                    "ready"
+                } else {
+                    "unavailable"
+                }
+                .to_owned(),
+            ),
         );
     }
     health["call_relay"] = relay.as_json();
@@ -1629,6 +1684,13 @@ async fn security_capabilities(State(state): State<AppState>) -> Json<Value> {
                 "shared_core_framing_and_keyframe_gate_no_capture_no_encode_no_transport",
             "cross_client_interoperability": "not_verified",
             "call_data_persistence": "none_by_design",
+            "call_media_suite_active": "v2_aes256gcm_chacha20poly1305",
+            "call_media_distinct_algorithms": true,
+            "call_media_suite_v2_aes256gcm_chacha20poly1305":
+                "source_implemented_unverified_pending_cargo_lock_and_builds",
+            "call_media_suite_negotiation": "implemented_in_shared_core_unverified",
+            "call_media_migration_policy":
+                serein_core::call_suite::CALL_SUITE_MIGRATION_POLICY_NAME,
             "group_from_live_call": "gated_off_group_key_cutover_transport_and_clients_pending",
             "n_party_pairwise_setup": "source_implemented_hub_gated_unverified",
             "group_room_epoch_protocol":
@@ -2357,35 +2419,68 @@ async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
     // Track aliases belong to a specific volatile room epoch. Reclaim ended or
     // superseded routes before allocating a new alias on a persistent transport.
     for session in media_sessions.values_mut() {
-        session.published_aliases.retain(|_, route| call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch));
-        session.subscribed_aliases.retain(|_, route| call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch));
-        session.published_room_aliases.retain(|_, route| call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch));
-        session.subscribed_room_aliases.retain(|_, route| call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch));
+        session.published_aliases.retain(|_, route| {
+            call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch)
+        });
+        session.subscribed_aliases.retain(|_, route| {
+            call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch)
+        });
+        session.published_room_aliases.retain(|_, route| {
+            call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch)
+        });
+        session.subscribed_room_aliases.retain(|_, route| {
+            call_hub.call_epoch(route.call_id).ok() == Some(route.membership_epoch)
+        });
         session.published_object_high_water.retain(|alias, _| {
             session.published_aliases.contains_key(alias)
                 || session.published_room_aliases.contains_key(alias)
         });
-        session.packet_reassemblers.retain(|alias, _| session.published_aliases.contains_key(alias));
-        session.room_packet_reassemblers.retain(|alias, _| session.published_room_aliases.contains_key(alias));
-        session.next_subscriber_object_id.retain(|alias, _| session.subscribed_aliases.contains_key(alias));
-        session.next_room_subscriber_object_id.retain(|alias, _| session.subscribed_room_aliases.contains_key(alias));
+        session
+            .packet_reassemblers
+            .retain(|alias, _| session.published_aliases.contains_key(alias));
+        session
+            .room_packet_reassemblers
+            .retain(|alias, _| session.published_room_aliases.contains_key(alias));
+        session
+            .next_subscriber_object_id
+            .retain(|alias, _| session.subscribed_aliases.contains_key(alias));
+        session
+            .next_room_subscriber_object_id
+            .retain(|alias, _| session.subscribed_room_aliases.contains_key(alias));
     }
     match request {
         quic_moq::MoqtRequest::Publish(message) => {
             if !message.parameters.is_empty() || !message.properties.is_empty() {
                 return quic_request_error(3, "unsupported publish parameters");
             }
-            if message.track.namespace.get(1).is_some_and(|field| field.as_slice() == b"rooms") {
+            if message
+                .track
+                .namespace
+                .get(1)
+                .is_some_and(|field| field.as_slice() == b"rooms")
+            {
                 let Ok(route) = authorize_quic_room_track(
-                    call_hub, directory, user_id, device_id, &message.track, true,
-                ).await else {
+                    call_hub,
+                    directory,
+                    user_id,
+                    device_id,
+                    &message.track,
+                    true,
+                )
+                .await
+                else {
                     return quic_request_error(1, "request is not authorized");
                 };
                 let duplicate_track = connections.get(&device_id).is_some_and(|(_, sessions)| {
                     sessions.keys().any(|publisher_connection| {
-                        media_sessions.get(publisher_connection).is_some_and(|session| {
-                            session.published_room_aliases.values().any(|published| *published == route)
-                        })
+                        media_sessions
+                            .get(publisher_connection)
+                            .is_some_and(|session| {
+                                session
+                                    .published_room_aliases
+                                    .values()
+                                    .any(|published| *published == route)
+                            })
                     })
                 });
                 let session = media_sessions.entry(connection_id.to_vec()).or_default();
@@ -2395,16 +2490,27 @@ async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
                 {
                     return quic_request_error(1, "request is not authorized");
                 }
-                session.published_room_aliases.insert(message.track_alias, route);
-                session.room_packet_reassemblers.entry(message.track_alias).or_default();
+                session
+                    .published_room_aliases
+                    .insert(message.track_alias, route);
+                session
+                    .room_packet_reassemblers
+                    .entry(message.track_alias)
+                    .or_default();
                 return RequestResponse::PublishOk(RequestOkMessage {
                     parameters: vec![],
                     properties: vec![],
                 });
             }
-            let Ok(route) =
-                authorize_quic_call_track(call_hub, directory, user_id, device_id, &message.track, true)
-                    .await
+            let Ok(route) = authorize_quic_call_track(
+                call_hub,
+                directory,
+                user_id,
+                device_id,
+                &message.track,
+                true,
+            )
+            .await
             else {
                 return quic_request_error(1, "request is not authorized");
             };
@@ -2441,10 +2547,22 @@ async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
             if !message.parameters.is_empty() {
                 return quic_request_error(3, "unsupported subscription parameters");
             }
-            if message.track.namespace.get(1).is_some_and(|field| field.as_slice() == b"rooms") {
+            if message
+                .track
+                .namespace
+                .get(1)
+                .is_some_and(|field| field.as_slice() == b"rooms")
+            {
                 let Ok(route) = authorize_quic_room_track(
-                    call_hub, directory, user_id, device_id, &message.track, false,
-                ).await else {
+                    call_hub,
+                    directory,
+                    user_id,
+                    device_id,
+                    &message.track,
+                    false,
+                )
+                .await
+                else {
                     return quic_request_error(1, "request is not authorized");
                 };
                 let session = media_sessions.entry(connection_id.to_vec()).or_default();
@@ -2470,9 +2588,15 @@ async fn authorize_quic_moqt_request<D: QuicCallMediaDirectory>(
                     properties: vec![],
                 });
             }
-            let Ok(route) =
-                authorize_quic_call_track(call_hub, directory, user_id, device_id, &message.track, false)
-                    .await
+            let Ok(route) = authorize_quic_call_track(
+                call_hub,
+                directory,
+                user_id,
+                device_id,
+                &message.track,
+                false,
+            )
+            .await
             else {
                 return quic_request_error(1, "request is not authorized");
             };
@@ -2537,10 +2661,7 @@ impl QuicCallMediaDirectory for PgCallMediaDirectory<'_> {
     /// the contact table. Media is only authorized while every member is still a live,
     /// unblocked contact of the caller — the same rule the control plane already applies.
     async fn call_roster_authorized(&self, call_id: Uuid) -> Result<bool, ()> {
-        let pairs = self
-            .call_hub
-            .authorization_pairs(call_id)
-            .map_err(|_| ())?;
+        let pairs = self.call_hub.authorization_pairs(call_id).map_err(|_| ())?;
         for (inviter, member) in pairs {
             let authorized = sqlx::query_scalar::<_, i64>("SELECT COUNT(*)::bigint FROM contacts c WHERE c.owner_id=$1 AND c.contact_id=$2 AND c.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM user_blocks b WHERE (b.owner_id=$1 AND b.blocked_user_id=c.contact_id) OR (b.owner_id=c.contact_id AND b.blocked_user_id=$1))")
                 .bind(inviter)
@@ -2583,7 +2704,8 @@ fn validate_quic_media_object(
     // for routing (the published alias already decided that): it must match the authorized
     // track and the fragment's authenticated header, so a publisher cannot label one track as
     // another and have the far endpoint decode it into the wrong pipeline.
-    let (declared, fragment_bytes) = serein_core::call_packet::decode_media_object(&object.payload).ok()?;
+    let (declared, fragment_bytes) =
+        serein_core::call_packet::decode_media_object(&object.payload).ok()?;
     if declared != media_object_track(track) {
         return None;
     }
@@ -2662,8 +2784,11 @@ fn framed_media_object(
         properties: None,
         end_of_group: false,
         status: None,
-        payload: serein_core::call_packet::encode_media_object(&media_object_track(track), fragment)
-            .expect("fixture fragment is bounded"),
+        payload: serein_core::call_packet::encode_media_object(
+            &media_object_track(track),
+            fragment,
+        )
+        .expect("fixture fragment is bounded"),
     }
 }
 
@@ -2695,7 +2820,10 @@ fn reassemble_quic_media_fragment(
     // dropped, or an attempt to overwrite an id the peer has already consumed. Neither may be
     // relayed: MOQT ids only move forward.
     if let Some(previous) = session.published_object_high_water.get(&publisher_alias) {
-        if fragment.object_id().is_some_and(|object_id| object_id < *previous) {
+        if fragment
+            .object_id()
+            .is_some_and(|object_id| object_id < *previous)
+        {
             return Ok(None);
         }
     }
@@ -2890,8 +3018,7 @@ fn validate_quic_room_media_object(
     {
         return Err(());
     }
-    let parsed =
-        serein_core::call_room_packet::parse_room_fragment(fragment).map_err(|_| ())?;
+    let parsed = serein_core::call_room_packet::parse_room_fragment(fragment).map_err(|_| ())?;
     if object.object_id != parsed.object_id() {
         return Err(());
     }
@@ -3034,10 +3161,11 @@ async fn forward_queued_media_frames(
     media_sessions: &mut HashMap<Vec<u8>, QuicCallMediaSession>,
     commands: &tokio::sync::mpsc::Sender<quic_server::QuicServerCommand>,
 ) -> bool {
-    let frames = match call_hub_ref.poll_media_frames(device_id, call_hub::MAX_MEDIA_FRAMES_PER_DEVICE) {
-        Ok(frames) => frames,
-        Err(_) => return true,
-    };
+    let frames =
+        match call_hub_ref.poll_media_frames(device_id, call_hub::MAX_MEDIA_FRAMES_PER_DEVICE) {
+            Ok(frames) => frames,
+            Err(_) => return true,
+        };
     for frame in frames {
         let route = AuthorizedCallTrack {
             call_id: frame.call_id,
@@ -3089,11 +3217,12 @@ async fn forward_queued_room_media_frames(
     media_sessions: &mut HashMap<Vec<u8>, QuicCallMediaSession>,
     commands: &tokio::sync::mpsc::Sender<quic_server::QuicServerCommand>,
 ) -> bool {
-    let frames =
-        match call_hub_ref.poll_room_media_frames(device_id, call_hub::MAX_MEDIA_FRAMES_PER_DEVICE) {
-            Ok(frames) => frames,
-            Err(_) => return true,
-        };
+    let frames = match call_hub_ref
+        .poll_room_media_frames(device_id, call_hub::MAX_MEDIA_FRAMES_PER_DEVICE)
+    {
+        Ok(frames) => frames,
+        Err(_) => return true,
+    };
     for frame in frames {
         let route = AuthorizedRoomTrack {
             call_id: frame.call_id,
@@ -3110,16 +3239,18 @@ async fn forward_queued_room_media_frames(
                     .find_map(|(alias, subscribed)| (*subscribed == route).then_some(*alias))
             });
             let Some(alias) = alias else { continue };
-            let packets = media_sessions
-                .get_mut(connection_id)
-                .and_then(|session| session.packetize_room_for_subscriber(alias, &frame.ciphertext));
+            let packets = media_sessions.get_mut(connection_id).and_then(|session| {
+                session.packetize_room_for_subscriber(alias, &frame.ciphertext)
+            });
             let Some(packets) = packets else { continue };
             for packet in packets {
                 let parsed = match serein_core::call_room_packet::parse_room_fragment(&packet) {
                     Ok(parsed) => parsed,
                     Err(_) => continue,
                 };
-                let Some(object_id) = parsed.object_id() else { continue };
+                let Some(object_id) = parsed.object_id() else {
+                    continue;
+                };
                 let object_track = serein_core::call_room_packet::RoomObjectTrack {
                     media_kind: frame.media_kind,
                     call_id: *frame.call_id.as_bytes(),
@@ -3283,11 +3414,6 @@ async fn dispatch_quic_call_control(
     Ok(())
 }
 
-/// Which control messages can create a new ringing invitation, and for which call.
-fn signed_call_wake_target(wire: &[u8]) -> Option<Uuid> {
-    signed_call_wake_plan(wire).map(|(call_id, _)| call_id)
-}
-
 fn signed_call_wake_plan(wire: &[u8]) -> Option<(Uuid, Option<Uuid>)> {
     let envelope = serein_core::call_control::SignedCallControl::decode(wire).ok()?;
     match envelope.kind() {
@@ -3296,7 +3422,10 @@ fn signed_call_wake_plan(wire: &[u8]) -> Option<(Uuid, Option<Uuid>)> {
         }
         serein_core::call_control::CallControlKind::AddMember => {
             let target_user = decode_add_member_body(envelope.body())?;
-            Some((Uuid::from_bytes(*envelope.call_id()), Some(Uuid::from_bytes(target_user))))
+            Some((
+                Uuid::from_bytes(*envelope.call_id()),
+                Some(Uuid::from_bytes(target_user)),
+            ))
         }
         _ => None,
     }
@@ -3306,12 +3435,20 @@ fn signed_call_wake_plan(wire: &[u8]) -> Option<(Uuid, Option<Uuid>)> {
 /// Never block the authenticated dispatcher on this I/O or persist its ring state.
 fn ring_new_invitation(state: &AppState, call_id: Uuid, invitee_user_id: Option<Uuid>) {
     static DELIVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let Ok(slot) = DELIVERY_SLOTS.try_acquire() else { return; };
+    let Ok(slot) = DELIVERY_SLOTS.try_acquire() else {
+        return;
+    };
     let state = state.clone();
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        let Ok(plan) = state.call_hub.begin_ringing_for(call_id, invitee_user_id) else { return; };
+        let Ok(plan) = state.call_hub.begin_ringing_for(call_id, invitee_user_id) else {
+            return;
+        };
         let report = push_delivery::deliver_plan(state.push_transport.as_ref(), &plan);
+        tracing::debug!(
+            delivered = report.any_delivered(),
+            "call wake-up delivery attempt completed"
+        );
         queue_transient_ring_failures(&state, call_id, &plan, &report);
     });
 }
@@ -3334,13 +3471,20 @@ async fn drive_ring_retries(state: AppState) {
                     worker.call_hub.claim_ring(entry.device_id, &nonce) == Ok(entry.call_id)
                 });
                 let outcome = if still_pending {
-                    worker.push_transport.deliver(entry.device_id, entry.platform, &entry.payload)
+                    worker
+                        .push_transport
+                        .deliver(entry.device_id, entry.platform, &entry.payload)
                 } else {
                     Err(push_delivery::PushDeliveryError::Rejected)
                 };
-                worker.push_retry.blocking_lock().finish(&entry, outcome, push_provider::unix_now());
+                worker.push_retry.blocking_lock().finish(
+                    &entry,
+                    outcome,
+                    push_provider::unix_now(),
+                );
             }
-        }).await;
+        })
+        .await;
     }
 }
 
@@ -3376,16 +3520,26 @@ fn queue_transient_ring_failures(
     let Ok(mut queue) = state.push_retry.try_lock() else {
         return;
     };
-    let queued = queue.absorb(call_id, report, &payloads, &nonces, push_provider::unix_now());
+    let queued = queue.absorb(
+        call_id,
+        report,
+        &payloads,
+        &nonces,
+        push_provider::unix_now(),
+    );
     if queued > 0 {
         info!(queued, "ring wake-ups queued for retry");
     }
 }
 
 /// Decode the URL-safe unpadded nonce the hub put in a plan.
-fn decode_ring_nonce(value: &str) -> Option<[u8; serein_core::push_ringing::RING_PUSH_NONCE_BYTES]> {
+fn decode_ring_nonce(
+    value: &str,
+) -> Option<[u8; serein_core::push_ringing::RING_PUSH_NONCE_BYTES]> {
     use base64::Engine as _;
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(value.as_bytes()).ok()?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(value.as_bytes())
+        .ok()?;
     <[u8; serein_core::push_ringing::RING_PUSH_NONCE_BYTES]>::try_from(raw).ok()
 }
 
@@ -3451,7 +3605,10 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
                     }
                     None
                 }
-                _ => Some(serein_core::media_negotiation::parse_accept_intent(envelope.body()).map_err(|_| ())?),
+                _ => Some(
+                    serein_core::media_negotiation::parse_accept_intent(envelope.body())
+                        .map_err(|_| ())?,
+                ),
             };
             let route = call_hub
                 .invitation_route(call_id, sender_user_id, sender_device_id)
@@ -3473,9 +3630,7 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
             match envelope.kind() {
                 CallControlKind::AcceptCall => {
                     let intent = accept_intent.ok_or(())?;
-                    let mode = call_hub
-                        .call_media_mode(call_id)
-                        .map_err(|_| ())?;
+                    let mode = call_hub.call_media_mode(call_id).map_err(|_| ())?;
                     let negotiated = serein_core::media_negotiation::negotiate_accept(
                         if mode == call_hub::MediaMode::Video {
                             serein_core::call_media::MediaKind::Video
@@ -3559,14 +3714,21 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
             .map_err(|_| ())
         }
         CallControlKind::AddMember => {
-            let target_user_id = Uuid::from_bytes(decode_add_member_body(envelope.body()).ok_or(())?);
+            let target_user_id =
+                Uuid::from_bytes(decode_add_member_body(envelope.body()).ok_or(())?);
             if target_user_id == sender_user_id {
                 return Err(());
             }
             // An invitation is addressed to an eligible device of the new contact,
             // not to an existing room member. Keep the joined-media route strict.
             let call = call_hub.active_media_call(call_id).map_err(|_| ())?;
-            let route = call.add_member_route(sender_user_id, sender_device_id, target_user_id, recipient_device_id)
+            let route = call
+                .add_member_route(
+                    sender_user_id,
+                    sender_device_id,
+                    target_user_id,
+                    recipient_device_id,
+                )
                 .map_err(|_| ())?;
             validate_call_control_envelope(wire, call_id, sender_device_id, route, &signing_key)
                 .map_err(|_| ())?;
@@ -3577,8 +3739,12 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
             // to the account's currently eligible devices. The signed envelope names
             // one of those devices; the hub rings all eligible devices and lets the
             // first authenticated answer claim the account's one seat atomically.
-            let targets = directory.create_targets(sender_user_id, &[target_user_id]).await?;
-            let Some((_, devices)) = targets.into_iter().find(|(user, _)| *user == target_user_id)
+            let targets = directory
+                .create_targets(sender_user_id, &[target_user_id])
+                .await?;
+            let Some((_, devices)) = targets
+                .into_iter()
+                .find(|(user, _)| *user == target_user_id)
             else {
                 return Err(());
             };
@@ -3631,14 +3797,8 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
                     envelope.membership_epoch(),
                 )
                 .map_err(|_| ())?;
-            validate_call_control_envelope(
-                wire,
-                call_id,
-                sender_device_id,
-                route,
-                &signing_key,
-            )
-            .map_err(|_| ())?;
+            validate_call_control_envelope(wire, call_id, sender_device_id, route, &signing_key)
+                .map_err(|_| ())?;
             let payload_b64 = URL_SAFE_NO_PAD.encode(wire);
             let nonce = *envelope.nonce();
             match message {
@@ -3677,9 +3837,8 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
                         tip
                     } else {
                         let mut predecessor = Vec::new();
-                        for (user_id, device_id) in call_hub
-                            .joined_devices(call_id)
-                            .map_err(|_| ())?
+                        for (user_id, device_id) in
+                            call_hub.joined_devices(call_id).map_err(|_| ())?
                         {
                             let jwk = directory
                                 .signing_key(user_id, device_id)
@@ -3740,12 +3899,13 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
                     let sec1 = call_signing_sec1(&signing_key).ok_or(())?;
                     let verifying = VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| ())?;
                     let signature = P256Signature::from_slice(&body.signature).map_err(|_| ())?;
-                    let signing_bytes =
-                        serein_core::call_room_candidate::room_ready_signing_bytes(
-                            &body.commitment,
-                            sender_device_id.as_bytes(),
-                        );
-                    verifying.verify(&signing_bytes, &signature).map_err(|_| ())?;
+                    let signing_bytes = serein_core::call_room_candidate::room_ready_signing_bytes(
+                        &body.commitment,
+                        sender_device_id.as_bytes(),
+                    );
+                    verifying
+                        .verify(&signing_bytes, &signature)
+                        .map_err(|_| ())?;
                     call_hub
                         .record_and_relay_room_ready(
                             call_id,
@@ -3760,18 +3920,16 @@ async fn dispatch_quic_call_control_with_directory<D: QuicCallControlDirectory>(
                         )
                         .map_err(|_| ())?;
                 }
-                RoomControlMessage::Commit(body) => {
-                    call_hub
-                        .commit_room_stage(
-                            call_id,
-                            sender_user_id,
-                            sender_device_id,
-                            recipient_device_id,
-                            &body,
-                            payload_b64,
-                        )
-                        .map_err(|_| ())?
-                }
+                RoomControlMessage::Commit(body) => call_hub
+                    .commit_room_stage(
+                        call_id,
+                        sender_user_id,
+                        sender_device_id,
+                        recipient_device_id,
+                        &body,
+                        payload_b64,
+                    )
+                    .map_err(|_| ())?,
             }
             Ok(())
         }
@@ -4030,7 +4188,9 @@ async fn pump_quic_call_events(
             .is_some_and(|(_, sessions)| sessions.is_empty())
         {
             connections.remove(&device_id);
-            state.call_hub.note_device_disconnected_everywhere(user_id, device_id);
+            state
+                .call_hub
+                .note_device_disconnected_everywhere(user_id, device_id);
         }
     }
     let live_connections = connections
@@ -4056,7 +4216,9 @@ async fn pump_quic_call_events(
             // authenticated call transports alive on stale session state.
             media_sessions.clear();
             for (device_id, (user_id, sessions)) in connections.drain() {
-                state.call_hub.note_device_disconnected_everywhere(user_id, device_id);
+                state
+                    .call_hub
+                    .note_device_disconnected_everywhere(user_id, device_id);
                 for connection_id in sessions.into_keys() {
                     if commands
                         .send(quic_server::QuicServerCommand::Close { connection_id })
@@ -4103,7 +4265,9 @@ async fn pump_quic_call_events(
             if sessions.is_empty() {
                 let user_id = *user_id;
                 connections.remove(&device_id);
-                state.call_hub.note_device_disconnected_everywhere(user_id, device_id);
+                state
+                    .call_hub
+                    .note_device_disconnected_everywhere(user_id, device_id);
                 continue;
             }
         }
@@ -4122,8 +4286,14 @@ async fn pump_quic_call_events(
             return false;
         }
 
-        if !forward_queued_media_frames(&state.call_hub, device_id, sessions, media_sessions, commands)
-            .await
+        if !forward_queued_media_frames(
+            &state.call_hub,
+            device_id,
+            sessions,
+            media_sessions,
+            commands,
+        )
+        .await
         {
             return false;
         }
@@ -4152,7 +4322,10 @@ async fn quic_auth_dispatch_loop(
     let mut connections = QuicCallConnections::new();
     let mut media_sessions = HashMap::<Vec<u8>, QuicCallMediaSession>::new();
     // One read-only directory handle for the whole loop: it borrows the pool, not the state.
-    let media_directory = PgCallMediaDirectory { db: &state.db, call_hub: &state.call_hub };
+    let media_directory = PgCallMediaDirectory {
+        db: &state.db,
+        call_hub: &state.call_hub,
+    };
     let mut delivery = tokio::time::interval(Duration::from_millis(100));
     delivery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -4366,7 +4539,8 @@ fn webtransport_listener_config_from_env(
     if values.iter().all(Option::is_none) {
         return Ok(None);
     }
-    let [Some(listen), Some(authority), Some(origin), Some(cert), Some(key), Some(not_after)] = values
+    let [Some(listen), Some(authority), Some(origin), Some(cert), Some(key), Some(not_after)] =
+        values
     else {
         return Err(std::io::Error::other(format!(
             "{} must be configured together",
@@ -4419,8 +4593,8 @@ fn webtransport_listener_config_from_env(
 }
 const WEBTRANSPORT_CALL_PATH: &str = "/serein/webtransport/v1";
 
-fn quic_listener_config_from_env(
-) -> Result<Option<QuicListenerConfig>, Box<dyn std::error::Error>> {
+fn quic_listener_config_from_env() -> Result<Option<QuicListenerConfig>, Box<dyn std::error::Error>>
+{
     let bind = env::var("SEREIN_QUIC_LISTEN_ADDR").ok();
     let cert = env::var("SEREIN_QUIC_TLS_CERT_PEM").ok();
     let key = env::var("SEREIN_QUIC_TLS_KEY_PEM").ok();
@@ -5278,11 +5452,13 @@ impl push_provider::TokenDirectory for PgTokenDirectory {
         let db = self.db.clone();
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
-                let _ = sqlx::query("DELETE FROM device_push_tokens WHERE device_id=$1 AND platform=$2")
-                    .bind(device_id)
-                    .bind(column)
-                    .execute(&db)
-                    .await;
+                let _ = sqlx::query(
+                    "DELETE FROM device_push_tokens WHERE device_id=$1 AND platform=$2",
+                )
+                .bind(device_id)
+                .bind(column)
+                .execute(&db)
+                .await;
             })
         });
     }
@@ -5327,7 +5503,9 @@ async fn register_push_endpoint(
     if webpush.is_some()
         && !matches!(
             platform,
-            call_hub::PushPlatform::Android | call_hub::PushPlatform::Ios | call_hub::PushPlatform::Browser
+            call_hub::PushPlatform::Android
+                | call_hub::PushPlatform::Ios
+                | call_hub::PushPlatform::Browser
         )
     {
         return api_error(
@@ -5352,7 +5530,10 @@ async fn register_push_endpoint(
         .register_push_endpoint(ctx.device_id, platform)
         .is_err()
     {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "push registration unavailable");
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "push registration unavailable",
+        );
     }
     let column = match platform {
         call_hub::PushPlatform::Ios => "ios",
@@ -5364,15 +5545,22 @@ async fn register_push_endpoint(
     // provider, overwritten in place, with nothing about a call in it. The Web Push row keeps the
     // endpoint and the two keys as JSON because all three are needed to send one message.
     let stored = match (input.token.as_deref(), webpush.as_ref()) {
-        (Some(token), None) if matches!(platform, call_hub::PushPlatform::Ios | call_hub::PushPlatform::Android) => {
+        (Some(token), None)
+            if matches!(
+                platform,
+                call_hub::PushPlatform::Ios | call_hub::PushPlatform::Android
+            ) =>
+        {
             Some(token.to_owned())
         }
-        (None, Some(subscription)) => Some(serde_json::json!({
-            "endpoint": subscription.endpoint,
-            "p256dh": subscription.p256dh,
-            "auth": subscription.auth,
-        })
-        .to_string()),
+        (None, Some(subscription)) => Some(
+            serde_json::json!({
+                "endpoint": subscription.endpoint,
+                "p256dh": subscription.p256dh,
+                "auth": subscription.auth,
+            })
+            .to_string(),
+        ),
         _ => None,
     };
     let token_stored = stored.is_some();
@@ -5405,7 +5593,10 @@ async fn clear_push_endpoint(State(state): State<AppState>, headers: HeaderMap) 
         Err(response) => return response,
     };
     if state.call_hub.clear_push_endpoint(ctx.device_id).is_err() {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "push registration unavailable");
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "push registration unavailable",
+        );
     }
     // Notifications off, or signing out: the credential goes with the registration. A token
     // kept after the device asked to stop being woken is exactly the thing this endpoint exists
@@ -5416,7 +5607,10 @@ async fn clear_push_endpoint(State(state): State<AppState>, headers: HeaderMap) 
         .await
         .is_err()
     {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "push registration unavailable");
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "push registration unavailable",
+        );
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -5438,15 +5632,21 @@ async fn claim_ring(
     let Some(nonce) = decode_ring_nonce(&input.nonce).filter(|nonce| *nonce != [0; 16]) else {
         return api_error(StatusCode::BAD_REQUEST, "invalid ring nonce");
     };
-    let Ok(invitation) = state.call_hub.claim_ring_event(ctx.user_id, ctx.device_id, &nonce) else {
+    let Ok(invitation) = state
+        .call_hub
+        .claim_ring_event(ctx.user_id, ctx.device_id, &nonce)
+    else {
         return api_error(StatusCode::NOT_FOUND, "no ringing invitation");
     };
     let mut response = Json(ClaimRingResponse {
         call_id: invitation.call_id,
         media_mode: invitation.media_mode,
         invitation,
-    }).into_response();
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    })
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -6436,10 +6636,9 @@ fn call_hub_error(error: call_hub::HubError) -> Response {
             "call state does not allow this action",
         ),
         // One active call per account: the account is already inside another call.
-        call_hub::HubError::AccountBusy => api_error(
-            StatusCode::CONFLICT,
-            "account is already in another call",
-        ),
+        call_hub::HubError::AccountBusy => {
+            api_error(StatusCode::CONFLICT, "account is already in another call")
+        }
     }
 }
 
@@ -8938,18 +9137,18 @@ async fn handle_socket(socket: WebSocket, state: AppState, ctx: AuthContext) {
 mod tests {
     use super::call_hub::{CallHub, ControlPayload, EventKind, MediaMode, RoutedMediaFrame};
     use super::{
-        account_unique_conflict, cooldown_seconds, http_call_control_removed,
-        decode_call_create_request, deliver_quic_call_hub_events,
-        dispatch_quic_call_control_with_directory, history_page_limit, normalise_username,
-        normalize_web_origin, p256_key_bundle_fingerprint, parse_web_origins, quic_moq,
-        quic_server, quic_setup_session_token, quic_ticket_origin_allowed,
-        registration_password_requirements, take_quic_setup_session_token, token_hash,
-        valid_ciphertext_parts, valid_email, valid_font_scale, valid_session_token, valid_theme,
-        valid_username, validate_call_control_envelope, AuthContext, ControlRoute,
-        CreateTransferInput, DevicePublicKeyInput, Instant, LoginInput, P256PublicJwk,
-        QuicCallControlDirectory, QuicCallMediaDirectory, QuicCallTicketStore, QuicCallMediaSession,
-        TransferDeviceEnvelope, VerifyLoginInput, QUIC_CALL_TICKET_TTL,
-        SEREIN_CALL_CONTROL_MOQT_TYPE, SEREIN_CALL_EVENT_MOQT_TYPE,
+        account_unique_conflict, cooldown_seconds, decode_call_create_request,
+        deliver_quic_call_hub_events, dispatch_quic_call_control_with_directory,
+        history_page_limit, http_call_control_removed, normalise_username, normalize_web_origin,
+        p256_key_bundle_fingerprint, parse_web_origins, quic_moq, quic_server,
+        quic_setup_session_token, quic_ticket_origin_allowed, registration_password_requirements,
+        take_quic_setup_session_token, token_hash, valid_ciphertext_parts, valid_email,
+        valid_font_scale, valid_session_token, valid_theme, valid_username,
+        validate_call_control_envelope, AuthContext, ControlRoute, CreateTransferInput,
+        DevicePublicKeyInput, Instant, LoginInput, P256PublicJwk, QuicCallControlDirectory,
+        QuicCallMediaDirectory, QuicCallMediaSession, QuicCallTicketStore, TransferDeviceEnvelope,
+        VerifyLoginInput, QUIC_CALL_TICKET_TTL, SEREIN_CALL_CONTROL_MOQT_TYPE,
+        SEREIN_CALL_EVENT_MOQT_TYPE,
     };
     use aes_gcm::{
         aead::{Aead, KeyInit, Payload},
@@ -10036,46 +10235,101 @@ mod tests {
             target_device: Uuid,
         }
         impl QuicCallControlDirectory for AddDirectory<'_> {
-            async fn signing_key(&self, user: Uuid, device: Uuid) -> Result<Option<P256PublicJwk>, ()> {
+            async fn signing_key(
+                &self,
+                user: Uuid,
+                device: Uuid,
+            ) -> Result<Option<P256PublicJwk>, ()> {
                 self.pair.signing_key(user, device).await
             }
             async fn active_device_owner(&self, device: Uuid) -> Result<Option<Uuid>, ()> {
-                if device == self.target_device { return Ok(Some(self.target_user)); }
+                if device == self.target_device {
+                    return Ok(Some(self.target_user));
+                }
                 self.pair.active_device_owner(device).await
             }
-            async fn create_targets(&self, sender: Uuid, targets: &[Uuid]) -> Result<Vec<(Uuid, Vec<Uuid>)>, ()> {
-                if sender != self.pair.caller_user_id || targets != [self.target_user] { return Err(()); }
+            async fn create_targets(
+                &self,
+                sender: Uuid,
+                targets: &[Uuid],
+            ) -> Result<Vec<(Uuid, Vec<Uuid>)>, ()> {
+                if sender != self.pair.caller_user_id || targets != [self.target_user] {
+                    return Err(());
+                }
                 Ok(vec![(self.target_user, vec![self.target_device])])
             }
-            async fn relationships_authorized(&self, caller: Uuid, recipients: &[Uuid]) -> Result<bool, ()> {
+            async fn relationships_authorized(
+                &self,
+                caller: Uuid,
+                recipients: &[Uuid],
+            ) -> Result<bool, ()> {
                 self.pair.relationships_authorized(caller, recipients).await
             }
         }
-        let third = AddDirectory { pair: &directory, target_user: Uuid::from_u128(0x701), target_device: Uuid::from_u128(0x702) };
+        let third = AddDirectory {
+            pair: &directory,
+            target_user: Uuid::from_u128(0x701),
+            target_device: Uuid::from_u128(0x702),
+        };
         hub.poll(caller_device_id).unwrap();
         hub.poll(callee_device_id).unwrap();
-        let add = |epoch, target_device| signed_test_call_control(
-            &key, CallControlKind::AddMember, call_id,
-            ControlRoute { membership_epoch: epoch, sender_device_id: caller_device_id, recipient_device_id: target_device },
-            [0x67; 32], serein_core::call_control::encode_add_member_body(*third.target_user.as_bytes()).to_vec(),
-        );
+        let add = |epoch, target_device| {
+            signed_test_call_control(
+                &key,
+                CallControlKind::AddMember,
+                call_id,
+                ControlRoute {
+                    membership_epoch: epoch,
+                    sender_device_id: caller_device_id,
+                    recipient_device_id: target_device,
+                },
+                [0x67; 32],
+                serein_core::call_control::encode_add_member_body(*third.target_user.as_bytes())
+                    .to_vec(),
+            )
+        };
         let valid = add(2, third.target_device);
         assert_eq!(
-            super::signed_call_wake_target(&valid),
+            super::signed_call_wake_plan(&valid),
             Some((call_id, Some(third.target_user)))
         );
-        dispatch_quic_call_control_with_directory(&hub, &third, caller_user_id, caller_device_id, &valid)
-            .await.expect("valid AddMember invites third contact without dropping existing call");
-        for invalid in [add(1, third.target_device), add(2, Uuid::from_u128(0x703)), add(2, callee_device_id)] {
-            assert!(dispatch_quic_call_control_with_directory(&hub, &third, caller_user_id, caller_device_id, &invalid).await.is_err());
+        dispatch_quic_call_control_with_directory(
+            &hub,
+            &third,
+            caller_user_id,
+            caller_device_id,
+            &valid,
+        )
+        .await
+        .expect("valid AddMember invites third contact without dropping existing call");
+        for invalid in [
+            add(1, third.target_device),
+            add(2, Uuid::from_u128(0x703)),
+            add(2, callee_device_id),
+        ] {
+            assert!(dispatch_quic_call_control_with_directory(
+                &hub,
+                &third,
+                caller_user_id,
+                caller_device_id,
+                &invalid
+            )
+            .await
+            .is_err());
         }
         assert_eq!(hub.active_media_call(call_id).unwrap(), active_call);
         let third_events = hub.poll(third.target_device).unwrap();
-        assert!(third_events.iter().any(|event| event.kind == EventKind::Invite && event.call_id == call_id));
+        assert!(third_events
+            .iter()
+            .any(|event| event.kind == EventKind::Invite && event.call_id == call_id));
         let caller_events = hub.poll(caller_device_id).unwrap();
-        assert!(caller_events.iter().any(|event| event.kind == EventKind::ParticipantInvited && event.call_id == call_id));
+        assert!(caller_events
+            .iter()
+            .any(|event| event.kind == EventKind::ParticipantInvited && event.call_id == call_id));
         let callee_events = hub.poll(callee_device_id).unwrap();
-        assert!(callee_events.iter().any(|event| event.kind == EventKind::ParticipantInvited && event.call_id == call_id));
+        assert!(callee_events
+            .iter()
+            .any(|event| event.kind == EventKind::ParticipantInvited && event.call_id == call_id));
     }
 
     #[tokio::test]
@@ -10675,7 +10929,10 @@ mod tests {
         let mut connections = HashMap::new();
         connections.insert(
             sender_device,
-            (sender_user, HashMap::from([(b"sender".to_vec(), Vec::new())])),
+            (
+                sender_user,
+                HashMap::from([(b"sender".to_vec(), Vec::new())]),
+            ),
         );
         connections.insert(
             recipient_device,
@@ -10874,13 +11131,8 @@ mod tests {
         let mut server_completed = None;
         for payload in packets.iter().rev() {
             let fragment = serein_core::call_packet::parse_fragment(payload).unwrap();
-            let object = super::framed_media_object(
-                4,
-                12,
-                fragment.object_id().unwrap(),
-                route,
-                payload,
-            );
+            let object =
+                super::framed_media_object(4, 12, fragment.object_id().unwrap(), route, payload);
             let authorized = super::validate_quic_media_object(&object, route, sender).unwrap();
             assert!(authorized.fragmented);
             assert_eq!(authorized.frame.sequence, 23);
@@ -10888,7 +11140,10 @@ mod tests {
             // before reassembly, so the test does the same rather than reassembling raw objects.
             let (declared, fragment) =
                 serein_core::call_packet::decode_media_object(&object.payload).unwrap();
-            assert_eq!(declared.media_kind, serein_core::call_packet::MEDIA_KIND_VIDEO);
+            assert_eq!(
+                declared.media_kind,
+                serein_core::call_packet::MEDIA_KIND_VIDEO
+            );
             completed = receiver.push(fragment, 100).unwrap().or(completed);
             server_completed =
                 super::reassemble_quic_media_fragment(&mut server_session, 4, fragment)
@@ -11011,7 +11266,10 @@ mod tests {
                     recipient_user,
                     route,
                     kind,
-                    ControlPayload { nonce, payload_b64: URL_SAFE_NO_PAD.encode(&wire) },
+                    ControlPayload {
+                        nonce,
+                        payload_b64: URL_SAFE_NO_PAD.encode(&wire),
+                    },
                 )
                 .unwrap();
             (ready, wire)
@@ -11182,6 +11440,48 @@ mod tests {
         assert!(
             send_setup(
                 callee_user,
+                callee_device,
+                caller_device,
+                &callee_key,
+                &callee_public,
+                CallControlKind::KeyConfirmation,
+                callee_confirmation_wire,
+                6,
+            )
+            .0
+        );
+        // Re-parse the routed payloads as the receiving endpoints do, and verify
+        // the complete cryptographic confirmation before enabling media.
+        assert!(caller_established.verify_peer_key_confirmation(
+            &CallKeyConfirmation::from_bytes(*callee_confirmation.as_bytes()).unwrap()
+        ));
+        assert!(callee_established.verify_peer_key_confirmation(
+            &CallKeyConfirmation::from_bytes(*caller_confirmation.as_bytes()).unwrap()
+        ));
+
+        // The lifecycle gate changes the active epoch only after both directional
+        // shares, matching transcript hashes and both endpoint confirmations.
+        hub.complete_authenticated_setup(call_id, callee_user, callee_device)
+            .unwrap();
+        let active = hub.active_media_call(call_id).unwrap();
+        assert_eq!(active.membership_epoch, 2);
+        assert_eq!(
+            active.joined_members,
+            vec![(caller_user, caller_device), (callee_user, callee_device)]
+        );
+
+        let mut endpoint_media = caller_established
+            .create_media_session(
+                *caller_device.as_bytes(),
+                *callee_device.as_bytes(),
+                0,
+                MediaKind::Video as u8,
+            )
+            .unwrap();
+        let plaintext = vec![0x5a; 2_048];
+        let ciphertext = endpoint_media.encrypt(&plaintext).unwrap();
+        let route = super::call_hub::parse_media_frame_route(&ciphertext).unwrap();
+        assert!(hub
             .relay_media_frame(RoutedMediaFrame {
                 call_id,
                 membership_epoch: active.membership_epoch,
@@ -11216,7 +11516,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(checked.frame.sequence, route.sequence);
-            let (_, fragment) = serein_core::call_packet::decode_media_object(&object.payload).unwrap();
+            let (_, fragment) =
+                serein_core::call_packet::decode_media_object(&object.payload).unwrap();
             reconstructed = reassembled.push(fragment, 10).unwrap().or(reconstructed);
         }
         assert_eq!(reconstructed, Some(ciphertext));
@@ -11372,7 +11673,10 @@ mod tests {
             .await
             .expect("tombstone body");
         let text = String::from_utf8(body.to_vec()).expect("utf8 body");
-        assert!(text.contains("QUIC/MOQT"), "tombstone must name the real transport");
+        assert!(
+            text.contains("QUIC/MOQT"),
+            "tombstone must name the real transport"
+        );
         assert!(
             text.contains("/api/v1/quic/session-ticket"),
             "tombstone must point callers at the supported session bootstrap"
@@ -11618,7 +11922,7 @@ mod tests {
         // refused must not wake anybody.
         let dispatch = source
             .split_once("async fn dispatch_quic_call_control(")
-            .and_then(|(_, tail)| tail.split_once("fn signed_call_wake_target"))
+            .and_then(|(_, tail)| tail.split_once("fn signed_call_wake_plan"))
             .map(|(body, _)| body)
             .expect("dispatch wrapper boundaries exist");
         assert!(dispatch.contains(".await?;"));
@@ -11665,7 +11969,9 @@ mod tests {
         assert!(source.contains("token_stored: stored.is_some()"));
         // A wake-up is only *reported* as delivered when the provider accepted it. A transient
         // failure is queued instead, and the retry has to succeed on its own terms.
-        assert!(delivery.contains("Only a provider-accepted push is reported as a delivered wake-up"));
+        assert!(
+            delivery.contains("Only a provider-accepted push is reported as a delivered wake-up")
+        );
         assert!(delivery.contains("Err(error) => {") && delivery.contains("report.failed += 1"));
 
         // The retry queue is real, bounded, and never rings a finished call.
@@ -11677,14 +11983,19 @@ mod tests {
         // Bounded: the last retry must land while the invitation is still claimable.
         assert!(retry.contains("pub const RETRY_DELAYS_SECS: &[u64] = &[1, 2, 4];"));
         assert!(retry.contains("pub const RING_FRESHNESS_SECS: u64 = 60;"));
-        assert!(retry.contains("now.saturating_sub(entry.first_attempt_epoch_secs) < RING_FRESHNESS_SECS"));
+        assert!(retry
+            .contains("now.saturating_sub(entry.first_attempt_epoch_secs) < RING_FRESHNESS_SECS"));
         // Selective: a refusal is terminal, an unreachable provider is not.
-        assert!(retry.contains("Err(PushDeliveryError::Rejected)") || retry.contains("not_retryable"));
+        assert!(
+            retry.contains("Err(PushDeliveryError::Rejected)") || retry.contains("not_retryable")
+        );
         // Claim and retry both check the live hub; never persist invitation state.
         assert!(source.contains(".claim_ring_event(ctx.user_id, ctx.device_id, &nonce)"));
         assert!(source.contains(".claim_ring(entry.device_id, &nonce) == Ok(entry.call_id)"));
         // A revoked device is never rung, even though its endpoint row outlives the sign-out.
-        assert!(source.contains("JOIN devices d ON d.id=t.device_id WHERE t.device_id=$1 AND d.revoked_at IS NULL"));
+        assert!(source.contains(
+            "JOIN devices d ON d.id=t.device_id WHERE t.device_id=$1 AND d.revoked_at IS NULL"
+        ));
         // A dead token is forgotten; a transient failure is not.
         assert!(provider.contains("self.tokens.forget(device_id, kind)"));
         assert!(provider.contains("error.is_token_dead()"));
@@ -11761,7 +12072,10 @@ mod tests {
         let mut ios = HeaderMap::new();
         ios.insert("x-serein-native-client", HeaderValue::from_static("ios-v1"));
         assert!(quic_ticket_origin_allowed(&ios, &allowed));
-        ios.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        ios.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
         assert!(!quic_ticket_origin_allowed(&ios, &allowed));
     }
 
@@ -11959,7 +12273,10 @@ mod tests {
 
         let database_down = super::health_payload(false, true, true);
         assert_eq!(database_down["status"], "degraded");
-        assert_eq!(super::health_status(false), super::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            super::health_status(false),
+            super::StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     /// An in-memory stand-in for the two read-only questions the media plane asks the account DB.
@@ -11978,7 +12295,11 @@ mod tests {
         }
     }
 
-    fn audio_track_name(call_id: Uuid, epoch: u64, device: Uuid) -> serein_core::quic::moqt::FullTrackName {
+    fn audio_track_name(
+        call_id: Uuid,
+        epoch: u64,
+        device: Uuid,
+    ) -> serein_core::quic::moqt::FullTrackName {
         serein_core::call_track::CallTrack::new(
             *call_id.as_bytes(),
             epoch,
@@ -11990,15 +12311,28 @@ mod tests {
         .unwrap()
     }
 
-    fn publish_request(request_id: u64, track: serein_core::quic::moqt::FullTrackName, alias: u64) -> quic_moq::MoqtRequest {
+    fn publish_request(
+        request_id: u64,
+        track: serein_core::quic::moqt::FullTrackName,
+        alias: u64,
+    ) -> quic_moq::MoqtRequest {
         quic_moq::MoqtRequest::Publish(serein_core::quic::moqt::PublishMessage {
-            request_id, track, track_alias: alias, parameters: vec![], properties: vec![],
+            request_id,
+            track,
+            track_alias: alias,
+            parameters: vec![],
+            properties: vec![],
         })
     }
 
-    fn subscribe_request(request_id: u64, track: serein_core::quic::moqt::FullTrackName) -> quic_moq::MoqtRequest {
+    fn subscribe_request(
+        request_id: u64,
+        track: serein_core::quic::moqt::FullTrackName,
+    ) -> quic_moq::MoqtRequest {
         quic_moq::MoqtRequest::Subscribe(serein_core::quic::moqt::SubscribeMessage {
-            request_id, track, parameters: vec![],
+            request_id,
+            track,
+            parameters: vec![],
         })
     }
 
@@ -12033,12 +12367,19 @@ mod tests {
             roster_authorized: true,
         };
         hub.create_with_id(
-            call_id, caller_user_id, caller_device_id,
-            vec![(recipient_user_id, vec![recipient_device_id])], MediaMode::Audio,
+            call_id,
+            caller_user_id,
+            caller_device_id,
+            vec![(recipient_user_id, vec![recipient_device_id])],
+            MediaMode::Audio,
         )
         .expect("caller opens the room");
         let invitation = hub.poll(recipient_device_id).expect("recipient is invited");
-        assert_eq!(invitation.len(), 1, "the invitation is delivered once, to the invited device");
+        assert_eq!(
+            invitation.len(),
+            1,
+            "the invitation is delivered once, to the invited device"
+        );
         assert_eq!(invitation[0].call_id, call_id);
         // An audio call cannot downgrade further, so the answerer states it has video
         // capability; the mode is already Audio and stays Audio.
@@ -12052,7 +12393,8 @@ mod tests {
 
         // --- endpoint key agreement: neither side ever sends a key ----------------------
         let caller_ephemeral = CallEphemeralKeys::from_private_bytes([61; 32], [62; 32]).unwrap();
-        let recipient_ephemeral = CallEphemeralKeys::from_private_bytes([71; 32], [72; 32]).unwrap();
+        let recipient_ephemeral =
+            CallEphemeralKeys::from_private_bytes([71; 32], [72; 32]).unwrap();
         let (caller_l1, caller_l2) = caller_ephemeral.public_keys();
         let (recipient_l1, recipient_l2) = recipient_ephemeral.public_keys();
         let caller_signing = SigningKey::random(&mut OsRng);
@@ -12068,34 +12410,58 @@ mod tests {
             .expect("32-byte relay nonce");
         let setup_epoch = hub.call_epoch(call_id).expect("the room has an epoch");
         let transcript = CallHandshakeTranscript::new(
-            *call_id.as_bytes(), setup_epoch, relay_nonce, 1,
-            *caller_device_id.as_bytes(), *caller_l1, *caller_l2, caller_sec1.as_bytes(),
-            *recipient_device_id.as_bytes(), *recipient_l1, *recipient_l2, recipient_sec1.as_bytes(),
+            *call_id.as_bytes(),
+            setup_epoch,
+            relay_nonce,
+            1,
+            *caller_device_id.as_bytes(),
+            *caller_l1,
+            *caller_l2,
+            caller_sec1.as_bytes(),
+            *recipient_device_id.as_bytes(),
+            *recipient_l1,
+            *recipient_l2,
+            recipient_sec1.as_bytes(),
         )
         .unwrap();
         let transcript_hash = transcript.hash();
-        let caller_inner: p256::ecdsa::Signature = caller_signing.sign(&transcript.canonical_bytes());
-        let recipient_inner: p256::ecdsa::Signature = recipient_signing.sign(&transcript.canonical_bytes());
+        let caller_inner: p256::ecdsa::Signature =
+            caller_signing.sign(&transcript.canonical_bytes());
+        let recipient_inner: p256::ecdsa::Signature =
+            recipient_signing.sign(&transcript.canonical_bytes());
 
         let mut caller_established = caller_ephemeral
             .establish(
-                CallHandshakeRole::Initiator, caller_device_id.as_bytes(), &transcript,
-                caller_sec1.as_bytes(), caller_inner.to_der().as_bytes(),
-                recipient_sec1.as_bytes(), recipient_inner.to_der().as_bytes(),
+                CallHandshakeRole::Initiator,
+                caller_device_id.as_bytes(),
+                &transcript,
+                caller_sec1.as_bytes(),
+                caller_inner.to_der().as_bytes(),
+                recipient_sec1.as_bytes(),
+                recipient_inner.to_der().as_bytes(),
             )
             .expect("the caller verifies both transcript signatures");
         let mut recipient_established = recipient_ephemeral
             .establish(
-                CallHandshakeRole::Responder, recipient_device_id.as_bytes(), &transcript,
-                caller_sec1.as_bytes(), caller_inner.to_der().as_bytes(),
-                recipient_sec1.as_bytes(), recipient_inner.to_der().as_bytes(),
+                CallHandshakeRole::Responder,
+                recipient_device_id.as_bytes(),
+                &transcript,
+                caller_sec1.as_bytes(),
+                caller_inner.to_der().as_bytes(),
+                recipient_sec1.as_bytes(),
+                recipient_inner.to_der().as_bytes(),
             )
             .expect("the recipient verifies both transcript signatures");
         // Media stays sealed until both independent key confirmations verify — exactly the gate
         // the client applies before it will start audio.
         assert!(
             caller_established
-                .create_media_session(*caller_device_id.as_bytes(), *recipient_device_id.as_bytes(), 0, 1)
+                .create_media_session(
+                    *caller_device_id.as_bytes(),
+                    *recipient_device_id.as_bytes(),
+                    0,
+                    1
+                )
                 .is_err(),
             "media sessions must stay closed before the peer confirms both key layers"
         );
@@ -12136,60 +12502,106 @@ mod tests {
                 recipient_user,
                 route,
                 kind,
-                ControlPayload { nonce, payload_b64: URL_SAFE_NO_PAD.encode(&wire) },
+                ControlPayload {
+                    nonce,
+                    payload_b64: URL_SAFE_NO_PAD.encode(&wire),
+                },
             )
             .expect("the hub relays a verified setup control")
         };
         let caller_shares = encode_call_setup_body(&CallSetupBody::PublicShares {
-            layer1: *caller_l1, layer2: *caller_l2,
+            layer1: *caller_l1,
+            layer2: *caller_l2,
         })
         .unwrap();
         let recipient_shares = encode_call_setup_body(&CallSetupBody::PublicShares {
-            layer1: *recipient_l1, layer2: *recipient_l2,
+            layer1: *recipient_l1,
+            layer2: *recipient_l2,
         })
         .unwrap();
         assert!(!send_setup(
-            caller_user_id, caller_device_id, recipient_device_id,
-            &caller_signing, &caller_public, CallControlKind::KeyShare, caller_shares, 1,
+            caller_user_id,
+            caller_device_id,
+            recipient_device_id,
+            &caller_signing,
+            &caller_public,
+            CallControlKind::KeyShare,
+            caller_shares,
+            1,
         ));
         assert!(!send_setup(
-            recipient_user_id, recipient_device_id, caller_device_id,
-            &recipient_signing, &recipient_public, CallControlKind::KeyShare, recipient_shares, 2,
+            recipient_user_id,
+            recipient_device_id,
+            caller_device_id,
+            &recipient_signing,
+            &recipient_public,
+            CallControlKind::KeyShare,
+            recipient_shares,
+            2,
         ));
         let caller_signature = encode_call_setup_body(&CallSetupBody::TranscriptSignature {
-            transcript_hash, signature_der: caller_inner.to_der().as_bytes().to_vec(),
+            transcript_hash,
+            signature_der: caller_inner.to_der().as_bytes().to_vec(),
         })
         .unwrap();
         let recipient_signature = encode_call_setup_body(&CallSetupBody::TranscriptSignature {
-            transcript_hash, signature_der: recipient_inner.to_der().as_bytes().to_vec(),
+            transcript_hash,
+            signature_der: recipient_inner.to_der().as_bytes().to_vec(),
         })
         .unwrap();
         assert!(!send_setup(
-            caller_user_id, caller_device_id, recipient_device_id,
-            &caller_signing, &caller_public, CallControlKind::KeyShare, caller_signature, 3,
+            caller_user_id,
+            caller_device_id,
+            recipient_device_id,
+            &caller_signing,
+            &caller_public,
+            CallControlKind::KeyShare,
+            caller_signature,
+            3,
         ));
         assert!(!send_setup(
-            recipient_user_id, recipient_device_id, caller_device_id,
-            &recipient_signing, &recipient_public, CallControlKind::KeyShare, recipient_signature, 4,
+            recipient_user_id,
+            recipient_device_id,
+            caller_device_id,
+            &recipient_signing,
+            &recipient_public,
+            CallControlKind::KeyShare,
+            recipient_signature,
+            4,
         ));
         let caller_confirmation = caller_established.make_key_confirmation();
         let recipient_confirmation = recipient_established.make_key_confirmation();
         assert!(caller_established.verify_peer_key_confirmation(&recipient_confirmation));
         assert!(recipient_established.verify_peer_key_confirmation(&caller_confirmation));
         assert!(!send_setup(
-            caller_user_id, caller_device_id, recipient_device_id,
-            &caller_signing, &caller_public, CallControlKind::KeyConfirmation,
-            encode_call_setup_body(&CallSetupBody::KeyConfirmation(*caller_confirmation.as_bytes()))
-                .unwrap(),
+            caller_user_id,
+            caller_device_id,
+            recipient_device_id,
+            &caller_signing,
+            &caller_public,
+            CallControlKind::KeyConfirmation,
+            encode_call_setup_body(&CallSetupBody::KeyConfirmation(
+                *caller_confirmation.as_bytes()
+            ))
+            .unwrap(),
             5,
         ));
-        assert!(send_setup(
-            recipient_user_id, recipient_device_id, caller_device_id,
-            &recipient_signing, &recipient_public, CallControlKind::KeyConfirmation,
-            encode_call_setup_body(&CallSetupBody::KeyConfirmation(*recipient_confirmation.as_bytes()))
+        assert!(
+            send_setup(
+                recipient_user_id,
+                recipient_device_id,
+                caller_device_id,
+                &recipient_signing,
+                &recipient_public,
+                CallControlKind::KeyConfirmation,
+                encode_call_setup_body(&CallSetupBody::KeyConfirmation(
+                    *recipient_confirmation.as_bytes()
+                ))
                 .unwrap(),
-            6,
-        ), "the final confirmation is what moves the room onto the media plane");
+                6,
+            ),
+            "the final confirmation is what moves the room onto the media plane"
+        );
         // The relay only records the confirmation; the membership transition is the transport's
         // step, exactly as the dispatcher does it after a ready control.
         for (user_id, device_id) in [
@@ -12198,26 +12610,45 @@ mod tests {
         ] {
             let _ = hub.try_complete_authenticated_setup(call_id, user_id, device_id);
         }
-        let active = hub.active_media_call(call_id).expect("both endpoints are on the media plane");
+        let active = hub
+            .active_media_call(call_id)
+            .expect("both endpoints are on the media plane");
         assert_eq!(active.membership_epoch, 2);
         assert_eq!(
             active.joined_members,
-            vec![(caller_user_id, caller_device_id), (recipient_user_id, recipient_device_id)]
+            vec![
+                (caller_user_id, caller_device_id),
+                (recipient_user_id, recipient_device_id)
+            ]
         );
 
         let mut sender_media = caller_established
-            .create_media_session(*caller_device_id.as_bytes(), *recipient_device_id.as_bytes(), 0, 1)
+            .create_media_session(
+                *caller_device_id.as_bytes(),
+                *recipient_device_id.as_bytes(),
+                0,
+                1,
+            )
             .expect("the caller now holds a sender session");
         let mut receiver_media = recipient_established
-            .create_media_session(*caller_device_id.as_bytes(), *recipient_device_id.as_bytes(), 0, 1)
+            .create_media_session(
+                *caller_device_id.as_bytes(),
+                *recipient_device_id.as_bytes(),
+                0,
+                1,
+            )
             .expect("the recipient now holds the matching receiver session");
-        let epoch = hub.active_media_call(call_id).expect("the hub carries media now").membership_epoch;
+        let epoch = hub
+            .active_media_call(call_id)
+            .expect("the hub carries media now")
+            .membership_epoch;
 
         // --- dispatcher state, wired exactly like the production loop --------------------
         let (client_config, server_config) = test_quic_tls_configs();
-        let server = quic_server::QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), server_config)
-            .await
-            .unwrap();
+        let server =
+            quic_server::QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), server_config)
+                .await
+                .unwrap();
         let server_addr = server.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
@@ -12248,8 +12679,18 @@ mod tests {
             ) -> bool {
                 let devices = connections.keys().copied().collect::<Vec<_>>();
                 for device_id in devices {
-                    let Some((_, sessions)) = connections.get(&device_id) else { continue };
-                    if !super::forward_queued_media_frames(hub, device_id, sessions, media_sessions, commands).await {
+                    let Some((_, sessions)) = connections.get(&device_id) else {
+                        continue;
+                    };
+                    if !super::forward_queued_media_frames(
+                        hub,
+                        device_id,
+                        sessions,
+                        media_sessions,
+                        commands,
+                    )
+                    .await
+                    {
                         return false;
                     }
                 }
@@ -12347,29 +12788,55 @@ mod tests {
         let mut early_sessions = HashMap::new();
         let early_connections = HashMap::new();
         let early = super::authorize_quic_moqt_request(
-            &hub, &directory, (recipient_user_id, recipient_device_id), b"early",
+            &hub,
+            &directory,
+            (recipient_user_id, recipient_device_id),
+            b"early",
             subscribe_request(91, audio_track_name(call_id, epoch, caller_device_id)),
-            &early_connections, &mut early_sessions,
-        ).await;
+            &early_connections,
+            &mut early_sessions,
+        )
+        .await;
         assert!(matches!(early, RequestResponse::SubscribeOk(ref ok) if ok.track_alias > 2));
         let publish_after_subscribe = super::authorize_quic_moqt_request(
-            &hub, &directory, (recipient_user_id, recipient_device_id), b"early",
+            &hub,
+            &directory,
+            (recipient_user_id, recipient_device_id),
+            b"early",
             publish_request(93, audio_track_name(call_id, epoch, recipient_device_id), 1),
-            &early_connections, &mut early_sessions,
-        ).await;
-        assert!(matches!(publish_after_subscribe, RequestResponse::PublishOk(_)));
+            &early_connections,
+            &mut early_sessions,
+        )
+        .await;
+        assert!(matches!(
+            publish_after_subscribe,
+            RequestResponse::PublishOk(_)
+        ));
         let stranger = super::authorize_quic_moqt_request(
-            &hub, &directory, (Uuid::from_u128(0xff1), Uuid::from_u128(0xff2)), b"stranger",
+            &hub,
+            &directory,
+            (Uuid::from_u128(0xff1), Uuid::from_u128(0xff2)),
+            b"stranger",
             subscribe_request(92, audio_track_name(call_id, epoch, caller_device_id)),
-            &early_connections, &mut early_sessions,
-        ).await;
+            &early_connections,
+            &mut early_sessions,
+        )
+        .await;
         assert!(matches!(stranger, RequestResponse::Error(_)));
 
         let (caller_result, recipient_result) = tokio::join!(
             start_test_quic_client(
-                server_addr, client_config.clone(), caller_token.clone(), caller_device_id,
+                server_addr,
+                client_config.clone(),
+                caller_token.clone(),
+                caller_device_id,
             ),
-            start_test_quic_client(server_addr, client_config, recipient_token.clone(), recipient_device_id),
+            start_test_quic_client(
+                server_addr,
+                client_config,
+                recipient_token.clone(),
+                recipient_device_id
+            ),
         );
         let caller = caller_result.expect("caller establishes a real QUIC/MOQT session");
         let recipient = recipient_result.expect("recipient establishes a real QUIC/MOQT session");
@@ -12399,17 +12866,27 @@ mod tests {
         let mut acked_caller: HashMap<u64, RequestResponse> = HashMap::new();
         let mut acked_recipient: HashMap<u64, RequestResponse> = HashMap::new();
         for _ in 0..40 {
-            for event in recipient.poll(std::time::Duration::from_millis(150)).await.expect("recipient polls") {
+            for event in recipient
+                .poll(std::time::Duration::from_millis(150))
+                .await
+                .expect("recipient polls")
+            {
                 if let serein_quic_transport::client::QuicMoqClientEvent::RequestResponse {
-                    stream_id, response,
+                    stream_id,
+                    response,
                 } = event
                 {
                     acked_recipient.insert(stream_id, response);
                 }
             }
-            for event in caller.poll(std::time::Duration::from_millis(30)).await.expect("caller polls") {
+            for event in caller
+                .poll(std::time::Duration::from_millis(30))
+                .await
+                .expect("caller polls")
+            {
                 if let serein_quic_transport::client::QuicMoqClientEvent::RequestResponse {
-                    stream_id, response,
+                    stream_id,
+                    response,
                 } = event
                 {
                     acked_caller.insert(stream_id, response);
@@ -12427,22 +12904,32 @@ mod tests {
         // peer track inside a live call. All four were signed off by the same relay code
         // the production dispatcher runs.
         assert!(
-            matches!(acked_caller.get(&publish_stream), Some(RequestResponse::PublishOk(_))),
+            matches!(
+                acked_caller.get(&publish_stream),
+                Some(RequestResponse::PublishOk(_))
+            ),
             "the caller must be authorized to publish its own audio track: {:?}",
             acked_caller.get(&publish_stream)
         );
         assert!(
-            matches!(acked_recipient.get(&reply_publish_stream), Some(RequestResponse::PublishOk(_))),
+            matches!(
+                acked_recipient.get(&reply_publish_stream),
+                Some(RequestResponse::PublishOk(_))
+            ),
             "the recipient must be authorized to publish its own audio track: {:?}",
             acked_recipient.get(&reply_publish_stream)
         );
         let reply_alias = match acked_recipient.get(&subscribe_stream) {
             Some(RequestResponse::SubscribeOk(ok)) => ok.track_alias,
-            other => panic!("the recipient must be authorized to subscribe to the caller: {other:?}"),
+            other => {
+                panic!("the recipient must be authorized to subscribe to the caller: {other:?}")
+            }
         };
         let caller_reply_alias = match acked_caller.get(&caller_subscribe_stream) {
             Some(RequestResponse::SubscribeOk(ok)) => ok.track_alias,
-            other => panic!("the caller must be authorized to subscribe to the recipient: {other:?}"),
+            other => {
+                panic!("the caller must be authorized to subscribe to the recipient: {other:?}")
+            }
         };
         assert!(reply_alias > 0 && caller_reply_alias > 0);
         // Aliases are per connection: the caller publishes under 1 and must be given a
@@ -12488,7 +12975,9 @@ mod tests {
 
         // --- the audited payload of one audio frame --------------------------------------
         let plaintext = b"an encrypted audio frame only the far endpoint can open".to_vec();
-        let ciphertext = sender_media.encrypt(&plaintext).expect("two-layer frame encryption");
+        let ciphertext = sender_media
+            .encrypt(&plaintext)
+            .expect("two-layer frame encryption");
         let packets = serein_core::call_packet::packetize_encrypted_frame(&ciphertext, 0)
             .expect("frame packetization");
         assert!(!packets.is_empty());
@@ -12525,8 +13014,14 @@ mod tests {
                 .expect("recipient polls for its audio");
             for event in events {
                 if let serein_quic_transport::client::QuicMoqClientEvent::Object(object) = event {
-                    assert_eq!(object.track_alias, reply_alias, "the hub assigns its own subscriber alias");
-                    assert_eq!(object.group_id, epoch, "media is bound to the call membership epoch");
+                    assert_eq!(
+                        object.track_alias, reply_alias,
+                        "the hub assigns its own subscriber alias"
+                    );
+                    assert_eq!(
+                        object.group_id, epoch,
+                        "media is bound to the call membership epoch"
+                    );
                     let object_id = object.object_id.expect("a forwarded object carries its id");
                     first_forwarded_object_id.get_or_insert(object_id);
                     // The relay frames each delivered object with the public track header, so a
@@ -12567,12 +13062,20 @@ mod tests {
         let opened = receiver_media
             .decrypt(&frame)
             .expect("the peer derives the same two layers and opens the frame");
-        assert_eq!(opened, plaintext, "the bytes that arrived are the bytes that were sent");
+        assert_eq!(
+            opened, plaintext,
+            "the bytes that arrived are the bytes that were sent"
+        );
 
         // What crossed the wire is ciphertext: no plaintext window survives the relay.
-        assert_eq!(frame, ciphertext, "the relay must not alter the sealed frame");
+        assert_eq!(
+            frame, ciphertext,
+            "the relay must not alter the sealed frame"
+        );
         assert!(
-            !frame.windows(plaintext.len()).any(|window| window == plaintext.as_slice()),
+            !frame
+                .windows(plaintext.len())
+                .any(|window| window == plaintext.as_slice()),
             "the relayed frame must never contain plaintext"
         );
 
@@ -12606,8 +13109,9 @@ mod tests {
                 .expect("recipient polls");
             for event in events {
                 if let serein_quic_transport::client::QuicMoqClientEvent::Object(object) = event {
-                    let (_, fragment) = serein_core::call_packet::decode_media_object(&object.payload)
-                        .expect("a replayed object still carries its declared track");
+                    let (_, fragment) =
+                        serein_core::call_packet::decode_media_object(&object.payload)
+                            .expect("a replayed object still carries its declared track");
                     if reassembler
                         .push(fragment, super::call_packet_monotonic_ms())
                         .expect("forwarded fragment stays canonical")
@@ -12618,7 +13122,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(replayed_frames, 0, "a replayed media object must not be delivered twice");
+        assert_eq!(
+            replayed_frames, 0,
+            "a replayed media object must not be delivered twice"
+        );
 
         caller.stop();
         recipient.stop();
@@ -12658,8 +13165,11 @@ mod tests {
             roster_authorized: true,
         };
         hub.create_with_id(
-            call_id, caller_user_id, caller_device_id,
-            vec![(recipient_user_id, vec![recipient_device_id])], MediaMode::Audio,
+            call_id,
+            caller_user_id,
+            caller_device_id,
+            vec![(recipient_user_id, vec![recipient_device_id])],
+            MediaMode::Audio,
         )
         .unwrap();
         let invitation = hub.poll(recipient_device_id).unwrap();
@@ -12667,7 +13177,8 @@ mod tests {
             .unwrap();
 
         let caller_ephemeral = CallEphemeralKeys::from_private_bytes([81; 32], [82; 32]).unwrap();
-        let recipient_ephemeral = CallEphemeralKeys::from_private_bytes([91; 32], [92; 32]).unwrap();
+        let recipient_ephemeral =
+            CallEphemeralKeys::from_private_bytes([91; 32], [92; 32]).unwrap();
         let (caller_l1, caller_l2) = caller_ephemeral.public_keys();
         let (recipient_l1, recipient_l2) = recipient_ephemeral.public_keys();
         let caller_signing = SigningKey::random(&mut OsRng);
@@ -12683,26 +13194,45 @@ mod tests {
             .unwrap();
         let setup_epoch = hub.call_epoch(call_id).unwrap();
         let transcript = CallHandshakeTranscript::new(
-            *call_id.as_bytes(), setup_epoch, relay_nonce, 1,
-            *caller_device_id.as_bytes(), *caller_l1, *caller_l2, caller_sec1.as_bytes(),
-            *recipient_device_id.as_bytes(), *recipient_l1, *recipient_l2, recipient_sec1.as_bytes(),
+            *call_id.as_bytes(),
+            setup_epoch,
+            relay_nonce,
+            1,
+            *caller_device_id.as_bytes(),
+            *caller_l1,
+            *caller_l2,
+            caller_sec1.as_bytes(),
+            *recipient_device_id.as_bytes(),
+            *recipient_l1,
+            *recipient_l2,
+            recipient_sec1.as_bytes(),
         )
         .unwrap();
         let transcript_hash = transcript.hash();
-        let caller_inner: p256::ecdsa::Signature = caller_signing.sign(&transcript.canonical_bytes());
-        let recipient_inner: p256::ecdsa::Signature = recipient_signing.sign(&transcript.canonical_bytes());
+        let caller_inner: p256::ecdsa::Signature =
+            caller_signing.sign(&transcript.canonical_bytes());
+        let recipient_inner: p256::ecdsa::Signature =
+            recipient_signing.sign(&transcript.canonical_bytes());
         let mut caller_established = caller_ephemeral
             .establish(
-                CallHandshakeRole::Initiator, caller_device_id.as_bytes(), &transcript,
-                caller_sec1.as_bytes(), caller_inner.to_der().as_bytes(),
-                recipient_sec1.as_bytes(), recipient_inner.to_der().as_bytes(),
+                CallHandshakeRole::Initiator,
+                caller_device_id.as_bytes(),
+                &transcript,
+                caller_sec1.as_bytes(),
+                caller_inner.to_der().as_bytes(),
+                recipient_sec1.as_bytes(),
+                recipient_inner.to_der().as_bytes(),
             )
             .unwrap();
         let mut recipient_established = recipient_ephemeral
             .establish(
-                CallHandshakeRole::Responder, recipient_device_id.as_bytes(), &transcript,
-                caller_sec1.as_bytes(), caller_inner.to_der().as_bytes(),
-                recipient_sec1.as_bytes(), recipient_inner.to_der().as_bytes(),
+                CallHandshakeRole::Responder,
+                recipient_device_id.as_bytes(),
+                &transcript,
+                caller_sec1.as_bytes(),
+                caller_inner.to_der().as_bytes(),
+                recipient_sec1.as_bytes(),
+                recipient_inner.to_der().as_bytes(),
             )
             .unwrap();
         let send_setup = |sender_user: Uuid,
@@ -12739,56 +13269,133 @@ mod tests {
                 recipient_user,
                 route,
                 kind,
-                ControlPayload { nonce, payload_b64: URL_SAFE_NO_PAD.encode(&wire) },
+                ControlPayload {
+                    nonce,
+                    payload_b64: URL_SAFE_NO_PAD.encode(&wire),
+                },
             )
             .expect("the hub relays a verified setup control")
         };
         // Both sides publish their shares before either signs: the signature covers the
         // complete key set, exactly as the shipping coordinator sequences it.
-        send_setup(caller_user_id, caller_device_id, recipient_device_id,
-            &caller_signing, &caller_public, CallControlKind::KeyShare,
-            encode_call_setup_body(&CallSetupBody::PublicShares { layer1: *caller_l1, layer2: *caller_l2 }).unwrap(), 11);
-        send_setup(recipient_user_id, recipient_device_id, caller_device_id,
-            &recipient_signing, &recipient_public, CallControlKind::KeyShare,
-            encode_call_setup_body(&CallSetupBody::PublicShares { layer1: *recipient_l1, layer2: *recipient_l2 }).unwrap(), 12);
-        send_setup(caller_user_id, caller_device_id, recipient_device_id,
-            &caller_signing, &caller_public, CallControlKind::KeyShare,
+        send_setup(
+            caller_user_id,
+            caller_device_id,
+            recipient_device_id,
+            &caller_signing,
+            &caller_public,
+            CallControlKind::KeyShare,
+            encode_call_setup_body(&CallSetupBody::PublicShares {
+                layer1: *caller_l1,
+                layer2: *caller_l2,
+            })
+            .unwrap(),
+            11,
+        );
+        send_setup(
+            recipient_user_id,
+            recipient_device_id,
+            caller_device_id,
+            &recipient_signing,
+            &recipient_public,
+            CallControlKind::KeyShare,
+            encode_call_setup_body(&CallSetupBody::PublicShares {
+                layer1: *recipient_l1,
+                layer2: *recipient_l2,
+            })
+            .unwrap(),
+            12,
+        );
+        send_setup(
+            caller_user_id,
+            caller_device_id,
+            recipient_device_id,
+            &caller_signing,
+            &caller_public,
+            CallControlKind::KeyShare,
             encode_call_setup_body(&CallSetupBody::TranscriptSignature {
-                transcript_hash, signature_der: caller_inner.to_der().as_bytes().to_vec(),
-            }).unwrap(), 13);
-        send_setup(recipient_user_id, recipient_device_id, caller_device_id,
-            &recipient_signing, &recipient_public, CallControlKind::KeyShare,
+                transcript_hash,
+                signature_der: caller_inner.to_der().as_bytes().to_vec(),
+            })
+            .unwrap(),
+            13,
+        );
+        send_setup(
+            recipient_user_id,
+            recipient_device_id,
+            caller_device_id,
+            &recipient_signing,
+            &recipient_public,
+            CallControlKind::KeyShare,
             encode_call_setup_body(&CallSetupBody::TranscriptSignature {
-                transcript_hash, signature_der: recipient_inner.to_der().as_bytes().to_vec(),
-            }).unwrap(), 14);
+                transcript_hash,
+                signature_der: recipient_inner.to_der().as_bytes().to_vec(),
+            })
+            .unwrap(),
+            14,
+        );
         let caller_confirmation = caller_established.make_key_confirmation();
         let recipient_confirmation = recipient_established.make_key_confirmation();
         assert!(caller_established.verify_peer_key_confirmation(&recipient_confirmation));
         assert!(recipient_established.verify_peer_key_confirmation(&caller_confirmation));
-        send_setup(caller_user_id, caller_device_id, recipient_device_id,
-            &caller_signing, &caller_public, CallControlKind::KeyConfirmation,
-            encode_call_setup_body(&CallSetupBody::KeyConfirmation(*caller_confirmation.as_bytes())).unwrap(), 15);
-        send_setup(recipient_user_id, recipient_device_id, caller_device_id,
-            &recipient_signing, &recipient_public, CallControlKind::KeyConfirmation,
-            encode_call_setup_body(&CallSetupBody::KeyConfirmation(*recipient_confirmation.as_bytes())).unwrap(), 16);
+        send_setup(
+            caller_user_id,
+            caller_device_id,
+            recipient_device_id,
+            &caller_signing,
+            &caller_public,
+            CallControlKind::KeyConfirmation,
+            encode_call_setup_body(&CallSetupBody::KeyConfirmation(
+                *caller_confirmation.as_bytes(),
+            ))
+            .unwrap(),
+            15,
+        );
+        send_setup(
+            recipient_user_id,
+            recipient_device_id,
+            caller_device_id,
+            &recipient_signing,
+            &recipient_public,
+            CallControlKind::KeyConfirmation,
+            encode_call_setup_body(&CallSetupBody::KeyConfirmation(
+                *recipient_confirmation.as_bytes(),
+            ))
+            .unwrap(),
+            16,
+        );
         for (user_id, device_id) in [
             (caller_user_id, caller_device_id),
             (recipient_user_id, recipient_device_id),
         ] {
             let _ = hub.try_complete_authenticated_setup(call_id, user_id, device_id);
         }
-        let epoch = hub.active_media_call(call_id).expect("the hub carries media").membership_epoch;
+        let epoch = hub
+            .active_media_call(call_id)
+            .expect("the hub carries media")
+            .membership_epoch;
         let mut sender = caller_established
-            .create_media_session(*caller_device_id.as_bytes(), *recipient_device_id.as_bytes(), 0, 1)
+            .create_media_session(
+                *caller_device_id.as_bytes(),
+                *recipient_device_id.as_bytes(),
+                0,
+                1,
+            )
             .unwrap();
         let mut receiver = recipient_established
-            .create_media_session(*caller_device_id.as_bytes(), *recipient_device_id.as_bytes(), 0, 1)
+            .create_media_session(
+                *caller_device_id.as_bytes(),
+                *recipient_device_id.as_bytes(),
+                0,
+                1,
+            )
             .unwrap();
 
         let (client_config, server_config) = test_quic_tls_configs();
-        let server = quic_server::QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), server_config)
-            .await
-            .unwrap();
+        let server =
+            quic_server::QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), server_config)
+                .await
+                .unwrap();
         let server_addr = server.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
@@ -12898,9 +13505,17 @@ mod tests {
 
         let (caller_result, recipient_result) = tokio::join!(
             start_test_quic_client(
-                server_addr, client_config.clone(), caller_token.clone(), caller_device_id,
+                server_addr,
+                client_config.clone(),
+                caller_token.clone(),
+                caller_device_id,
             ),
-            start_test_quic_client(server_addr, client_config, recipient_token.clone(), recipient_device_id),
+            start_test_quic_client(
+                server_addr,
+                client_config,
+                recipient_token.clone(),
+                recipient_device_id
+            ),
         );
         let caller = caller_result.expect("caller connects");
         let recipient = recipient_result.expect("recipient connects");
@@ -12916,9 +13531,14 @@ mod tests {
         let mut published = false;
         let mut reply_alias = None;
         for _ in 0..40 {
-            for event in caller.poll(std::time::Duration::from_millis(60)).await.unwrap() {
+            for event in caller
+                .poll(std::time::Duration::from_millis(60))
+                .await
+                .unwrap()
+            {
                 if let serein_quic_transport::client::QuicMoqClientEvent::RequestResponse {
-                    stream_id, response,
+                    stream_id,
+                    response,
                 } = event
                 {
                     if stream_id == publish_stream
@@ -12928,9 +13548,14 @@ mod tests {
                     }
                 }
             }
-            for event in recipient.poll(std::time::Duration::from_millis(60)).await.unwrap() {
+            for event in recipient
+                .poll(std::time::Duration::from_millis(60))
+                .await
+                .unwrap()
+            {
                 if let serein_quic_transport::client::QuicMoqClientEvent::RequestResponse {
-                    stream_id, response,
+                    stream_id,
+                    response,
                 } = event
                 {
                     if stream_id == subscribe_stream {
@@ -12944,7 +13569,10 @@ mod tests {
                 break;
             }
         }
-        assert!(published && reply_alias.is_some(), "the relay authorized both sides");
+        assert!(
+            published && reply_alias.is_some(),
+            "the relay authorized both sides"
+        );
         let reply_alias = reply_alias.unwrap();
 
         // A call's media is best-effort by contract: the hub holds a frame for two seconds and
@@ -12967,11 +13595,9 @@ mod tests {
             plaintext[..8].copy_from_slice(&(index as u64).to_le_bytes());
             plaintext[8..16].copy_from_slice(&(index as u64 * 7 + 3).to_le_bytes());
             let ciphertext = sender.encrypt(&plaintext).expect("frame encryption");
-            let packets = serein_core::call_packet::packetize_encrypted_frame(
-                &ciphertext,
-                index as u64,
-            )
-            .unwrap();
+            let packets =
+                serein_core::call_packet::packetize_encrypted_frame(&ciphertext, index as u64)
+                    .unwrap();
             for payload in &packets {
                 caller
                     .send_object(super::framed_media_object(
@@ -12999,7 +13625,8 @@ mod tests {
                     .await
                     .expect("the call must not drop its QUIC session mid-stream")
                 {
-                    if let serein_quic_transport::client::QuicMoqClientEvent::Object(object) = event {
+                    if let serein_quic_transport::client::QuicMoqClientEvent::Object(object) = event
+                    {
                         assert_eq!(object.track_alias, reply_alias);
                         if let Some(frame) = reassembler
                             .push(
@@ -13040,7 +13667,9 @@ mod tests {
                 .poll(std::time::Duration::from_millis(20))
                 .await
                 .expect("the session survives the drain");
-            if events.is_empty() && std::time::Instant::now() > last_arrival + std::time::Duration::from_millis(400) {
+            if events.is_empty()
+                && std::time::Instant::now() > last_arrival + std::time::Duration::from_millis(400)
+            {
                 break;
             }
             for event in events {
@@ -13154,8 +13783,14 @@ mod call_relay_endpoint_tests {
     #[test]
     fn a_tunnel_endpoint_is_host_and_port_not_the_listen_port() {
         // playit.gg style: another host, and a public port unrelated to the internal one.
-        assert_eq!(split_host_port("quiet-lake.playit.gg:41234"), Some(("quiet-lake.playit.gg", 41234)));
-        assert_eq!(split_host_port("127.0.0.1:41234"), Some(("127.0.0.1", 41234)));
+        assert_eq!(
+            split_host_port("quiet-lake.playit.gg:41234"),
+            Some(("quiet-lake.playit.gg", 41234))
+        );
+        assert_eq!(
+            split_host_port("127.0.0.1:41234"),
+            Some(("127.0.0.1", 41234))
+        );
         assert_eq!(split_host_port("[::1]:41234"), Some(("::1", 41234)));
     }
 

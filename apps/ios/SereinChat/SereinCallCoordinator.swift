@@ -85,10 +85,15 @@ final class SereinCallCoordinator: ObservableObject {
     private var requestedCallKitVideo: Bool?
     private var invitedDeviceIDs: Set<UUID> = []
 
+    var groupAudioActive: Bool { isGroupCall && roomAudioStarted }
+
     func setMutedFromCallKit(_ value: Bool) {
-        guard phase == .connected, let audio else { return }
-        audio.setMuted(value)
-        muted = audio.isMuted
+        if let audio, phase == .connected {
+            audio.setMuted(value)
+            muted = audio.isMuted
+        } else if groupAudioActive {
+            muted = value
+        }
     }
 
     func audioSessionActivated() {
@@ -97,7 +102,11 @@ final class SereinCallCoordinator: ObservableObject {
             resumeAudioOnSystemActivation = false
             statusText = "iOS reactivated the call audio session. Reattaching encrypted audio."
         }
-        startAudioIfPossible()
+        if let room = activeRoomCommit, isGroupCall {
+            if !roomAudioStarted { startRoomAudioTracks(room) }
+        } else {
+            startAudioIfPossible()
+        }
     }
 
     func audioSessionDeactivated() {
@@ -138,6 +147,9 @@ final class SereinCallCoordinator: ObservableObject {
     private var lifecycle: SereinCoreBridge.CallLifecycle?
     private var audio: SereinCallAudioMedia?
     private var roomSession: SereinCallRoomSession?
+    // Volatile room metadata permits the current epoch to resume after CallKit interrupts audio.
+    private var activeRoomCommit: SereinCallRoomSession.CommitInfo?
+    private var roomTrackGeneration: UInt64 = 0
     private var roomRelayNonce: Data?
     private var isGroupInvitee = false
     private var roomAudioEngine: AVAudioEngine?
@@ -1000,7 +1012,8 @@ final class SereinCallCoordinator: ObservableObject {
     }
 
     private func startAudioIfPossible() {
-        guard keysConfirmed, hubMemberJoined, audio == nil, phase != .connected,
+        guard !isGroupCall, activeRoomCommit == nil,
+              keysConfirmed, hubMemberJoined, audio == nil, phase != .connected,
               let controller, let handshake, let callID, let localDeviceID, let peerDeviceID,
               let lifecycle else { return }
         guard audioSessionActive else {
@@ -1330,6 +1343,10 @@ final class SereinCallCoordinator: ObservableObject {
         if phase == .connected {
             pausedElapsed = connectedElapsed ?? pausedElapsed
         }
+        // A previous 1:1 Connected state does not prove the new room epoch is ready.
+        phase = .connecting
+        mediaConnected = false
+        connectedAt = nil
         isGroupCall = true
         roomAudioProfile = info.audioProfile
         roomVideoProfile = info.videoProfile
@@ -1341,6 +1358,7 @@ final class SereinCallCoordinator: ObservableObject {
         audio = nil
         resetMediaReadiness()
         stopRoomAudio()
+        activeRoomCommit = info
         groupAddStatus = "Group room active (\(info.roster.count) participants, epoch \(info.epoch))."
         statusText = "Group sender keys committed for epoch \(info.epoch). Starting encrypted PCM16 room audio…"
         startRoomAudioTracks(info)
@@ -1360,6 +1378,7 @@ final class SereinCallCoordinator: ObservableObject {
         roomReceivedAny = false
         roomAudioStarted = true
         let callGeneration = generation
+        let trackGeneration = roomTrackGeneration
         let epoch = info.epoch
         let peers = info.roster.map(\.deviceID).filter { $0 != localDeviceID }
         roomTrackTimeoutTask?.cancel()
@@ -1376,12 +1395,17 @@ final class SereinCallCoordinator: ObservableObject {
                 try await controller.requestRoomTrack(operation: 1, callID: callID, membershipEpoch: epoch,
                     trackDeviceID: localDeviceID, mediaKind: 1, codecProfile: 2, trackAlias: publishAlias)
                 for peer in peers {
+                    guard self.generation == callGeneration, self.roomTrackGeneration == trackGeneration,
+                          self.roomAudioStarted, self.membershipEpoch == epoch else { return }
                     try await controller.requestRoomTrack(operation: 2, callID: callID, membershipEpoch: epoch,
                         trackDeviceID: peer, mediaKind: 1, codecProfile: 2, trackAlias: 0)
                 }
+                guard self.generation == callGeneration, self.roomTrackGeneration == trackGeneration,
+                      self.roomAudioStarted, self.membershipEpoch == epoch else { return }
                 self.startRoomAudioEngineIfAuthorized()
             } catch {
-                guard self.generation == callGeneration else { return }
+                guard self.generation == callGeneration, self.roomTrackGeneration == trackGeneration,
+                      self.roomAudioStarted, self.membershipEpoch == epoch else { return }
                 self.fail(callGeneration, message: "Group room audio track setup failed: \(Self.describe(error))")
             }
         }
@@ -1405,6 +1429,7 @@ final class SereinCallCoordinator: ObservableObject {
         }
         roomAudioEngine = engine
         roomConverter = converter
+        let captureGeneration = roomTrackGeneration
         input.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { [weak self] buffer, _ in
             guard self != nil else { return }
             let ratio = outputFormat.sampleRate / buffer.format.sampleRate
@@ -1421,7 +1446,10 @@ final class SereinCallCoordinator: ObservableObject {
             guard status != .error, converted.frameLength > 0,
                   let samples = converted.int16ChannelData?[0] else { return }
             let pcm = Data(bytes: samples, count: Int(converted.frameLength) * MemoryLayout<Int16>.size)
-            DispatchQueue.main.async { [weak self] in self?.ingestRoomPCM(pcm) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.roomTrackGeneration == captureGeneration else { return }
+                self.ingestRoomPCM(pcm)
+            }
         }
         roomTapInstalled = true
         do {
@@ -1456,8 +1484,9 @@ final class SereinCallCoordinator: ObservableObject {
     private func drainRoomOutbound() {
         guard !roomDraining, roomAudioStarted else { return }
         roomDraining = true
+        let trackGeneration = roomTrackGeneration
         Task { [weak self] in
-            while let self, self.roomAudioStarted {
+            while let self, self.roomAudioStarted, self.roomTrackGeneration == trackGeneration {
                 self.roomAudioLock.lock()
                 let next = self.roomQueuedFrames.isEmpty ? nil : self.roomQueuedFrames.removeFirst()
                 self.roomAudioLock.unlock()
@@ -1472,11 +1501,13 @@ final class SereinCallCoordinator: ObservableObject {
                     let epoch = roomSession.currentEpoch
                     let alias = self.roomPublishAlias
                     for object in objects {
+                        guard self.roomAudioStarted, self.roomTrackGeneration == trackGeneration else { break }
                         guard object.objectID == nextID else { throw SereinCoreBridge.RatchetError.operationFailed }
                         try await controller.sendMediaObject(trackAlias: alias, membershipEpoch: epoch,
                                                              objectID: object.objectID, encryptedFragment: object.payload)
                         nextID += 1
                     }
+                    guard self.roomAudioStarted, self.roomTrackGeneration == trackGeneration else { break }
                     self.roomNextObjectID = nextID
                     if !self.roomSentAny {
                         self.roomSentAny = true
@@ -1487,7 +1518,7 @@ final class SereinCallCoordinator: ObservableObject {
                     break
                 }
             }
-            self?.roomDraining = false
+            if let self, self.roomTrackGeneration == trackGeneration { self.roomDraining = false }
         }
     }
 
@@ -1584,16 +1615,18 @@ final class SereinCallCoordinator: ObservableObject {
 
     private func announceRoomConnectedIfReady() {
         guard roomAudioStarted, roomSentAny, roomReceivedAny else { return }
-        mediaConnected = true
-        phase = .connected
-        connectedAt = Date().addingTimeInterval(-pausedElapsed)
+        // Local send and one received frame do not prove every peer received audio.
+        // Stop the setup deadline after observing media, without declaring readiness.
         deadlineTask?.cancel()
         deadlineTask = nil
-        statusText = "Connected to group call with encrypted PCM16 room audio (epoch \(membershipEpoch))."
+        // Group-wide authenticated readiness is not implemented yet.
+        statusText = "Group audio observed locally for epoch \(membershipEpoch); peer receipt and group-wide readiness are not confirmed."
     }
 
     private func stopRoomAudio() {
+        roomTrackGeneration &+= 1
         roomAudioStarted = false
+        roomDraining = false
         roomTrackTimeoutTask?.cancel()
         roomTrackTimeoutTask = nil
         roomPlaybackGeneration &+= 1
@@ -1985,6 +2018,7 @@ final class SereinCallCoordinator: ObservableObject {
         stopRoomAudio()
         roomSession?.close()
         roomSession = nil
+        activeRoomCommit = nil
         if var nonce = roomRelayNonce { nonce.resetBytes(in: 0..<nonce.count); roomRelayNonce = nil }
         isGroupInvitee = false
         isGroupCall = false

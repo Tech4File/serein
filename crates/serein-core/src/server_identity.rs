@@ -373,18 +373,22 @@ pub struct WebTransportBinding {
 impl WebTransportBinding {
     pub fn validate(&self, now: u64) -> Result<(), ServerIdentityError> {
         let ascii = |value: &str, max: usize| {
-            !value.is_empty() && value.len() <= max
-                && value.bytes().all(|b| b.is_ascii_graphic())
+            !value.is_empty() && value.len() <= max && value.bytes().all(|b| b.is_ascii_graphic())
         };
-        if !ascii(&self.origin, 2048) || !self.origin.starts_with("https://")
+        if !ascii(&self.origin, 2048)
+            || !self.origin.starts_with("https://")
             || self.origin[8..].contains(['/', '?', '#', '@'])
-            || !ascii(&self.authority, 260) || self.authority.contains(['/', '?', '#', '@'])
-            || !ascii(&self.path, 256) || !self.path.starts_with('/') || self.path.contains(['?', '#'])
+            || !ascii(&self.authority, 260)
+            || self.authority.contains(['/', '?', '#', '@'])
+            || !ascii(&self.path, 256)
+            || !self.path.starts_with('/')
+            || self.path.contains(['?', '#'])
             || self.protocol != "moqt-22"
             || self.certificate_sha256 == [0; 32]
             || self.not_after <= self.not_before
             || self.not_after - self.not_before > MAX_WEBTRANSPORT_BINDING_SECONDS
-            || now < self.not_before || now >= self.not_after
+            || now < self.not_before
+            || now >= self.not_after
         {
             return Err(ServerIdentityError::InvalidServerProof);
         }
@@ -584,9 +588,18 @@ pub unsafe extern "C" fn serein_server_identity_verify_webtransport_binding(
     signature: *const u8,
     signature_len: usize,
 ) -> u8 {
-    if [certificate, pin, origin, authority, path, certificate_sha256, challenge, signature]
-        .iter()
-        .any(|pointer| pointer.is_null())
+    if [
+        certificate,
+        pin,
+        origin,
+        authority,
+        path,
+        certificate_sha256,
+        challenge,
+        signature,
+    ]
+    .iter()
+    .any(|pointer| pointer.is_null())
         || certificate_len > SERVER_IDENTITY_CERTIFICATE_MAX_BYTES
         || pin_len != 94
         || origin_len > 2048
@@ -678,10 +691,22 @@ mod webtransport_binding_tests {
             .verify_webtransport_binding(&binding, &challenge, 200, der.as_bytes())
             .is_ok());
         for changed in [
-            WebTransportBinding { origin: "https://evil.example".into(), ..binding.clone() },
-            WebTransportBinding { path: "/other".into(), ..binding.clone() },
-            WebTransportBinding { certificate_sha256: [8; 32], ..binding.clone() },
-            WebTransportBinding { protocol: "moqt-18".into(), ..binding.clone() },
+            WebTransportBinding {
+                origin: "https://evil.example".into(),
+                ..binding.clone()
+            },
+            WebTransportBinding {
+                path: "/other".into(),
+                ..binding.clone()
+            },
+            WebTransportBinding {
+                certificate_sha256: [8; 32],
+                ..binding.clone()
+            },
+            WebTransportBinding {
+                protocol: "moqt-18".into(),
+                ..binding.clone()
+            },
         ] {
             assert!(certificate
                 .verify_webtransport_binding(&changed, &challenge, 200, der.as_bytes())

@@ -26,7 +26,7 @@ test('iOS binds a join to the active call and advances the media epoch before ca
   assert.match(ios, /epoch - membershipEpoch == 1/);
   assert.match(ios, /joined\.count == 2,[\s\S]*?\$0\.deviceID == localDeviceID[\s\S]*?\$0\.deviceID == peerDeviceID/);
   assert.match(ios, /verifyMembershipEpoch\(expected: epoch, peer: epoch\)[\s\S]*?membershipEpoch = epoch[\s\S]*?hubMemberJoined = true/);
-  assert.match(ios, /guard keysConfirmed, hubMemberJoined, audio == nil/);
+  assert.match(ios, /guard !isGroupCall, activeRoomCommit == nil,\s*keysConfirmed, hubMemberJoined, audio == nil/);
 });
 test('Android video requires a verified native profile and an explicit camera grant', () => {
   assert.match(android, /mediaMode != 2 \|\| !nativeVideoAvailable \|\| !cameraGranted\(\)/,

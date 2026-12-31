@@ -79,7 +79,7 @@ fn http2_post(
     let mut outbound = Vec::new();
     outbound.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
     write_frame(&mut outbound, 0x4, 0x0, 0, &[]); // SETTINGS
-    // `apns-id` is omitted deliberately: APNs generates one and echoes it in the response.
+                                                  // `apns-id` is omitted deliberately: APNs generates one and echoes it in the response.
     let mut fields: Vec<(&str, &str)> = vec![
         (":method", "POST"),
         (":path", path),
@@ -155,8 +155,9 @@ fn encode_headers(fields: &[(&str, &str)]) -> Vec<u8> {
 fn parse_status_from_frames(buffer: &[u8], final_read: bool) -> Result<Option<u16>, ProviderError> {
     let mut offset = 0;
     while buffer.len() >= offset + 9 {
-        let length =
-            ((buffer[offset] as usize) << 16) | ((buffer[offset + 1] as usize) << 8) | buffer[offset + 2] as usize;
+        let length = ((buffer[offset] as usize) << 16)
+            | ((buffer[offset + 1] as usize) << 8)
+            | buffer[offset + 2] as usize;
         let kind = buffer[offset + 3];
         let flags = buffer[offset + 4];
         let payload_start = offset + 9;
@@ -229,7 +230,11 @@ fn decode_status(block: &[u8], _flags: u8) -> Option<u16> {
         } else {
             // Name from the static table. Index 15 is `:status`; any other indexed name means
             // this field is not the status we are looking for, so skip its value.
-            name = if name_index == 15 { b":status".to_vec() } else { Vec::new() };
+            name = if name_index == 15 {
+                b":status".to_vec()
+            } else {
+                Vec::new()
+            };
         }
         let (length, consumed) = decode_integer(&block[cursor..], 7)?;
         cursor += consumed;
@@ -428,8 +433,10 @@ impl TokenExchange for HttpProvider {
         let body = body.to_string();
         // The request headers are already built by `push_provider::apns_headers`; this call only
         // has to place them on the wire.
-        let borrowed: Vec<(&str, &str)> =
-            owned.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        let borrowed: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
         let status = http2_post(
             host,
             &format!("/3/device/{device_token}"),
@@ -462,7 +469,12 @@ impl TokenExchange for HttpProvider {
         Err(status_error(status))
     }
 
-    fn deliver_fcm(&self, url: &str, access_token: &str, body: &serde_json::Value) -> Result<(), ProviderError> {
+    fn deliver_fcm(
+        &self,
+        url: &str,
+        access_token: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), ProviderError> {
         let host = "fcm.googleapis.com";
         let path = url
             .strip_prefix("https://fcm.googleapis.com")
@@ -495,7 +507,11 @@ mod tests {
         let block = encode_headers(&[(":method", "POST"), ("apns-topic", "io.serein.chat")]);
         // The encoder writes literals; the decoder must be able to walk them without
         // mis-reading a name or a value.
-        assert_eq!(decode_status(&block, 0), None, "no :status in a request block");
+        assert_eq!(
+            decode_status(&block, 0),
+            None,
+            "no :status in a request block"
+        );
         let status_block = encode_headers(&[(":status", "410")]);
         assert_eq!(decode_status(&status_block, 0), Some(410));
     }
@@ -515,7 +531,11 @@ mod tests {
         // turn an unreadable response into a delivered call.
         assert_eq!(decode_status(&[0x7f], 0), None);
         assert_eq!(decode_status(&[], 0), None);
-        assert_eq!(decode_status(&[0x20], 0), None, "a table size update is not a status");
+        assert_eq!(
+            decode_status(&[0x20], 0),
+            None,
+            "a table size update is not a status"
+        );
     }
 
     #[test]
@@ -532,7 +552,10 @@ mod tests {
         assert!(status_error(410).is_token_dead());
         assert!(status_error(404).is_token_dead());
         for status in [400, 403, 429, 500, 503] {
-            assert!(!status_error(status).is_token_dead(), "{status} must not prune a token");
+            assert!(
+                !status_error(status).is_token_dead(),
+                "{status} must not prune a token"
+            );
         }
         assert_eq!(status_error(429).as_str(), "too_many_requests");
     }

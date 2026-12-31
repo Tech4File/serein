@@ -144,16 +144,29 @@ mod tests {
 
     #[test]
     fn ipv6_literals_are_bracketed_for_socket_use_but_ipv4_is_not() {
-        assert_eq!(CallEndpoint::new("::1", 9443).unwrap().authority(), "[::1]:9443");
-        assert_eq!(CallEndpoint::new("127.0.0.1", 9443).unwrap().authority(), "127.0.0.1:9443");
+        assert_eq!(
+            CallEndpoint::new("::1", 9443).unwrap().authority(),
+            "[::1]:9443"
+        );
+        assert_eq!(
+            CallEndpoint::new("127.0.0.1", 9443).unwrap().authority(),
+            "127.0.0.1:9443"
+        );
     }
 
     #[test]
     fn malformed_hosts_are_refused_rather_than_repaired() {
         for host in [
-            "", "   ", "https://relay.example.org", "relay.example.org/path",
-            "user@relay.example.org", "relay.example.org?x=1", "relay.example.org#f",
-            "[::1]", "relay example.org", "relay.example.org:9443",
+            "",
+            "   ",
+            "https://relay.example.org",
+            "relay.example.org/path",
+            "user@relay.example.org",
+            "relay.example.org?x=1",
+            "relay.example.org#f",
+            "[::1]",
+            "relay example.org",
+            "relay.example.org:9443",
             &"a".repeat(MAX_ENDPOINT_HOST + 1),
         ] {
             assert_eq!(
@@ -166,7 +179,10 @@ mod tests {
 
     #[test]
     fn only_port_zero_is_refused_because_privilege_is_about_binding() {
-        assert_eq!(CallEndpoint::new("relay.example.org", 0), Err(CallEndpointError::InvalidPort));
+        assert_eq!(
+            CallEndpoint::new("relay.example.org", 0),
+            Err(CallEndpointError::InvalidPort)
+        );
         // A tunnel may publish the relay on any port, including 443. Connecting there is
         // ordinary; only *binding* 443 is privileged, and the client never binds it.
         for port in [1, 443, 1023, 1024, 4433, 41234, 65535] {
@@ -184,7 +200,13 @@ mod tests {
     fn the_endpoint_carries_no_identity_and_cannot_redirect_trust() {
         let endpoint = CallEndpoint::new("hostile.tunnel.example", 41234).unwrap();
         let rendered = format!("{endpoint:?}{}", endpoint.authority()).to_ascii_lowercase();
-        for forbidden in ["pin", "certificate", "fingerprint", "server_name", "subject_alt"] {
+        for forbidden in [
+            "pin",
+            "certificate",
+            "fingerprint",
+            "server_name",
+            "subject_alt",
+        ] {
             assert!(
                 !rendered.contains(forbidden),
                 "an endpoint must not carry identity material ({forbidden})"

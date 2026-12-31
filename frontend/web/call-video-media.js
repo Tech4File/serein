@@ -157,6 +157,7 @@
       return true;
     }
     let closed = false;
+    const closeWaiters = new Set();
     let objectId = nextObjectId;
     let txTimestamp = 0;
     let sendChain = Promise.resolve();
@@ -195,6 +196,19 @@
     function ensureOpen() {
       if (closed) throw new Error('The video media channel is closed.');
     }
+    async function untilClosed(operation) {
+      ensureOpen();
+      let cancel;
+      const cancellation = new Promise((_, reject) => {
+        cancel = () => reject(new Error('The video media channel is closed.'));
+        closeWaiters.add(cancel);
+      });
+      try {
+        const result = await Promise.race([Promise.resolve().then(() => { ensureOpen(); return operation(); }), cancellation]);
+        ensureOpen();
+        return result;
+      } finally { closeWaiters.delete(cancel); }
+    }
     function responseWaiter() {
       let resolve, reject;
       const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
@@ -213,7 +227,7 @@
      */
     let nextRequestId = 0;
     async function requestTrack(operation, deviceId, alias) {
-      const result = await transport.requestTrack({
+      const result = await untilClosed(() => transport.requestTrack({
         request_id: nextRequestId++,
         operation,
         call_id: callId,
@@ -221,15 +235,15 @@
         track_device_id: deviceId,
         media_kind: 'video',
         ...(alias === null || alias === undefined ? {} : { track_alias: alias }),
-      });
+      }));
       ensureOpen();
       if (!Number.isSafeInteger(result?.request_stream_id) || result.request_stream_id < 0)
         throw new Error('MOQT video track request did not return a valid stream identifier.');
       const streamId = result.request_stream_id;
+      if (responses.has(streamId)) throw new Error('MOQT video response stream is already pending.');
       if (operation === 'publish') publishStreamId = streamId;
       else subscribeStreamId = streamId;
       const waiter = responseWaiter();
-      if (responses.has(streamId)) throw new Error('MOQT video response stream is already pending.');
       responses.set(streamId, waiter);
       waiter.promise.catch(() => {}).finally(() => {
         if (responses.get(streamId) === waiter) responses.delete(streamId);
@@ -285,7 +299,7 @@
           stats.trackRetries += 1;
           onStatus('WAITING FOR VIDEO TRACK AUTHORIZATION · VIDEO OFF',
             'The relay has not authorized this video track yet; setup will retry briefly without opening the camera.');
-          await new Promise(resolve => global.setTimeout(resolve, TRACK_RETRY_INTERVAL_MS));
+          await untilClosed(() => new Promise(resolve => global.setTimeout(resolve, TRACK_RETRY_INTERVAL_MS)));
         }
       }
       throw last || new Error('MOQT video track could not be authorized.');
@@ -506,6 +520,8 @@
     function close() {
       if (closed) return;
       closed = true;
+      for (const cancel of closeWaiters) cancel();
+      closeWaiters.clear();
       for (const waiter of responses.values()) waiter.reject(new Error('Video media channel closed.'));
       responses.clear();
       earlyTrackEvents.clear();

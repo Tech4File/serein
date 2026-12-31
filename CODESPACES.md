@@ -6,7 +6,7 @@ GitHub Codespaces replaces Replit as Serein's preferred shared development/QA wo
 
 ## Development/release labeling
 
-The highlighted status at the top of `README.md` is intentional: this repository is still in development. `Dev` or `Beta` versions indicate unfinished/in-progress work and are not production releases. Use a complete stable release version for production; there are currently no stable releases. Remove or revise the highlighted notice only after Version 1 is complete and all features are implemented and tested. `VERSION` remains the one editable source version; follow `/home/user/agent/AGENT.md` for every bump, mirror sync/check, validation and canonical ZIP refresh.
+The highlighted status at the top of `README.md` is intentional: this repository is still in development. `Dev` or `Beta` versions indicate unfinished/in-progress work and are not production releases. Use a complete stable release version for production; there are currently no stable releases. Remove or revise the highlighted notice only after Version 1 is complete and all features are implemented and tested. `VERSION` remains the one editable source version; synchronize and check mirrors with `scripts/sync_versions.py` and `scripts/check_versions.py`, then refresh and verify the canonical source ZIP with `scripts/create_source_archive.py`.
 
 ## Create the Codespace
 
@@ -60,14 +60,14 @@ python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 python3 scripts/check_versions.py
 ```
 
-Before handing off any project edits, follow `/home/user/agent/AGENT.md`: increment `VERSION`, synchronize/check mirrors, run relevant gates, and regenerate/verify the canonical source ZIP. Do not push from this assistant; the user manages GitHub branch/commit actions.
+Before handing off any project edits, increment `VERSION`, synchronize/check mirrors (`scripts/sync_versions.py` and `scripts/check_versions.py`), run relevant gates, and regenerate/verify the canonical source ZIP (`scripts/create_source_archive.py`). Do not push from this assistant; the user manages GitHub branch/commit actions.
 
-## Call relay (QUIC/MOQT) in a Codespace
+## Call relay (QUIC/MOQT) in a Codespace (historical native-companion notes)
 
-Calling has no HTTP path. The browser owns no transport at all: calls are carried by the
-separately installed native companion (`serein_call_companion`), which opens a QUIC connection
-to the API's MOQT relay listener. If that listener is not configured, the API still starts, the
-UI still rings, and **nothing can connect** — so `start.sh` now configures it by default:
+The browser client uses WebTransport over HTTP/3/QUIC directly; the native companion workflow
+below is historical for browser calling. Android and iOS continue to use native Rust QUIC/MOQT.
+If the relay listener is not configured, the API still starts, the UI still rings, and
+**nothing can connect** — so `start.sh` configures it by default:
 
 ```bash
 ./start.sh
@@ -119,7 +119,7 @@ node scripts/qa/e2e_live_call.cjs
 
 | Variable | Default | What it must be |
 | --- | --- | --- |
-| `SEREIN_ROOT` | `/home/user/serein` | repository root holding `target/` and `frontend/web` |
+| `SEREIN_ROOT` | repository root (`$PWD`) | repository root holding `target/` and `frontend/web` |
 | `DATABASE_URL` | `postgres://postgres@127.0.0.1:55433/serein` | the stack's PostgreSQL |
 | `SEREIN_ORIGIN` | `https://localhost:8080` | the origin the Web client is served from |
 | `SEREIN_COMPANION` | `target/debug/serein_call_companion` | built companion binary |
@@ -134,7 +134,8 @@ A separately reachable UDP endpoint may address network reachability, but it can
 WebTransport or establish browser identity trust by itself. The following native-QUIC tunnel
 notes are historical, not current Web setup instructions. Do not install a browser extension
 or companion for Web calling. Browser WebTransport support and certificate/origin binding must
-be implemented and verified first; see `docs/WEB_CALL_TRANSPORT_PLAN.md`.
+be implemented and verified on a reachable deployment. (Internal design planning notes are not
+included in distributable source archives.)
 
 #### Provider comparison
 
@@ -160,9 +161,8 @@ be implemented and verified first; see `docs/WEB_CALL_TRANSPORT_PLAN.md`.
 - **A tunnel you stopped still looks configured.** Check the listener (`ss -lun | grep <port>`)
   before believing a passing run.
 
-A longer version of this section, with the same commands and a record of what was measured,
-ships in the source archive as `docs/UDP_TUNNELING.md`. It is archive-only because this
-repository ignores `*.md` except `README.md` and this file.
+Detailed internal UDP tunneling notes are excluded from public/distributable source archives
+because this repository ignores `*.md` except `README.md` and this file.
 
 ### Proving the tunnel actually carries the call
 

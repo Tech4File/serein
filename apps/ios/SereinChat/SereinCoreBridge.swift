@@ -63,35 +63,53 @@ enum SereinCoreBridge {
         let responderToInitiator: Data
     }
 
+    static let callSuiteLegacyV1AES256GCMDual: UInt16 = 1
+    static let callSuiteV2AES256GCMChaCha20Poly1305: UInt16 = 2
+
+    static func callSuiteSupportedMask() -> UInt16 { serein_core_call_suite_supported_mask() }
+    static func callSuiteKnownMask() -> UInt16 { serein_core_call_suite_known_mask() }
+    static func isCallSuiteImplemented(_ suiteID: UInt16) -> Bool { serein_core_call_suite_is_implemented(suiteID) == 1 }
+    static func callSuiteHasDistinctAlgorithms(_ suiteID: UInt16) -> Bool { serein_core_call_suite_distinct_algorithms(suiteID) == 1 }
+
+    static func negotiateCallSuite(localMask: UInt16, peerMask: UInt16) throws -> UInt16 {
+        let selected = serein_core_call_suite_negotiate(localMask, peerMask)
+        guard selected > 0, selected <= Int32(UInt16.max) else { throw RatchetError.operationFailed }
+        return UInt16(selected)
+    }
+
     final class CallHandshakeTranscript {
         private var handle: OpaquePointer?
         private let lock = NSLock()
+        let cipherSuite: UInt16
 
         init(callID: Data, membershipEpoch: UInt64, relayNonce: Data, mediaProfile: UInt16,
+             cipherSuite: UInt16 = 2,
              initiatorDeviceID: Data, initiatorLayer1Public: Data, initiatorLayer2Public: Data,
              initiatorSigningPublicSEC1: Data, responderDeviceID: Data, responderLayer1Public: Data,
              responderLayer2Public: Data, responderSigningPublicSEC1: Data,
              roomCommitment: Data? = nil) throws {
+            guard serein_core_call_suite_is_implemented(cipherSuite) == 1 else { throw RatchetError.invalidInput }
             guard callID.count == 16, membershipEpoch > 0, relayNonce.count == 32, mediaProfile > 0,
                   initiatorDeviceID.count == 16, responderDeviceID.count == 16,
                   initiatorLayer1Public.count == 32, initiatorLayer2Public.count == 32,
                   responderLayer1Public.count == 32, responderLayer2Public.count == 32,
                   initiatorSigningPublicSEC1.count == 65, responderSigningPublicSEC1.count == 65 else { throw RatchetError.invalidInput }
+            self.cipherSuite = cipherSuite
             if let roomCommitment {
                 guard roomCommitment.count == 32 else { throw RatchetError.invalidInput }
                 handle = withCallBytePointers([callID, relayNonce, roomCommitment, initiatorDeviceID,
                     initiatorLayer1Public, initiatorLayer2Public, initiatorSigningPublicSEC1,
                     responderDeviceID, responderLayer1Public, responderLayer2Public,
                     responderSigningPublicSEC1]) { p in
-                    serein_core_call_handshake_transcript_for_room(p[0], membershipEpoch, p[1],
-                        mediaProfile, p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10])
+                    serein_core_call_handshake_transcript_for_room_with_suite(p[0], membershipEpoch, p[1],
+                        mediaProfile, cipherSuite, p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10])
                 }
             } else {
                 handle = withCallBytePointers([callID, relayNonce, initiatorDeviceID, initiatorLayer1Public,
                     initiatorLayer2Public, initiatorSigningPublicSEC1, responderDeviceID, responderLayer1Public,
                     responderLayer2Public, responderSigningPublicSEC1]) { p in
-                    serein_core_call_handshake_transcript_new(p[0], membershipEpoch, p[1], mediaProfile,
-                        p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9])
+                    serein_core_call_handshake_transcript_new_with_suite(p[0], membershipEpoch, p[1], mediaProfile,
+                        cipherSuite, p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9])
                 }
             }
             guard handle != nil else { throw RatchetError.operationFailed }
@@ -1000,14 +1018,18 @@ enum SereinCoreBridge {
     final class RoomMediaRuntime {
         private var handle: OpaquePointer?
         private let lock = NSLock()
-        private init(handle: OpaquePointer) { self.handle = handle }
+        let cipherSuite: UInt16
+        private init(handle: OpaquePointer, cipherSuite: UInt16) { self.handle = handle; self.cipherSuite = cipherSuite }
 
-        init(callID: Data, localDeviceID: Data, epoch: UInt64, commitment: Data) throws {
-            guard callID.count == 16, localDeviceID.count == 16, epoch > 0, commitment.count == 32 else {
+        init(callID: Data, localDeviceID: Data, epoch: UInt64, commitment: Data,
+             cipherSuite: UInt16 = 2) throws {
+            guard callID.count == 16, localDeviceID.count == 16, epoch > 0, commitment.count == 32,
+                  serein_core_call_suite_is_implemented(cipherSuite) == 1 else {
                 throw RatchetError.invalidInput
             }
+            self.cipherSuite = cipherSuite
             handle = withCallBytePointers([callID, localDeviceID, commitment]) { p in
-                serein_core_call_room_new(p[0], p[1], epoch, p[2])
+                serein_core_call_room_new_with_suite(p[0], p[1], epoch, p[2], cipherSuite)
             }
             guard handle != nil else { throw RatchetError.operationFailed }
         }

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(cat "$ROOT/VERSION")"
 cargo build --manifest-path "$ROOT/crates/serein-core/Cargo.toml" --locked --release
-ARCHIVE="$ROOT/target/release/libserein_core.a"
+ARCHIVE="${CARGO_TARGET_DIR:-$ROOT/target}/release/libserein_core.a"
 [[ -s "$ARCHIVE" ]] || { echo "Rust static library is missing: $ARCHIVE" >&2; exit 2; }
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

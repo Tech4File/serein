@@ -41,8 +41,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/sync-version
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.94.0
           targets: wasm32-unknown-unknown
       - name: Build shared Rust/WASM core and generated design tokens
         run: |
@@ -72,7 +73,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/sync-version
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.94.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --manifest-path backend/Cargo.toml
       - run: cargo test --workspace --locked
@@ -97,8 +100,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/sync-version
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.94.0
           targets: ${{ matrix.target }}
       - name: Configure Android NDK toolchain for Linux cross-check
         if: runner.os == 'Linux'
@@ -137,8 +141,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/sync-version
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.94.0
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
       - uses: actions/setup-java@v4
         with:
@@ -187,8 +192,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/sync-version
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.94.0
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
       - uses: actions/setup-java@v4
         with:

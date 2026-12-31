@@ -27,6 +27,7 @@ final class SereinAndroidCallController implements AutoCloseable {
         void onEndpointSetupFailure(String message);
         void onTransportFailure(String message);
         default void onMediaStatus(String message) { }
+        default void onGroupAudioState(UUID callId, long epoch, boolean captureStarted, String message) { }
         default void onMediaFailure(String message) { }
         default void onRemoteVideo(boolean visible) { }
         default void onVideoStatus(String status) { }
@@ -66,12 +67,13 @@ final class SereinAndroidCallController implements AutoCloseable {
     private SereinCallControlConsumer.PinnedIdentityResolver extraRoomIdentityResolver;
     private volatile long roomAudioAlias;
     private volatile boolean roomAudioRunning;
+    private volatile long roomCaptureGeneration;
     private volatile android.media.AudioRecord roomRecorder;
     private volatile Thread roomAudioThread;
     private final java.util.Map<UUID, android.media.AudioTrack> roomTracks = new java.util.concurrent.ConcurrentHashMap<>();
     private long nextAudioObjectId = 1;
     private long nextVideoObjectId = 1;
-    private boolean lastMutedState;
+    private volatile boolean lastMutedState;
     private SereinCallHandshakeCoordinator handshake;
     private SereinCoreNative.CallLifecycle callLifecycle;
     private SereinCoreNative.MediaReadiness mediaReadiness;
@@ -107,7 +109,8 @@ final class SereinAndroidCallController implements AutoCloseable {
             SereinCallNativeTransport connected = null;
             try {
                 if (!engine.ready() || engine.localDeviceId().isEmpty()) throw new IllegalStateException("Secure conversation device identity is not ready.");
-                connected = SereinCallNativeTransport.connect(context, api, engine.localDeviceId()).get(30, TimeUnit.SECONDS);
+                connected = SereinCallConnectionAwait.await(
+                        SereinCallNativeTransport.connect(context, api, engine.localDeviceId()), 30, TimeUnit.SECONDS);
                 if (closed.get()) { connected.close(); throw new IllegalStateException("Call controller closed during QUIC setup."); }
                 UUID localDevice = UUID.fromString(engine.localDeviceId());
                 SereinCallSessionControl sessionControl = new SereinCallSessionControl(engine.callSigningKeyPair(), engine.localDeviceId(), connected);
@@ -438,8 +441,8 @@ final class SereinAndroidCallController implements AutoCloseable {
         SereinCallNativeTransport replacement = null;
         try {
             if (closed.get()) throw new IllegalStateException("Call controller closed during reconnect.");
-            replacement = SereinCallNativeTransport.connect(context, api, engine.localDeviceId())
-                    .get(30, TimeUnit.SECONDS);
+            replacement = SereinCallConnectionAwait.await(
+                    SereinCallNativeTransport.connect(context, api, engine.localDeviceId()), 30, TimeUnit.SECONDS);
             SereinCallSessionControl newControl = new SereinCallSessionControl(engine.callSigningKeyPair(),
                     engine.localDeviceId(), replacement);
             SereinCallControlConsumer newConsumer = new SereinCallControlConsumer(
@@ -838,24 +841,31 @@ final class SereinAndroidCallController implements AutoCloseable {
                     Arrays.fill(callBytes, (byte) 0); Arrays.fill(localBytes, (byte) 0);
                 }
             }
-            if (isGroupInvitee && callLifecycle != null && callLifecycle.phase() != SereinCallReconnectWindow.PHASE_CONNECTED) {
-                callLifecycle.peerIdentityVerified();
-                callLifecycle.verifyMembershipEpoch(snap.epoch, snap.epoch);
-                callLifecycle.confirmLayer1();
-                callLifecycle.confirmLayer2();
-                callLifecycle.confirmMutualMedia();
-                callLifecycle.mediaReady();
-            }
+            // A committed room epoch alone is not proof of mutual media readiness.
+            // Keep the lifecycle unconnected until a real group-readiness protocol exists.
         }
         if (oldMedia != null) oldMedia.closeWithoutEndingCall();
         stopRoomAudio();
+        postGroupAudioState(call, snap.epoch, false, "Group room epoch " + snap.epoch
+                + " committed; media connectivity is not yet confirmed (" + snap.roster.size()
+                + " participants, " + SereinCallAudioProfile.describe(snap.audioProfile)
+                + (snap.videoProfile == 0 ? ", audio-only in mixed room)" : ")"));
         if (activeTransport != null) {
             try { activeTransport.clearCallTracks(call); } catch (RuntimeException ignored) { }
             startRoomAudio(call, snap, activeTransport);
+        } else {
+            postGroupAudioState(call, snap.epoch, false, "Group audio cannot start: call transport unavailable.");
         }
-        main.post(() -> listener.onMediaStatus("Connected · group room epoch " + snap.epoch
-                + " (" + snap.roster.size() + " participants, " + SereinCallAudioProfile.describe(snap.audioProfile)
-                + (snap.videoProfile == 0 ? ", audio-only in mixed room)" : ")")));
+    }
+
+    private void postGroupAudioState(UUID call, long epoch, boolean captureStarted, String message) {
+        main.post(() -> {
+            synchronized (callLock) {
+                if (closed.get() || !call.equals(activeCallId) || activeMembershipEpoch != epoch) return;
+                if (captureStarted && !roomAudioRunning) return;
+            }
+            listener.onGroupAudioState(call, epoch, captureStarted, message);
+        });
     }
 
     private void startRoomAudio(UUID call, SereinCallRoomSession.Snapshot snap, SereinCallNativeTransport activeTransport) {
@@ -869,7 +879,12 @@ final class SereinAndroidCallController implements AutoCloseable {
                 activeTransport.requestRoomTrack(2, call, snap.epoch, m.deviceId, 1, snap.audioProfile, 0);
             }
             if (snap.audioProfile != SereinCallAudioProfile.PCM16) {
-                main.post(() -> listener.onMediaStatus("Room audio track authorized (Opus group audio pending native encoder wiring; add an iOS peer or use PCM16 room)."));
+                postGroupAudioState(call, snap.epoch, false, "Group Opus audio is not available: native encoder wiring is incomplete.");
+                return;
+            }
+            if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                postGroupAudioState(call, snap.epoch, false, "Group room audio requires microphone permission.");
                 return;
             }
             int sampleRate = SereinCallAudioProfile.PCM16_SAMPLE_RATE;
@@ -880,36 +895,72 @@ final class SereinAndroidCallController implements AutoCloseable {
                     android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION, sampleRate,
                     android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT,
                     Math.max(minIn * 2, frameBytes * 4));
-            if (recorder.getState() != android.media.AudioRecord.STATE_INITIALIZED) { recorder.release(); return; }
-            roomRecorder = recorder;
-            roomAudioRunning = true;
-            recorder.startRecording();
+            if (recorder.getState() != android.media.AudioRecord.STATE_INITIALIZED) {
+                recorder.release();
+                postGroupAudioState(call, snap.epoch, false, "Group microphone could not be initialized.");
+                return;
+            }
+            final long captureGeneration;
+            synchronized (callLock) {
+                if (closed.get() || !call.equals(activeCallId) || activeMembershipEpoch != snap.epoch) {
+                    recorder.release();
+                    return;
+                }
+                captureGeneration = ++roomCaptureGeneration;
+                roomRecorder = recorder;
+                roomAudioRunning = true;
+            }
+            try {
+                recorder.startRecording();
+            } catch (RuntimeException failure) {
+                synchronized (callLock) {
+                    if (roomCaptureGeneration == captureGeneration && roomRecorder == recorder) {
+                        roomAudioRunning = false;
+                        roomRecorder = null;
+                    }
+                }
+                recorder.release();
+                throw failure;
+            }
             Thread thread = daemon(() -> {
                 byte[] buf = new byte[frameBytes];
                 try {
-                    while (roomAudioRunning && !closed.get()) {
+                    while (roomAudioRunning && roomCaptureGeneration == captureGeneration && !closed.get()) {
                         int read = 0;
-                        while (read < frameBytes && roomAudioRunning && !closed.get()) {
+                        while (read < frameBytes && roomAudioRunning && roomCaptureGeneration == captureGeneration && !closed.get()) {
                             int n = recorder.read(buf, read, frameBytes - read);
-                            if (n <= 0) break;
+                            if (n <= 0) throw new IllegalStateException("Microphone read failed: " + n);
                             read += n;
                         }
+                        if (!roomAudioRunning || roomCaptureGeneration != captureGeneration || closed.get()) break;
                         if (read != frameBytes) continue;
                         if (lastMutedState) Arrays.fill(buf, (byte) 0);
                         SereinCallRoomSession room;
                         synchronized (callLock) { room = roomSession; }
-                        if (room == null || !room.committed()) break;
+                        if (room == null || !room.committed())
+                            throw new IllegalStateException("Committed group room is unavailable.");
                         room.sealAndSendMedia(1, SereinCallAudioProfile.PCM16, buf, alias, activeTransport);
                     }
-                } catch (Exception ignored) {
+                } catch (Exception failure) {
+                    boolean ownsRecorder;
+                    synchronized (callLock) {
+                        ownsRecorder = roomCaptureGeneration == captureGeneration && roomRecorder == recorder;
+                        if (ownsRecorder) { roomAudioRunning = false; roomRecorder = null; }
+                    }
+                    if (ownsRecorder) {
+                        try { recorder.stop(); } catch (RuntimeException ignored) { }
+                        try { recorder.release(); } catch (RuntimeException ignored) { }
+                        postGroupAudioState(call, snap.epoch, false, "Group microphone stopped: " + safeMessage(failure));
+                    }
                 } finally {
                     Arrays.fill(buf, (byte) 0);
                 }
             }, "serein-room-audio-tx");
             roomAudioThread = thread;
             thread.start();
+            postGroupAudioState(call, snap.epoch, true, "Group microphone active; media connectivity remains unconfirmed.");
         } catch (Exception failure) {
-            main.post(() -> listener.onMediaStatus("Group room audio could not start: " + safeMessage(failure)));
+            postGroupAudioState(call, snap.epoch, false, "Group room audio could not start: " + safeMessage(failure));
         }
     }
 
@@ -959,8 +1010,12 @@ final class SereinAndroidCallController implements AutoCloseable {
     }
 
     private void stopRoomAudio() {
-        roomAudioRunning = false;
-        android.media.AudioRecord rec = roomRecorder; roomRecorder = null;
+        android.media.AudioRecord rec;
+        synchronized (callLock) {
+            roomCaptureGeneration++;
+            roomAudioRunning = false;
+            rec = roomRecorder; roomRecorder = null;
+        }
         if (rec != null) { try { rec.stop(); } catch (RuntimeException ignored) { } try { rec.release(); } catch (RuntimeException ignored) { } }
         Thread t = roomAudioThread; roomAudioThread = null;
         if (t != null) t.interrupt();

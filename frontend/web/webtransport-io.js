@@ -121,9 +121,9 @@
       slot.reader = readable?.getReader() || null;
       slot.writer = writable?.getWriter() || null;
       let readDone = !slot.reader, writeDone = !slot.writer;
-      let reading = false, writing = false;
+      let reading = false, writing = false, finishing = false, closing = null;
       let pending = null, pendingOffset = 0;
-      function release() { if (readDone && writeDone) streams.delete(slot); }
+      function release() { if (readDone && writeDone && !finishing) streams.delete(slot); }
       return Object.freeze({
         async read() {
           if (closed || readDone) return null;
@@ -158,48 +158,79 @@
         async finishWrite() {
           if (writeDone) return;
           if (writing) throw new Error('WebTransport stream write is still pending.');
-          writeDone = true;
-          try { await slot.writer.close(); } catch (error) { fail(error); throw error; } finally { release(); }
+          writeDone = true; finishing = true;
+          try { await slot.writer.close(); } catch (error) { if (!closing) fail(error); throw error; }
+          finally { finishing = false; release(); }
         },
         async close() {
-          if (readDone && writeDone) return;
-          const cancelRead = !readDone; const abortWrite = !writeDone;
-          readDone = true; writeDone = true; pending = null; release();
-          try { if (cancelRead) await slot.reader.cancel(); }
-          finally { if (abortWrite) await slot.writer.abort(); }
+          if (closing) return closing;
+          if (readDone && writeDone && !finishing) return;
+          const cancelRead = !readDone; const abortWrite = !writeDone || finishing;
+          readDone = true; writeDone = true; pending = null;
+          // Start both shutdown operations immediately; a stuck read cancel must
+          // not prevent aborting writes. Keep the slot until both settle, including FIN.
+          closing = (async () => {
+            const operations = [];
+            if (cancelRead) operations.push(Promise.resolve().then(() => slot.reader.cancel()));
+            if (abortWrite) operations.push(Promise.resolve().then(() => slot.writer.abort()));
+            const results = await Promise.allSettled(operations);
+            release();
+            const failure = results.find(result => result.status === 'rejected');
+            if (failure) throw failure.reason;
+          })();
+          return closing;
         },
       });
     }
     async function createStream(bidirectional) {
       const slot = reserve();
+      let readable = null, writable = null;
       try {
         const stream = bidirectional ? await transport.createBidirectionalStream() : await transport.createUnidirectionalStream();
-        const readable = bidirectional ? stream.readable : null;
-        const writable = bidirectional ? stream.writable : stream;
-        if (closed) {
-          try { await readable?.cancel(); } finally { await writable?.abort(); }
-          throw new Error('WebTransport is closed.');
-        }
+        readable = bidirectional ? stream.readable : null;
+        writable = bidirectional ? stream.writable : stream;
+        if (closed) throw new Error('WebTransport is closed.');
         return wrap(slot, readable, writable);
-      } catch (error) { streams.delete(slot); throw error; }
+      } catch (error) {
+        // getReader may have succeeded even when acquiring the writer failed.
+        // Release whichever handles were acquired, without masking the failure.
+        const readSide = slot.reader || readable, writeSide = slot.writer || writable;
+        try { Promise.resolve(readSide?.cancel()).catch(() => {}); } catch { /* already closed */ }
+        try { Promise.resolve(writeSide?.abort()).catch(() => {}); } catch { /* already closed */ }
+        streams.delete(slot);
+        throw error;
+      }
+    }
+    function discardIncoming(value, bidi, slot = null) {
+      const readSide = slot?.reader || (bidi ? value?.readable : value);
+      const writeSide = slot?.writer || (bidi ? value?.writable : null);
+      // Either half may stall or reject. Initiate them independently and never
+      // wait for a browser shutdown operation before failing the session.
+      try { Promise.resolve(readSide?.cancel()).catch(() => {}); } catch {}
+      try { Promise.resolve(writeSide?.abort()).catch(() => {}); } catch {}
+      if (slot) streams.delete(slot);
     }
     function acceptIncoming(readable, callback, bidi) {
       if (typeof callback !== 'function') return;
       if (!readable || typeof readable.getReader !== 'function') { fail(new Error('WebTransport incoming streams are unavailable.')); return; }
-      const incoming = readable.getReader(); incomingReaders.push(incoming);
+      let incoming;
+      try { incoming = readable.getReader(); }
+      catch (error) { fail(error); return; }
+      incomingReaders.push(incoming);
       (async () => {
         try {
           while (!closed) {
             const item = await incoming.read();
             if (item.done) { if (!closed) throw new Error('WebTransport incoming stream source ended.'); return; }
+            if (closed) { discardIncoming(item.value, bidi); return; }
             let slot;
-            try { slot = reserve(); } catch (error) {
-              if (bidi) { await item.value.readable.cancel(); await item.value.writable.abort(); }
-              else await item.value.cancel();
+            try {
+              slot = reserve();
+              callback(wrap(slot, bidi ? item.value.readable : item.value, bidi ? item.value.writable : null));
+            } catch (error) {
+              discardIncoming(item.value, bidi, slot);
               throw error;
             }
-            try { callback(wrap(slot, bidi ? item.value.readable : item.value, bidi ? item.value.writable : null)); }
-            catch (error) { throw error; }
           }
         } catch (error) { fail(error); }
       })();

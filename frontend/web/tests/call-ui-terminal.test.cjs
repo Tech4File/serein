@@ -54,11 +54,11 @@ test('the terminal screen hides the live controls instead of leaving dead button
 test('Web video starts only after capability and endpoint checks, and audio never opens a camera', () => {
   assert.match(html, /Web-to-native H\.264 is not available/);
   assert.match(app, /probeWebCallVideo\(\)/);
-  assert.match(app, /requestCapture\(1\)/);
+  assert.match(app, /requestCapture\(1, window, \{ signal: controller\.signal \}\)/);
   const start = app.match(/async function startCallControl\(\)\s*\{([\s\S]*?)\n  \}/);
   assert.ok(start, 'the outgoing request handler exists');
   const probe = start[1].indexOf('probeWebCallVideo()');
-  const capture = start[1].indexOf('requestCapture(1)');
+  const capture = start[1].indexOf('requestCallMicrophone(');
   assert.ok(probe >= 0 && capture > probe, 'probe video support before requesting microphone access');
   // Audio media never opens a camera.
   assert.doesNotMatch(read('frontend/web/call-audio-session.js'), /getUserMedia\(\{[^}]*video: true/);
@@ -68,8 +68,8 @@ test('Web video starts only after capability and endpoint checks, and audio neve
 test('the incoming call dialog identifies the caller and states what answering means', () => {
   assert.match(html, /id="incomingCallInitials"/);
   assert.match(app, /\$\('incomingCallInitials'\)\.textContent\s*=\s*incomingName\.trim\(\)\.split/);
-  assert.match(app, /'Video call request · answering starts the camera only if this browser can carry video/);
+  assert.match(app, /'Video call request · answer with audio or video/);
   // Answering is still the explicit audio path; declining stays available.
-  assert.match(app, /\$\('callAnswerIncoming'\)\.addEventListener\('click',\s*answerIncomingCall\);/);
+  assert.match(app, /\$\('callAnswerIncoming'\)\.addEventListener\('click',\s*\(\)\s*=>\s*\{\s*void answerIncomingCall\(\{ allowVideo: false \}\);\s*\}\);/);
   assert.match(app, /\$\('callDeclineIncoming'\)\.addEventListener\('click',\s*declineIncomingCall\);/);
 });

@@ -122,7 +122,13 @@ impl RoomCallTrack {
         if !matches!(codec_profile, 1 | 2) {
             return Err(CallTrackError::InvalidName);
         }
-        Ok(Self { call_id, membership_epoch, sender_device_id, media_kind, codec_profile })
+        Ok(Self {
+            call_id,
+            membership_epoch,
+            sender_device_id,
+            media_kind,
+            codec_profile,
+        })
     }
 
     pub fn to_full_track_name(self) -> Result<FullTrackName, CallTrackError> {
@@ -170,7 +176,13 @@ impl RoomCallTrack {
             b"2" => 2,
             _ => return Err(CallTrackError::InvalidName),
         };
-        Self::new(call_id, membership_epoch, sender_device_id, kind, codec_profile)
+        Self::new(
+            call_id,
+            membership_epoch,
+            sender_device_id,
+            kind,
+            codec_profile,
+        )
     }
 }
 

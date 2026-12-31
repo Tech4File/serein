@@ -7,9 +7,6 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand_core::RngCore;
 use serde::Serialize;
-use serein_core::push_ringing::{
-    ring_decision, RingDecision, RingFacts, RingSuppression, WakeSupport,
-};
 use serein_core::call_control::{
     decode_call_setup_body, CallControlKind, CallSetupBody, SignedCallControl,
 };
@@ -18,6 +15,9 @@ use serein_core::call_room_candidate::{
 };
 use serein_core::call_room_control::{
     RoomCandidateAnnouncement, RoomCommitBody, RoomKeyEnvelopeBody, RoomReadyBody,
+};
+use serein_core::push_ringing::{
+    ring_decision, RingDecision, RingFacts, RingSuppression, WakeSupport,
 };
 // Only the hub's own tests encode a setup body; the runtime path never does.
 #[cfg(test)]
@@ -262,12 +262,18 @@ impl ActiveMediaCall {
         target_user: Uuid,
         target_device: Uuid,
     ) -> Result<ControlRoute, HubError> {
-        if !self.joined_members.contains(&(inviter_user, inviter_device)) {
+        if !self
+            .joined_members
+            .contains(&(inviter_user, inviter_device))
+        {
             return Err(HubError::WrongDevice);
         }
         if target_user.is_nil()
             || target_device.is_nil()
-            || self.joined_members.iter().any(|&(user, device)| user == target_user || device == target_device)
+            || self
+                .joined_members
+                .iter()
+                .any(|&(user, device)| user == target_user || device == target_device)
         {
             return Err(HubError::InvalidInput);
         }
@@ -693,7 +699,12 @@ fn resolve_setup_pair(
     let recipient_joined = joined_device_of(call, recipient_user_id) == Some(recipient_device_id);
     let recipient_pending =
         pending_device_of(call, recipient_user_id, now) == Some(recipient_device_id);
-    match (sender_joined, sender_pending, recipient_joined, recipient_pending) {
+    match (
+        sender_joined,
+        sender_pending,
+        recipient_joined,
+        recipient_pending,
+    ) {
         (true, _, _, true) => Some((
             sender_user_id,
             sender_device_id,
@@ -950,9 +961,13 @@ impl CallHub {
         {
             return Err(HubError::Capacity);
         }
-        state
-            .push_endpoints
-            .insert(device_id, PushEndpoint { platform, registered: now });
+        state.push_endpoints.insert(
+            device_id,
+            PushEndpoint {
+                platform,
+                registered: now,
+            },
+        );
         Ok(())
     }
 
@@ -1007,10 +1022,12 @@ impl CallHub {
         let mut candidates = Vec::new();
         {
             let call = state.calls.get(&call_id).ok_or(HubError::NotFound)?;
-            for member in call.members.values().filter(|member| member.invited
-                && only_user_id.is_none_or(|user_id| user_id == member.user_id)) {
+            for member in call.members.values().filter(|member| {
+                member.invited && only_user_id.is_none_or(|user_id| user_id == member.user_id)
+            }) {
                 let invite_pending = member.invite_expires.is_some_and(|deadline| now < deadline);
-                let account_busy = account_occupancy(&state, member.user_id, Some(call_id)).is_some();
+                let account_busy =
+                    account_occupancy(&state, member.user_id, Some(call_id)).is_some();
                 for device in &member.allowed_devices {
                     let endpoint = state
                         .push_endpoints
@@ -1024,7 +1041,9 @@ impl CallHub {
                         .get(device)
                         .filter(|window| {
                             now.saturating_duration_since(window.started)
-                                < Duration::from_millis(serein_core::push_ringing::RING_PUSH_WINDOW_MS)
+                                < Duration::from_millis(
+                                    serein_core::push_ringing::RING_PUSH_WINDOW_MS,
+                                )
                         })
                         .map_or(0, |window| window.pushes);
                     let facts = RingFacts {
@@ -1034,8 +1053,9 @@ impl CallHub {
                         account_busy_elsewhere: account_busy,
                         device_in_other_call: device_in_other_call(&state, *device, call_id),
                         push_endpoint_registered: endpoint.is_some(),
-                        wake_support: endpoint
-                            .map_or(WakeSupport::None, |endpoint| endpoint.platform.wake_support()),
+                        wake_support: endpoint.map_or(WakeSupport::None, |endpoint| {
+                            endpoint.platform.wake_support()
+                        }),
                         pushes_in_window,
                     };
                     candidates.push((
@@ -1098,12 +1118,18 @@ impl CallHub {
         let now = Instant::now();
         let mut state = self.state.lock().map_err(|_| HubError::Capacity)?;
         expire(&mut state, now);
-        let planned = state.delivered_rings.get(&device_id)
+        let planned = state
+            .delivered_rings
+            .get(&device_id)
             .filter(|ring| ring.user_id == user_id && &ring.nonce == nonce)
             .ok_or(HubError::NotFound)?;
-        let call = state.calls.get(&planned.call_id).ok_or(HubError::NotFound)?;
+        let call = state
+            .calls
+            .get(&planned.call_id)
+            .ok_or(HubError::NotFound)?;
         let member = call.members.get(&user_id).ok_or(HubError::NotFound)?;
-        if !member.invited || !member.allowed_devices.contains(&device_id)
+        if !member.invited
+            || !member.allowed_devices.contains(&device_id)
             || member.invite_expires.is_none_or(|deadline| now >= deadline)
             || member.ring_nonce.as_ref() != Some(nonce)
         {
@@ -1246,7 +1272,9 @@ impl CallHub {
         // second device of the same account is a rival claimant and is refused
         // without disturbing the seat that already won.
         if let Some(held_by) = invitee.accepted_device {
-            return if held_by == device_id && invitee.setup_expires.is_some_and(|deadline| now < deadline) {
+            return if held_by == device_id
+                && invitee.setup_expires.is_some_and(|deadline| now < deadline)
+            {
                 Ok(())
             } else {
                 Err(HubError::InvalidState)
@@ -1409,9 +1437,9 @@ impl CallHub {
                 .calls
                 .values()
                 .filter(|call| {
-                    call.members.values().any(|member| {
-                        member.invited && member.allowed_devices.contains(device)
-                    })
+                    call.members
+                        .values()
+                        .any(|member| member.invited && member.allowed_devices.contains(device))
                 })
                 .count();
             if pending >= MAX_PENDING_CALLS_PER_DEVICE {
@@ -2110,12 +2138,8 @@ impl CallHub {
                     .setup_transcript_signatures
                     .get(&(route.recipient_device_id, route.sender_device_id));
                 if other_hash.is_some_and(|expected| expected != transcript_hash)
-                    || !call
-                        .setup_key_shares
-                        .contains(&(joined_device, accepted))
-                    || !call
-                        .setup_key_shares
-                        .contains(&(accepted, joined_device))
+                    || !call.setup_key_shares.contains(&(joined_device, accepted))
+                    || !call.setup_key_shares.contains(&(accepted, joined_device))
                     || call.setup_transcript_signatures.contains_key(&direction)
                 {
                     return Err(HubError::InvalidState);
@@ -2129,9 +2153,7 @@ impl CallHub {
             // meaningful between two devices that are already joined.
             CallSetupBody::MediaReadinessDeclare { .. }
             | CallSetupBody::MediaReadinessProof { .. }
-            | CallSetupBody::KeyframeRequest { .. } => {
-                return Err(HubError::InvalidInput)
-            }
+            | CallSetupBody::KeyframeRequest { .. } => return Err(HubError::InvalidInput),
             CallSetupBody::KeyConfirmation(_) => {
                 if !call
                     .setup_transcript_signatures
@@ -2178,9 +2200,7 @@ impl CallHub {
             // control, never as setup material: the hub records no video state.
             CallSetupBody::MediaReadinessDeclare { .. }
             | CallSetupBody::MediaReadinessProof { .. }
-            | CallSetupBody::KeyframeRequest { .. } => {
-                return Err(HubError::InvalidInput)
-            }
+            | CallSetupBody::KeyframeRequest { .. } => return Err(HubError::InvalidInput),
         }
         state.replayed_control_count += 1;
         let call = state.calls.get(&call_id).ok_or(HubError::NotFound)?;
@@ -2397,7 +2417,8 @@ impl CallHub {
         }
         // A repeat of state-like control is an idempotent no-op. A keyframe demand is
         // never treated that way: see `relay_verified_keyframe_request`.
-        if policy == JoinedControlPolicy::SignedContentDedup && call.replayed_controls.contains(&replay_key)
+        if policy == JoinedControlPolicy::SignedContentDedup
+            && call.replayed_controls.contains(&replay_key)
         {
             return Ok(());
         }
@@ -2415,7 +2436,9 @@ impl CallHub {
                 .calls
                 .get(&call_id)
                 .and_then(|call| call.keyframe_rates.get(&route.sender_device_id))
-                .filter(|rate| now.saturating_duration_since(rate.started) < Duration::from_secs(1));
+                .filter(|rate| {
+                    now.saturating_duration_since(rate.started) < Duration::from_secs(1)
+                });
             if rate.is_some_and(|rate| rate.count >= MAX_KEYFRAME_REQUESTS_PER_SENDER_SECOND) {
                 return Err(HubError::Capacity);
             }
@@ -2427,28 +2450,28 @@ impl CallHub {
         ensure_event_capacity(&state, &[route.recipient_device_id])?;
         enqueue(&mut state, route.recipient_device_id, event)?;
         let call = state.calls.get_mut(&call_id).ok_or(HubError::NotFound)?;
-        match policy {
-            JoinedControlPolicy::SignedContentDedup => {
-                if call.replayed_controls.insert(replay_key) {
-                    state.replayed_control_count += 1;
-                }
-            }
+        let inserted_replay = match policy {
+            JoinedControlPolicy::SignedContentDedup => call.replayed_controls.insert(replay_key),
             JoinedControlPolicy::KeyframeDemand => {
-                let rate = call
-                    .keyframe_rates
-                    .entry(route.sender_device_id)
-                    .or_insert(KeyframeRate {
-                        started: now,
-                        count: 0,
-                    });
+                let rate =
+                    call.keyframe_rates
+                        .entry(route.sender_device_id)
+                        .or_insert(KeyframeRate {
+                            started: now,
+                            count: 0,
+                        });
                 if now.saturating_duration_since(rate.started) >= Duration::from_secs(1) {
                     rate.started = now;
                     rate.count = 0;
                 }
                 rate.count = rate.count.saturating_add(1);
+                false
             }
-        }
+        };
         call.accepted_control_nonces.insert(nonce_key);
+        if inserted_replay {
+            state.replayed_control_count += 1;
+        }
         Ok(())
     }
 
@@ -2496,7 +2519,12 @@ impl CallHub {
         match decode_call_setup_body(CallControlKind::RejoinProof, envelope.body())
             .map_err(|_| HubError::InvalidInput)?
         {
-            (_, CallSetupBody::RejoinProof { nonce: proof_nonce, .. }) => {
+            (
+                _,
+                CallSetupBody::RejoinProof {
+                    nonce: proof_nonce, ..
+                },
+            ) => {
                 if proof_nonce == [0; 32] {
                     return Err(HubError::InvalidInput);
                 }
@@ -2731,7 +2759,12 @@ impl CallHub {
         let now = Instant::now();
         let mut state = self.state.lock().map_err(|_| HubError::Capacity)?;
         expire(&mut state, now);
-        let replay_key = (membership_epoch, sender_device_id, media_kind, codec_profile);
+        let replay_key = (
+            membership_epoch,
+            sender_device_id,
+            media_kind,
+            codec_profile,
+        );
         let recipients: Vec<Uuid> = {
             let call = state.calls.get(&call_id).ok_or(HubError::NotFound)?;
             let sender = call
@@ -2777,9 +2810,7 @@ impl CallHub {
             }
             let rate = call.room_media_rates.get(&sender_device_id);
             let (used_bytes, used_frames) = rate
-                .filter(|rate| {
-                    now.saturating_duration_since(rate.started) < Duration::from_secs(1)
-                })
+                .filter(|rate| now.saturating_duration_since(rate.started) < Duration::from_secs(1))
                 .map_or((0, 0), |rate| (rate.bytes, rate.frames));
             if used_bytes.saturating_add(ciphertext_len) > MAX_MEDIA_BYTES_PER_SENDER_SECOND
                 || used_frames >= MAX_MEDIA_FRAMES_PER_SENDER_SECOND
@@ -2790,9 +2821,7 @@ impl CallHub {
                 .recipients
                 .iter()
                 .map(|bytes| Uuid::from_bytes(*bytes))
-                .filter(|device| {
-                    joined_devices.contains(device) && *device != sender_device_id
-                })
+                .filter(|device| joined_devices.contains(device) && *device != sender_device_id)
                 .collect()
         };
         let frame_bytes = ciphertext_len;
@@ -2910,9 +2939,7 @@ impl CallHub {
         }
         state.queued_room_media_frames =
             state.queued_room_media_frames.saturating_sub(drained_count);
-        state.queued_room_media_bytes = state
-            .queued_room_media_bytes
-            .saturating_sub(removed_bytes);
+        state.queued_room_media_bytes = state.queued_room_media_bytes.saturating_sub(removed_bytes);
         if is_empty {
             state.room_media_queues.remove(&device_id);
         }
@@ -2971,7 +2998,11 @@ impl CallHub {
             }
             return Ok(());
         }
-        if !route.recipients.iter().any(|recipient| recipient == device_id.as_bytes()) {
+        if !route
+            .recipients
+            .iter()
+            .any(|recipient| recipient == device_id.as_bytes())
+        {
             return Err(HubError::WrongDevice);
         }
         Ok(())
@@ -3266,11 +3297,7 @@ impl CallHub {
         let mut devices: Vec<(Uuid, Uuid)> = call
             .members
             .values()
-            .filter_map(|member| {
-                member
-                    .joined_device
-                    .map(|device| (member.user_id, device))
-            })
+            .filter_map(|member| member.joined_device.map(|device| (member.user_id, device)))
             .collect();
         devices.sort_unstable();
         Ok(devices)
@@ -3317,7 +3344,9 @@ impl CallHub {
         let active = |member: &Member, device: Uuid| {
             member.joined_device == Some(device)
                 || (member.accepted_device == Some(device)
-                    && member.setup_expires.is_some_and(|expiry| Instant::now() < expiry))
+                    && member
+                        .setup_expires
+                        .is_some_and(|expiry| Instant::now() < expiry))
         };
         if !active(sender, sender_device_id) || !active(recipient, recipient_device_id) {
             return Err(HubError::WrongDevice);
@@ -3394,7 +3423,12 @@ impl CallHub {
             let roster_set: HashSet<(Uuid, Uuid)> = announcement
                 .roster
                 .iter()
-                .map(|member| (Uuid::from_bytes(member.account), Uuid::from_bytes(member.device)))
+                .map(|member| {
+                    (
+                        Uuid::from_bytes(member.account),
+                        Uuid::from_bytes(member.device),
+                    )
+                })
                 .collect();
             let allowed: HashSet<(Uuid, Uuid)> = joined.union(&accepted).copied().collect();
             // The initial group candidate upgrades an already-established pair;
@@ -3427,7 +3461,10 @@ impl CallHub {
                 routes,
             )
         };
-        let tip = RoomEpochTip { epoch: target_epoch, commitment };
+        let tip = RoomEpochTip {
+            epoch: target_epoch,
+            commitment,
+        };
         let call = state.calls.get_mut(&call_id).ok_or(HubError::NotFound)?;
         if let Some(existing) = &call.room_stage {
             if existing.predecessor == predecessor
@@ -3456,6 +3493,8 @@ impl CallHub {
         Ok(tip)
     }
 
+    // Route identity and replay metadata are kept explicit at this authorization boundary.
+    #[allow(clippy::too_many_arguments)]
     fn relay_room_control_locked(
         state: &mut State,
         now: Instant,
@@ -3607,7 +3646,12 @@ impl CallHub {
             let roster_set: HashSet<(Uuid, Uuid)> = announcement
                 .roster
                 .iter()
-                .map(|member| (Uuid::from_bytes(member.account), Uuid::from_bytes(member.device)))
+                .map(|member| {
+                    (
+                        Uuid::from_bytes(member.account),
+                        Uuid::from_bytes(member.device),
+                    )
+                })
                 .collect();
             let allowed: HashSet<(Uuid, Uuid)> = joined.union(&accepted).copied().collect();
             if roster_set.len() != announcement.roster.len()
@@ -3636,7 +3680,10 @@ impl CallHub {
                 routes,
             )
         };
-        let tip = RoomEpochTip { epoch: target_epoch, commitment };
+        let tip = RoomEpochTip {
+            epoch: target_epoch,
+            commitment,
+        };
         let existing_matches = {
             let call = state.calls.get(&call_id).ok_or(HubError::NotFound)?;
             match &call.room_stage {
@@ -3808,7 +3855,10 @@ impl CallHub {
         )?;
         let call = state.calls.get_mut(&call_id).ok_or(HubError::NotFound)?;
         let stage = call.room_stage.as_mut().ok_or(HubError::InvalidState)?;
-        stage.ready.entry(sender_device_id).or_insert(body.signature);
+        stage
+            .ready
+            .entry(sender_device_id)
+            .or_insert(body.signature);
         Ok(())
     }
 
@@ -4065,9 +4115,7 @@ impl CallHub {
                 || commit.target.epoch != stage.target_epoch
                 || commit.target.commitment != stage.commitment
                 || commit.target.epoch <= call.epoch
-                || call
-                    .room_tip
-                    .is_some_and(|tip| tip != stage.predecessor)
+                || call.room_tip.is_some_and(|tip| tip != stage.predecessor)
             {
                 return Err(HubError::InvalidState);
             }
@@ -4390,15 +4438,12 @@ fn ensure_event_capacity_multi(
         .queued_events
         .saturating_add(unique.len().saturating_mul(events_per_device))
         > MAX_TOTAL_QUEUED_EVENTS
-        || state
-            .queued_bytes
-            .saturating_add(
-                unique
-                    .len()
-                    .saturating_mul(events_per_device)
-                    .saturating_mul(MAX_EVENT_BASE_BYTES),
-            )
-            > MAX_QUEUED_EVENT_BYTES
+        || state.queued_bytes.saturating_add(
+            unique
+                .len()
+                .saturating_mul(events_per_device)
+                .saturating_mul(MAX_EVENT_BASE_BYTES),
+        ) > MAX_QUEUED_EVENT_BYTES
         || state.events.len()
             + unique
                 .iter()
@@ -4440,8 +4485,7 @@ fn remove_call(state: &mut State, call_id: Uuid) -> Option<Call> {
         let mut kept = VecDeque::with_capacity(queue.len());
         while let Some(item) = queue.pop_front() {
             if item.frame.call_id == call_id {
-                state.queued_room_media_frames =
-                    state.queued_room_media_frames.saturating_sub(1);
+                state.queued_room_media_frames = state.queued_room_media_frames.saturating_sub(1);
                 state.queued_room_media_bytes = state
                     .queued_room_media_bytes
                     .saturating_sub(item.frame.ciphertext.len());
@@ -4550,9 +4594,9 @@ fn expire(state: &mut State, now: Instant) {
     // Push endpoints and ring windows are volatile credentials and counters: an
     // endpoint that stopped being refreshed is no longer trusted, and a window that
     // aged out no longer limits anything.
-    state
-        .push_endpoints
-        .retain(|_, endpoint| now.saturating_duration_since(endpoint.registered) < PUSH_ENDPOINT_TTL);
+    state.push_endpoints.retain(|_, endpoint| {
+        now.saturating_duration_since(endpoint.registered) < PUSH_ENDPOINT_TTL
+    });
     state.ring_windows.retain(|_, window| {
         now.saturating_duration_since(window.started)
             < Duration::from_millis(serein_core::push_ringing::RING_PUSH_WINDOW_MS)
@@ -4608,12 +4652,8 @@ fn expire(state: &mut State, now: Instant) {
                             && member.joined_device.is_none()
                             && !member.seat_reoffer_used
                             && member.allowed_devices.len() > 1
-                            && member
-                                .setup_expires
-                                .is_some_and(|expiry| now >= expiry)
-                            && member
-                                .invite_expires
-                                .is_some_and(|expiry| now < expiry)
+                            && member.setup_expires.is_some_and(|expiry| now >= expiry)
+                            && member.invite_expires.is_some_and(|expiry| now < expiry)
                     })
                     .map(|member| member.user_id)
                     .collect::<Vec<_>>()
@@ -4746,7 +4786,11 @@ fn expire(state: &mut State, now: Instant) {
             // As with explicit departure, keep a viable room regardless of who left.
             let should_end = joined_left == 0
                 || (joined_left == 1 && !call.members.values().any(|member| member.invited));
-            let mut devices = member.allowed_devices.iter().copied().collect::<HashSet<_>>();
+            let mut devices = member
+                .allowed_devices
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>();
             devices.extend(
                 call.members
                     .values()
@@ -4822,16 +4866,16 @@ fn reap_media(state: &mut State, now: Instant) {
             let valid = now.saturating_duration_since(item.queued_at) < MEDIA_FRAME_TTL
                 && state.calls.get(&item.frame.call_id).is_some_and(|call| {
                     call.epoch == item.frame.membership_epoch
-                        && call.room_routes.as_ref().is_some_and(|routes| {
-                            routes.epoch == item.frame.membership_epoch
-                        })
+                        && call
+                            .room_routes
+                            .as_ref()
+                            .is_some_and(|routes| routes.epoch == item.frame.membership_epoch)
                 });
             if valid {
                 kept.push_back(item);
             } else {
                 removed_room_frames += 1;
-                removed_room_bytes =
-                    removed_room_bytes.saturating_add(item.frame.ciphertext.len());
+                removed_room_bytes = removed_room_bytes.saturating_add(item.frame.ciphertext.len());
             }
         }
         *queue = kept;
@@ -4879,22 +4923,21 @@ mod tests {
         )
         .unwrap();
         let signature: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(key, &signing);
-        URL_SAFE_NO_PAD
-            .encode(
-                SignedCallControl::from_signed_parts(
-                    CallControlKind::KeyframeRequest,
-                    *call.as_bytes(),
-                    route.membership_epoch,
-                    *route.sender_device_id.as_bytes(),
-                    *route.recipient_device_id.as_bytes(),
-                    nonce,
-                    body,
-                    signature.to_der().as_bytes().to_vec(),
-                )
-                .unwrap()
-                .encode()
-                .unwrap(),
+        URL_SAFE_NO_PAD.encode(
+            SignedCallControl::from_signed_parts(
+                CallControlKind::KeyframeRequest,
+                *call.as_bytes(),
+                route.membership_epoch,
+                *route.sender_device_id.as_bytes(),
+                *route.recipient_device_id.as_bytes(),
+                nonce,
+                body,
+                signature.to_der().as_bytes().to_vec(),
             )
+            .unwrap()
+            .encode()
+            .unwrap(),
+        )
     }
 
     fn accept_and_setup(hub: &CallHub, call: Uuid, user: Uuid, device: Uuid) {
@@ -5372,13 +5415,19 @@ mod tests {
         let callee = id(2);
         let callee_dev = id(22);
         let call = hub
-            .create(caller, caller_dev, vec![(callee, vec![callee_dev])], MediaMode::Video)
+            .create(
+                caller,
+                caller_dev,
+                vec![(callee, vec![callee_dev])],
+                MediaMode::Video,
+            )
             .unwrap();
         let invite = hub.poll(callee_dev).unwrap();
         assert_eq!(invite[0].media_mode, MediaMode::Video);
         assert_eq!(hub.call_media_mode(call).unwrap(), MediaMode::Video);
 
-        hub.accept_with_intent(call, callee, callee_dev, true).unwrap();
+        hub.accept_with_intent(call, callee, callee_dev, true)
+            .unwrap();
         // The call itself is audio now: every later event and every media route is
         // audio, so no endpoint can believe a video stream exists.
         assert_eq!(hub.call_media_mode(call).unwrap(), MediaMode::Audio);
@@ -5428,16 +5477,32 @@ mod tests {
         let bob = id(2);
         let bob_phone = id(21);
         let first = hub
-            .create(alice, alice_phone, vec![(bob, vec![bob_phone])], MediaMode::Audio)
+            .create(
+                alice,
+                alice_phone,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio,
+            )
             .unwrap();
         // Alice is inside call `first`, so no device of hers may open a second call.
         let second = id(900);
         assert_eq!(
-            hub.create_with_id(second, alice, alice_tablet, vec![(bob, vec![bob_phone])], MediaMode::Audio),
+            hub.create_with_id(
+                second,
+                alice,
+                alice_tablet,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio
+            ),
             Err(HubError::AccountBusy)
         );
         assert_eq!(
-            hub.create(alice, alice_phone, vec![(bob, vec![bob_phone])], MediaMode::Audio),
+            hub.create(
+                alice,
+                alice_phone,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio
+            ),
             Err(HubError::AccountBusy)
         );
         // ...and the refusal reached her own device instead of leaving it waiting.
@@ -5464,13 +5529,24 @@ mod tests {
         let carol = id(3);
         let carol_dev = id(31);
         let first = hub
-            .create(alice, alice_dev, vec![(bob, vec![bob_phone])], MediaMode::Audio)
+            .create(
+                alice,
+                alice_dev,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio,
+            )
             .unwrap();
         hub.accept(first, bob, bob_phone).unwrap();
         // Bob is completing setup, which already occupies his account.
         let refused = id(901);
         assert_eq!(
-            hub.create_with_id(refused, carol, carol_dev, vec![(bob, vec![bob_phone])], MediaMode::Audio),
+            hub.create_with_id(
+                refused,
+                carol,
+                carol_dev,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio
+            ),
             Err(HubError::AccountBusy)
         );
         let notices = hub.poll(carol_dev).unwrap();
@@ -5494,10 +5570,20 @@ mod tests {
         let carol_dev = id(31);
         // Two callers may ring the same account: ringing is not yet a call.
         let from_alice = hub
-            .create(alice, alice_dev, vec![(bob, vec![bob_phone, bob_tablet])], MediaMode::Audio)
+            .create(
+                alice,
+                alice_dev,
+                vec![(bob, vec![bob_phone, bob_tablet])],
+                MediaMode::Audio,
+            )
             .unwrap();
         let from_carol = hub
-            .create(carol, carol_dev, vec![(bob, vec![bob_phone])], MediaMode::Audio)
+            .create(
+                carol,
+                carol_dev,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio,
+            )
             .unwrap();
         let _ = hub.poll(bob_phone).unwrap();
         let _ = hub.poll(bob_tablet).unwrap();
@@ -5536,20 +5622,37 @@ mod tests {
         let carol = id(3);
         let carol_dev = id(31);
         let call = hub
-            .create(alice, alice_dev, vec![(bob, vec![bob_phone])], MediaMode::Audio)
+            .create(
+                alice,
+                alice_dev,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio,
+            )
             .unwrap();
         hub.accept(call, bob, bob_phone).unwrap();
         // Bob leaves before setup completes, which releases his account.
         hub.cancel_setup(call, bob, bob_phone).unwrap();
         let second = hub
-            .create(carol, carol_dev, vec![(bob, vec![bob_phone])], MediaMode::Audio)
+            .create(
+                carol,
+                carol_dev,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio,
+            )
             .unwrap();
         hub.accept(second, bob, bob_phone).unwrap();
         // Bob's account is free again: he can answer a new call from a new caller.
         assert_eq!(hub.active_calls().unwrap(), 1);
         let state = hub.state.lock().unwrap();
         assert_eq!(
-            state.calls.get(&second).unwrap().members.get(&bob).unwrap().accepted_device,
+            state
+                .calls
+                .get(&second)
+                .unwrap()
+                .members
+                .get(&bob)
+                .unwrap()
+                .accepted_device,
             Some(bob_phone)
         );
     }
@@ -5564,7 +5667,12 @@ mod tests {
         let carol = id(3);
         let carol_dev = id(31);
         let call = hub
-            .create(alice, alice_dev, vec![(bob, vec![bob_phone])], MediaMode::Audio)
+            .create(
+                alice,
+                alice_dev,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio,
+            )
             .unwrap();
         hub.accept(call, bob, bob_phone).unwrap();
         {
@@ -5583,7 +5691,12 @@ mod tests {
         }
         // Inside the grace window the account is still in the call.
         assert_eq!(
-            hub.create(carol, carol_dev, vec![(bob, vec![bob_phone])], MediaMode::Audio),
+            hub.create(
+                carol,
+                carol_dev,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio
+            ),
             Err(HubError::AccountBusy)
         );
         // Once the grace expires the member is gone and the account is free.
@@ -5600,7 +5713,12 @@ mod tests {
         }
         let _ = hub.poll(alice_dev).unwrap();
         let second = hub
-            .create(carol, carol_dev, vec![(bob, vec![bob_phone])], MediaMode::Audio)
+            .create(
+                carol,
+                carol_dev,
+                vec![(bob, vec![bob_phone])],
+                MediaMode::Audio,
+            )
             .unwrap();
         assert!(second != call);
     }
@@ -5635,7 +5753,13 @@ mod tests {
         );
         // The winning device is unchanged: the rival answer changed nothing.
         let state = hub.state.lock().unwrap();
-        let member = state.calls.get(&call).unwrap().members.get(&callee).unwrap();
+        let member = state
+            .calls
+            .get(&call)
+            .unwrap()
+            .members
+            .get(&callee)
+            .unwrap();
         assert_eq!(member.accepted_device, Some(phone));
         assert!(member.joined_device.is_none());
     }
@@ -5710,14 +5834,22 @@ mod tests {
         let phone = id(22);
         let tablet = id(23);
         let call = hub
-            .create(caller, caller_dev, vec![(callee, vec![phone, tablet])], MediaMode::Audio)
+            .create(
+                caller,
+                caller_dev,
+                vec![(callee, vec![phone, tablet])],
+                MediaMode::Audio,
+            )
             .unwrap();
         let _ = hub.poll(phone).unwrap();
         let _ = hub.poll(tablet).unwrap();
         hub.accept(call, callee, phone).unwrap();
         // The loser's decline is refused, not applied: the account no longer holds an
         // un-answered invitation for this call.
-        assert_eq!(hub.decline(call, callee, tablet), Err(HubError::InvalidState));
+        assert_eq!(
+            hub.decline(call, callee, tablet),
+            Err(HubError::InvalidState)
+        );
         // …and the call is still alive for the winner.
         assert_eq!(hub.call_epoch(call).unwrap(), 1);
         assert!(hub
@@ -5729,7 +5861,12 @@ mod tests {
         // Case 2 — phone declines, tablet's answer arrives second. Nobody connects.
         let hub = CallHub::default();
         let call = hub
-            .create(caller, caller_dev, vec![(callee, vec![phone, tablet])], MediaMode::Audio)
+            .create(
+                caller,
+                caller_dev,
+                vec![(callee, vec![phone, tablet])],
+                MediaMode::Audio,
+            )
             .unwrap();
         let _ = hub.poll(phone).unwrap();
         let _ = hub.poll(tablet).unwrap();
@@ -5739,14 +5876,10 @@ mod tests {
         assert_eq!(hub.active_calls().unwrap(), 0);
         // Every device of both accounts learned the call is over.
         for device in [caller_dev, phone, tablet] {
-            assert!(hub
-                .poll(device)
-                .unwrap()
-                .iter()
-                .any(|event| matches!(
-                    event.kind,
-                    EventKind::Ended | EventKind::Declined | EventKind::InviteWithdrawn
-                )));
+            assert!(hub.poll(device).unwrap().iter().any(|event| matches!(
+                event.kind,
+                EventKind::Ended | EventKind::Declined | EventKind::InviteWithdrawn
+            )));
         }
     }
 
@@ -5760,7 +5893,12 @@ mod tests {
         let phone = id(22);
         let tablet = id(23);
         let call = hub
-            .create(caller, caller_dev, vec![(callee, vec![phone, tablet])], MediaMode::Audio)
+            .create(
+                caller,
+                caller_dev,
+                vec![(callee, vec![phone, tablet])],
+                MediaMode::Audio,
+            )
             .unwrap();
         let _ = hub.poll(phone).unwrap();
         let _ = hub.poll(tablet).unwrap();
@@ -5820,7 +5958,13 @@ mod tests {
         // ...and the seat is genuinely free again.
         hub.accept(call, callee, tablet).unwrap();
         let state = hub.state.lock().unwrap();
-        let member = state.calls.get(&call).unwrap().members.get(&callee).unwrap();
+        let member = state
+            .calls
+            .get(&call)
+            .unwrap()
+            .members
+            .get(&callee)
+            .unwrap();
         assert_eq!(member.accepted_device, Some(tablet));
         assert!(member.seat_reoffer_used);
     }
@@ -5920,9 +6064,7 @@ mod tests {
             member.setup_expires = Some(Instant::now() - Duration::from_secs(1));
         }
         let events = hub.poll(phone).unwrap();
-        assert!(events
-            .iter()
-            .any(|event| event.kind == EventKind::Expired));
+        assert!(events.iter().any(|event| event.kind == EventKind::Expired));
         assert!(!events.iter().any(|event| event.kind == EventKind::Invite));
     }
 
@@ -5961,7 +6103,9 @@ mod tests {
         accept_and_setup(&hub, call, peer, peer_device);
         let _ = hub.poll(caller_device).unwrap();
         let _ = hub.poll(peer_device).unwrap();
-        let route = hub.control_route(call, caller, caller_device, peer).unwrap();
+        let route = hub
+            .control_route(call, caller, caller_device, peer)
+            .unwrap();
         assert_eq!(route.membership_epoch, 2);
 
         hub.relay_verified_control(call, caller, peer, route, [7; 32], payload.clone())
@@ -6042,7 +6186,9 @@ mod tests {
         accept_and_setup(&hub, call, peer, peer_device);
         let _ = hub.poll(caller_device).unwrap();
         let _ = hub.poll(peer_device).unwrap();
-        let route = hub.control_route(call, caller, caller_device, peer).unwrap();
+        let route = hub
+            .control_route(call, caller, caller_device, peer)
+            .unwrap();
         let request = signed_keyframe_demand(
             &key,
             call,
@@ -6068,7 +6214,10 @@ mod tests {
             1,
             "the keyframe demand reaches the joined peer exactly once"
         );
-        assert_eq!(controls[0].control_payload_b64.as_deref(), Some(request.as_str()));
+        assert_eq!(
+            controls[0].control_payload_b64.as_deref(),
+            Some(request.as_str())
+        );
     }
 
     #[test]
@@ -6083,12 +6232,19 @@ mod tests {
         let peer = id(2);
         let peer_device = id(22);
         let call = hub
-            .create(caller, caller_device, vec![(peer, vec![peer_device])], MediaMode::Video)
+            .create(
+                caller,
+                caller_device,
+                vec![(peer, vec![peer_device])],
+                MediaMode::Video,
+            )
             .unwrap();
         accept_and_setup(&hub, call, peer, peer_device);
         let _ = hub.poll(caller_device).unwrap();
         let _ = hub.poll(peer_device).unwrap();
-        let route = hub.control_route(call, caller, caller_device, peer).unwrap();
+        let route = hub
+            .control_route(call, caller, caller_device, peer)
+            .unwrap();
         let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
 
         for nonce in 1..=3_u8 {
@@ -6167,12 +6323,19 @@ mod tests {
         let peer = id(2);
         let peer_device = id(22);
         let call = hub
-            .create(caller, caller_device, vec![(peer, vec![peer_device])], MediaMode::Video)
+            .create(
+                caller,
+                caller_device,
+                vec![(peer, vec![peer_device])],
+                MediaMode::Video,
+            )
             .unwrap();
         accept_and_setup(&hub, call, peer, peer_device);
         let _ = hub.poll(caller_device).unwrap();
         let _ = hub.poll(peer_device).unwrap();
-        let route = hub.control_route(call, caller, caller_device, peer).unwrap();
+        let route = hub
+            .control_route(call, caller, caller_device, peer)
+            .unwrap();
         let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
         for nonce in 1..=MAX_KEYFRAME_REQUESTS_PER_SENDER_SECOND as u8 {
             let request = signed_keyframe_demand(
@@ -6225,18 +6388,26 @@ mod tests {
         let peer = id(2);
         let peer_device = id(22);
         let call = hub
-            .create(caller, caller_device, vec![(peer, vec![peer_device])], MediaMode::Video)
+            .create(
+                caller,
+                caller_device,
+                vec![(peer, vec![peer_device])],
+                MediaMode::Video,
+            )
             .unwrap();
         accept_and_setup(&hub, call, peer, peer_device);
         let _ = hub.poll(caller_device).unwrap();
         let _ = hub.poll(peer_device).unwrap();
-        let route = hub.control_route(call, caller, caller_device, peer).unwrap();
+        let route = hub
+            .control_route(call, caller, caller_device, peer)
+            .unwrap();
         let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
 
         // Unknown profile, unknown reason, wrong phase, trailing byte: the hub refuses each
         // one itself, without depending on the dispatcher having checked it first.
-        for (index, (profile, reason, phase)) in
-            [(9_u8, 2_u8, 1_u8), (1, 9, 1), (1, 2, 2)].into_iter().enumerate()
+        for (index, (profile, reason, phase)) in [(9_u8, 2_u8, 1_u8), (1, 9, 1), (1, 2, 2)]
+            .into_iter()
+            .enumerate()
         {
             let mut body = vec![CALL_SETUP_BODY_VERSION, phase, profile, reason];
             if index == 2 {
@@ -6328,7 +6499,10 @@ mod tests {
                 peer,
                 route,
                 CallControlKind::KeyframeRequest,
-                ControlPayload { nonce: [41; 32], payload_b64: payload },
+                ControlPayload {
+                    nonce: [41; 32],
+                    payload_b64: payload
+                },
             ),
             Err(HubError::InvalidInput)
         );
@@ -6419,14 +6593,7 @@ mod tests {
             [3; 32],
         );
         assert_eq!(
-            hub.relay_verified_rejoin_proof(
-                call,
-                caller,
-                peer,
-                route(1),
-                [1; 32],
-                payload.clone()
-            ),
+            hub.relay_verified_rejoin_proof(call, caller, peer, route(1), [1; 32], payload.clone()),
             Err(HubError::InvalidState)
         );
 
@@ -6451,7 +6618,9 @@ mod tests {
             [5; 32],
             [6; 32],
         );
-        let joined_route = hub.control_route(call, caller, caller_device, peer).unwrap();
+        let joined_route = hub
+            .control_route(call, caller, caller_device, peer)
+            .unwrap();
         assert_eq!(
             hub.relay_verified_rejoin_proof(
                 call,
@@ -6468,7 +6637,10 @@ mod tests {
             .iter()
             .find(|event| event.kind == EventKind::Control)
             .expect("relayed reconnect proof");
-        assert_eq!(control.control_payload_b64.as_deref(), Some(payload.as_str()));
+        assert_eq!(
+            control.control_payload_b64.as_deref(),
+            Some(payload.as_str())
+        );
         assert_eq!(control.sender_device_id, Some(caller_device));
 
         // The identical envelope is idempotent, a changed payload under the same
@@ -6541,7 +6713,9 @@ mod tests {
         accept_and_setup(&hub, call, peer, peer_device);
         let _ = hub.poll(caller_device).unwrap();
         let _ = hub.poll(peer_device).unwrap();
-        let route = hub.control_route(call, caller, caller_device, peer).unwrap();
+        let route = hub
+            .control_route(call, caller, caller_device, peer)
+            .unwrap();
         let key = SigningKey::random(&mut OsRng);
 
         // A KeyShare envelope (correctly signed) is not a reconnect proof.
@@ -7125,7 +7299,12 @@ mod tests {
         let bob_device = id(22);
         let kub_device = id(33);
         let call = hub
-            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .create(
+                id(1),
+                alice_device,
+                vec![(id(2), vec![bob_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         accept_and_setup(&hub, call, id(2), bob_device);
         hub.invite_to_active_call(call, id(1), alice_device, id(3), vec![kub_device])
@@ -7139,7 +7318,9 @@ mod tests {
             let current = state.calls.get_mut(&call).unwrap();
             for direction in [(alice_device, kub_device), (kub_device, alice_device)] {
                 current.setup_key_shares.insert(direction);
-                current.setup_transcript_signatures.insert(direction, [7; 32]);
+                current
+                    .setup_transcript_signatures
+                    .insert(direction, [7; 32]);
                 current.setup_key_confirmations.insert(direction);
             }
         }
@@ -7148,13 +7329,12 @@ mod tests {
             Ok(false)
         );
         assert_eq!(hub.call_epoch(call).unwrap(), epoch_before);
-        assert!(!hub
-            .poll(bob_device)
-            .unwrap()
-            .iter()
-            .any(|event| event.kind == EventKind::ParticipantJoined
-                && event.participants.iter().any(|participant| participant.user_id == id(3)
-                    && participant.joined)));
+        assert!(!hub.poll(bob_device).unwrap().iter().any(|event| event.kind
+            == EventKind::ParticipantJoined
+            && event
+                .participants
+                .iter()
+                .any(|participant| participant.user_id == id(3) && participant.joined)));
 
         // The second pair — with the peer already in the room — completes it.
         {
@@ -7162,7 +7342,9 @@ mod tests {
             let current = state.calls.get_mut(&call).unwrap();
             for direction in [(bob_device, kub_device), (kub_device, bob_device)] {
                 current.setup_key_shares.insert(direction);
-                current.setup_transcript_signatures.insert(direction, [8; 32]);
+                current
+                    .setup_transcript_signatures
+                    .insert(direction, [8; 32]);
                 current.setup_key_confirmations.insert(direction);
             }
         }
@@ -7176,9 +7358,12 @@ mod tests {
             .unwrap()
             .iter()
             .any(|event| event.kind == EventKind::ParticipantJoined
-                && event.participants.iter().any(|participant| participant.user_id == id(3)
-                    && participant.device_id == Some(kub_device)
-                    && participant.joined)));
+                && event
+                    .participants
+                    .iter()
+                    .any(|participant| participant.user_id == id(3)
+                        && participant.device_id == Some(kub_device)
+                        && participant.joined)));
         // Repeating the transition is a no-op, never a second epoch bump.
         let settled = hub.call_epoch(call).unwrap();
         assert_eq!(
@@ -7266,12 +7451,16 @@ mod tests {
             hub.cancel_setup(call, id(3), id(34)),
             Err(HubError::WrongDevice)
         );
+        hub.accept(call, id(3), id(33)).unwrap();
         hub.cancel_setup(call, id(3), id(33)).unwrap();
         assert_eq!(hub.active_calls().unwrap(), 1);
         let events = hub.poll(id(22)).unwrap();
         let failed = events.last().unwrap();
         assert_eq!(failed.kind, EventKind::SetupFailed);
-        assert_eq!(failed.membership_epoch, 2, "an unjoined device does not change the active epoch");
+        assert_eq!(
+            failed.membership_epoch, 2,
+            "an unjoined device does not change the active epoch"
+        );
         assert!(!failed.participants.iter().any(|p| p.user_id == id(3)));
         assert!(failed
             .participants
@@ -7383,7 +7572,12 @@ mod tests {
         let bob_device = id(22);
         let kub_device = id(33);
         let call_id = hub
-            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .create(
+                id(1),
+                alice_device,
+                vec![(id(2), vec![bob_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         accept_and_setup(&hub, call_id, id(2), bob_device);
         let epoch_before = hub.call_epoch(call_id).unwrap();
@@ -7428,7 +7622,12 @@ mod tests {
         let bob_device = id(22);
         let kub_device = id(33);
         let call_id = hub
-            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .create(
+                id(1),
+                alice_device,
+                vec![(id(2), vec![bob_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         accept_and_setup(&hub, call_id, id(2), bob_device);
 
@@ -7477,7 +7676,12 @@ mod tests {
         let bob_device = id(22);
         let kub_device = id(33);
         let call_id = hub
-            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .create(
+                id(1),
+                alice_device,
+                vec![(id(2), vec![bob_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         accept_and_setup(&hub, call_id, id(2), bob_device);
         hub.invite_to_active_call(call_id, id(1), alice_device, id(3), vec![kub_device])
@@ -7486,13 +7690,23 @@ mod tests {
         let epoch_with_three = hub.call_epoch(call_id).unwrap();
 
         hub.leave(call_id, id(1), alice_device).unwrap();
-        assert_eq!(hub.active_calls().unwrap(), 1, "the other two keep talking after the original caller leaves");
+        assert_eq!(
+            hub.active_calls().unwrap(),
+            1,
+            "the other two keep talking after the original caller leaves"
+        );
         assert!(hub.call_epoch(call_id).unwrap() > epoch_with_three);
         let remaining = hub.poll(bob_device).unwrap();
-        assert!(remaining.iter().any(|event| event.kind == EventKind::ParticipantLeft));
-        assert!(!remaining.iter().any(|event| event.kind == EventKind::Ended || event.kind == EventKind::Expired));
+        assert!(remaining
+            .iter()
+            .any(|event| event.kind == EventKind::ParticipantLeft));
+        assert!(!remaining
+            .iter()
+            .any(|event| event.kind == EventKind::Ended || event.kind == EventKind::Expired));
         let kub = hub.poll(kub_device).unwrap();
-        assert!(kub.iter().any(|event| event.kind == EventKind::ParticipantLeft));
+        assert!(kub
+            .iter()
+            .any(|event| event.kind == EventKind::ParticipantLeft));
     }
 
     #[test]
@@ -7502,7 +7716,12 @@ mod tests {
         let bob_device = id(22);
         let kub_device = id(33);
         let call_id = hub
-            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .create(
+                id(1),
+                alice_device,
+                vec![(id(2), vec![bob_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         accept_and_setup(&hub, call_id, id(2), bob_device);
         hub.invite_to_active_call(call_id, id(1), alice_device, id(3), vec![kub_device])
@@ -7529,7 +7748,12 @@ mod tests {
         let bob_device = id(22);
         let kub_device = id(33);
         let call_id = hub
-            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .create(
+                id(1),
+                alice_device,
+                vec![(id(2), vec![bob_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         accept_and_setup(&hub, call_id, id(2), bob_device);
         hub.invite_to_active_call(call_id, id(1), alice_device, id(3), vec![kub_device])
@@ -7539,7 +7763,8 @@ mod tests {
 
         // Kub's transport drops: the room is told to show the reconnecting state
         // and nothing else changes yet.
-        hub.note_device_disconnected(call_id, id(3), kub_device).unwrap();
+        hub.note_device_disconnected(call_id, id(3), kub_device)
+            .unwrap();
         assert_eq!(hub.call_epoch(call_id).unwrap(), epoch_before);
         let seen = hub.poll(bob_device).unwrap();
         let reconnecting = seen
@@ -7549,7 +7774,8 @@ mod tests {
         assert_eq!(reconnecting.sender_user_id, Some(id(3)));
 
         // Kub comes back inside grace: the seat is kept and the epoch is stable.
-        hub.note_device_reconnected(call_id, id(3), kub_device).unwrap();
+        hub.note_device_reconnected(call_id, id(3), kub_device)
+            .unwrap();
         assert_eq!(hub.call_epoch(call_id).unwrap(), epoch_before);
         assert!(hub
             .poll(bob_device)
@@ -7564,7 +7790,8 @@ mod tests {
             .any(|event| event.kind == EventKind::ParticipantLeft));
 
         // Now Kub drops for good and never returns.
-        hub.note_device_disconnected(call_id, id(3), kub_device).unwrap();
+        hub.note_device_disconnected(call_id, id(3), kub_device)
+            .unwrap();
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(hub.active_calls().unwrap(), 1);
         let after = hub.poll(bob_device).unwrap();
@@ -7588,17 +7815,29 @@ mod tests {
         let bob_device = id(22);
         let kub_device = id(33);
         let call_id = hub
-            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .create(
+                id(1),
+                alice_device,
+                vec![(id(2), vec![bob_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         accept_and_setup(&hub, call_id, id(2), bob_device);
         hub.invite_to_active_call(call_id, id(1), alice_device, id(3), vec![kub_device])
             .unwrap();
         accept_and_setup(&hub, call_id, id(3), kub_device);
-        hub.note_device_disconnected(call_id, id(1), alice_device).unwrap();
+        hub.note_device_disconnected(call_id, id(1), alice_device)
+            .unwrap();
         std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(hub.active_calls().unwrap(), 1, "a group continues without the original caller");
+        assert_eq!(
+            hub.active_calls().unwrap(),
+            1,
+            "a group continues without the original caller"
+        );
         let remaining = hub.poll(bob_device).unwrap();
-        assert!(remaining.iter().any(|event| event.kind == EventKind::ParticipantLeft));
+        assert!(remaining
+            .iter()
+            .any(|event| event.kind == EventKind::ParticipantLeft));
         assert!(!remaining.iter().any(|event| event.kind == EventKind::Ended));
     }
 
@@ -7608,10 +7847,16 @@ mod tests {
         let alice_device = id(11);
         let bob_device = id(22);
         let call_id = hub
-            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .create(
+                id(1),
+                alice_device,
+                vec![(id(2), vec![bob_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         accept_and_setup(&hub, call_id, id(2), bob_device);
-        hub.note_device_disconnected(call_id, id(1), alice_device).unwrap();
+        hub.note_device_disconnected(call_id, id(1), alice_device)
+            .unwrap();
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(hub.active_calls().unwrap(), 0);
         assert!(hub
@@ -7629,17 +7874,22 @@ mod tests {
         let alice_device = id(11);
         let bob_device = id(22);
         let call_id = hub
-            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .create(
+                id(1),
+                alice_device,
+                vec![(id(2), vec![bob_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         accept_and_setup(&hub, call_id, id(2), bob_device);
 
         // A device outside any room is a harmless no-op.
-        assert_eq!(
-            hub.note_device_disconnected_everywhere(id(9), id(99)),
-            0
-        );
+        assert_eq!(hub.note_device_disconnected_everywhere(id(9), id(99)), 0);
 
-        assert_eq!(hub.note_device_disconnected_everywhere(id(2), bob_device), 1);
+        assert_eq!(
+            hub.note_device_disconnected_everywhere(id(2), bob_device),
+            1
+        );
         assert!(hub
             .poll(alice_device)
             .unwrap()
@@ -7671,7 +7921,12 @@ mod tests {
         let bob_device = id(22);
         let kub_device = id(33);
         let call_id = hub
-            .create(id(1), alice_device, vec![(id(2), vec![bob_device])], MediaMode::Audio)
+            .create(
+                id(1),
+                alice_device,
+                vec![(id(2), vec![bob_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         accept_and_setup(&hub, call_id, id(2), bob_device);
         hub.invite_to_active_call(call_id, id(1), alice_device, id(3), vec![kub_device])
@@ -8069,7 +8324,12 @@ mod tests {
             .unwrap();
         assert_eq!(e.membership_epoch, 2);
         hub.leave(call, a, da).unwrap();
-        let ended = hub.poll(d1).unwrap().into_iter().find(|e| e.kind == EventKind::Ended).unwrap();
+        let ended = hub
+            .poll(d1)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == EventKind::Ended)
+            .unwrap();
         assert_eq!(ended.membership_epoch, 3);
         assert_eq!(hub.active_calls().unwrap(), 0);
     }
@@ -8109,7 +8369,8 @@ mod tests {
     #[test]
     fn a_registered_phone_is_woken_with_an_opaque_nonce() {
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Android).unwrap();
+        hub.register_push_endpoint(id(22), PushPlatform::Android)
+            .unwrap();
         let call = hub
             .create(id(1), id(11), vec![(id(2), vec![id(22)])], MediaMode::Audio)
             .unwrap();
@@ -8133,8 +8394,10 @@ mod tests {
     #[test]
     fn a_push_nonce_does_not_work_for_another_device_or_call() {
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Ios).unwrap();
-        hub.register_push_endpoint(id(33), PushPlatform::Ios).unwrap();
+        hub.register_push_endpoint(id(22), PushPlatform::Ios)
+            .unwrap();
+        hub.register_push_endpoint(id(33), PushPlatform::Ios)
+            .unwrap();
         let first = hub
             .create(id(1), id(11), vec![(id(2), vec![id(22)])], MediaMode::Audio)
             .unwrap();
@@ -8155,17 +8418,27 @@ mod tests {
         assert_ne!(first_nonce, second_nonce);
         assert_eq!(hub.claim_ring(id(22), &first_nonce), Ok(first));
         // The wrong device cannot use a nonce it did not receive.
-        assert_eq!(hub.claim_ring(id(33), &first_nonce), Err(HubError::NotFound));
+        assert_eq!(
+            hub.claim_ring(id(33), &first_nonce),
+            Err(HubError::NotFound)
+        );
         // A zero nonce is never a capability.
-        assert_eq!(hub.claim_ring(id(22), &[0_u8; 16]), Err(HubError::InvalidInput));
+        assert_eq!(
+            hub.claim_ring(id(22), &[0_u8; 16]),
+            Err(HubError::InvalidInput)
+        );
         // A nonce for a call this device was not invited to resolves to nothing.
-        assert_eq!(hub.claim_ring(id(22), &second_nonce), Err(HubError::NotFound));
+        assert_eq!(
+            hub.claim_ring(id(22), &second_nonce),
+            Err(HubError::NotFound)
+        );
     }
 
     #[test]
     fn a_nonce_stops_working_once_the_invitation_is_decided() {
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Android).unwrap();
+        hub.register_push_endpoint(id(22), PushPlatform::Android)
+            .unwrap();
         let call = hub
             .create(id(1), id(11), vec![(id(2), vec![id(22)])], MediaMode::Audio)
             .unwrap();
@@ -8188,7 +8461,8 @@ mod tests {
     #[test]
     fn an_account_inside_another_call_is_not_rung_for_a_second_one() {
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Android).unwrap();
+        hub.register_push_endpoint(id(22), PushPlatform::Android)
+            .unwrap();
         let first = hub
             .create(id(1), id(11), vec![(id(2), vec![id(22)])], MediaMode::Audio)
             .unwrap();
@@ -8211,10 +8485,17 @@ mod tests {
     #[test]
     fn the_device_that_answered_is_removed_from_the_ringing_set() {
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Android).unwrap();
-        hub.register_push_endpoint(id(23), PushPlatform::Ios).unwrap();
+        hub.register_push_endpoint(id(22), PushPlatform::Android)
+            .unwrap();
+        hub.register_push_endpoint(id(23), PushPlatform::Ios)
+            .unwrap();
         let call = hub
-            .create(id(1), id(11), vec![(id(2), vec![id(22), id(23)])], MediaMode::Audio)
+            .create(
+                id(1),
+                id(11),
+                vec![(id(2), vec![id(22), id(23)])],
+                MediaMode::Audio,
+            )
             .unwrap();
         assert_eq!(hub.begin_ringing(call).unwrap().len(), 2);
         // Answering claims the seat, so this account must not be woken again for the
@@ -8226,10 +8507,17 @@ mod tests {
     #[test]
     fn platforms_that_cannot_be_woken_are_suppressed_not_guessed() {
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Browser).unwrap();
-        hub.register_push_endpoint(id(23), PushPlatform::DesktopCompanion).unwrap();
+        hub.register_push_endpoint(id(22), PushPlatform::Browser)
+            .unwrap();
+        hub.register_push_endpoint(id(23), PushPlatform::DesktopCompanion)
+            .unwrap();
         let call = hub
-            .create(id(1), id(11), vec![(id(2), vec![id(22), id(23)])], MediaMode::Audio)
+            .create(
+                id(1),
+                id(11),
+                vec![(id(2), vec![id(22), id(23)])],
+                MediaMode::Audio,
+            )
             .unwrap();
         let plan = hub.begin_ringing(call).unwrap();
         assert_eq!(plan.len(), 2);
@@ -8253,7 +8541,8 @@ mod tests {
         // *while its worker is alive*, so the hub must plan a push for it — and the delivery
         // path must accept a browser device instead of rejecting the platform outright.
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Browser).unwrap();
+        hub.register_push_endpoint(id(22), PushPlatform::Browser)
+            .unwrap();
         let call = hub
             .create(id(1), id(11), vec![(id(2), vec![id(22)])], MediaMode::Audio)
             .unwrap();
@@ -8270,14 +8559,22 @@ mod tests {
         // nobody is reading. A claim must therefore return the call *and* the invitation, or
         // the phone rings with nothing to show and the user cannot answer.
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Android).unwrap();
+        hub.register_push_endpoint(id(22), PushPlatform::Android)
+            .unwrap();
         let call = hub
             .create(id(1), id(11), vec![(id(2), vec![id(22)])], MediaMode::Video)
             .unwrap();
         let plan = hub.begin_ringing(call).unwrap();
         assert!(plan[0].is_push(), "{:?}", plan[0]);
-        let nonce_b64 = plan[0].nonce_b64.clone().expect("a pushed device is given a nonce");
-        let nonce: [u8; 16] = URL_SAFE_NO_PAD.decode(&nonce_b64).unwrap().try_into().expect("the nonce is 16 bytes");
+        let nonce_b64 = plan[0]
+            .nonce_b64
+            .clone()
+            .expect("a pushed device is given a nonce");
+        let nonce: [u8; 16] = URL_SAFE_NO_PAD
+            .decode(&nonce_b64)
+            .unwrap()
+            .try_into()
+            .expect("the nonce is 16 bytes");
 
         // The sleeping device claims over its own session and learns the call.
         assert_eq!(hub.claim_ring(id(22), &nonce), Ok(call));
@@ -8289,7 +8586,10 @@ mod tests {
         assert_eq!(invitation.call_id, call);
         assert_eq!(invitation.caller_user_id, id(1));
         assert_eq!(invitation.media_mode, MediaMode::Video);
-        assert!(invitation.relay_nonce_b64.len() >= 16, "the call's relay nonce travels with it");
+        assert!(
+            invitation.relay_nonce_b64.len() >= 16,
+            "the call's relay nonce travels with it"
+        );
         // Who is calling comes from `caller_user_id`; `participants` lists the invitees. The
         // woken account must be in it, or an app cannot tell this invitation is its own.
         assert_eq!(invitation.caller_device_id, id(11));
@@ -8311,7 +8611,10 @@ mod tests {
         // it is not worth losing a real ring to make a retry fail.
         assert!(hub.forget_delivered_ring(id(22), call));
         assert_eq!(hub.claim_ring(id(22), &nonce), Ok(call));
-        assert!(!hub.forget_delivered_ring(id(22), call), "a second redemption finds nothing");
+        assert!(
+            !hub.forget_delivered_ring(id(22), call),
+            "a second redemption finds nothing"
+        );
     }
 
     #[test]
@@ -8319,7 +8622,8 @@ mod tests {
         // A stored nonce must not outlive the call it names. Otherwise a push captured days
         // ago would still resolve, and a phone could be made to ring for a call that ended.
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Android).unwrap();
+        hub.register_push_endpoint(id(22), PushPlatform::Android)
+            .unwrap();
         let call = hub
             .create(id(1), id(11), vec![(id(2), vec![id(22)])], MediaMode::Audio)
             .unwrap();
@@ -8352,13 +8656,17 @@ mod tests {
             wake_support: WakeSupport::None,
             pushes_in_window: 0,
         };
-        assert_eq!(ring_decision(&facts), RingDecision::Suppress(RingSuppression::CannotWake));
+        assert_eq!(
+            ring_decision(&facts),
+            RingDecision::Suppress(RingSuppression::CannotWake)
+        );
     }
 
     #[test]
     fn ringing_one_device_repeatedly_is_rate_limited() {
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Android).unwrap();
+        hub.register_push_endpoint(id(22), PushPlatform::Android)
+            .unwrap();
         let call = hub
             .create(id(1), id(11), vec![(id(2), vec![id(22)])], MediaMode::Audio)
             .unwrap();
@@ -8374,8 +8682,12 @@ mod tests {
     #[test]
     fn a_revoked_device_loses_its_wake_credential() {
         let hub = CallHub::default();
-        hub.register_push_endpoint(id(22), PushPlatform::Android).unwrap();
-        assert_eq!(hub.push_endpoint_platform(id(22)), Some(PushPlatform::Android));
+        hub.register_push_endpoint(id(22), PushPlatform::Android)
+            .unwrap();
+        assert_eq!(
+            hub.push_endpoint_platform(id(22)),
+            Some(PushPlatform::Android)
+        );
         hub.revoke_device(id(22)).unwrap();
         assert_eq!(hub.push_endpoint_platform(id(22)), None);
         let call = hub
@@ -8399,11 +8711,13 @@ mod tests {
     fn staged_room_epoch_commits_only_with_every_grant_and_readiness_proof() {
         use p256::ecdsa::{signature::Signer, SigningKey};
         use rand_core::OsRng;
-        use serein_core::call_room_candidate::{room_bootstrap_commitment, RoomMember, RoomTrackRoute};
-        use serein_core::call_room_keys::ROOM_SEALED_KEYS_BYTES;
+        use serein_core::call_room_candidate::{
+            room_bootstrap_commitment, RoomMember, RoomTrackRoute,
+        };
         use serein_core::call_room_control::{
             RoomCandidateAnnouncement, RoomCommitBody, RoomKeyEnvelopeBody, RoomReadyBody,
         };
+        use serein_core::call_room_keys::ROOM_SEALED_KEYS_BYTES;
 
         let hub = CallHub::default();
         let call = hub
@@ -8415,7 +8729,11 @@ mod tests {
         let alice_key = SigningKey::random(&mut OsRng);
         let bob_key = SigningKey::random(&mut OsRng);
         let public = |key: &SigningKey| -> [u8; 65] {
-            key.verifying_key().to_encoded_point(false).as_bytes().try_into().unwrap()
+            key.verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .try_into()
+                .unwrap()
         };
         let alice_pub = public(&alice_key);
         let bob_pub = public(&bob_key);
@@ -8472,29 +8790,33 @@ mod tests {
             Err(HubError::InvalidState)
         );
 
-        let commit = RoomCommitBody { predecessor, target: tip };
+        let commit = RoomCommitBody {
+            predecessor,
+            target: tip,
+        };
         assert_eq!(
             hub.commit_room_stage(call, id(1), id(11), id(22), &commit, "YQ".to_owned()),
             Err(HubError::InvalidState),
             "commit is refused before every device proves readiness and every grant is recorded"
         );
 
-        let grant = |sender: Uuid, recipient_key: &SigningKey, target_epoch: u64, commitment: [u8; 32]| {
-            // The hub records only the pair receipt and checks the sealed envelope's
-            // public header (version, epoch, sender, roster digest) for consistency.
-            let mut sealed = vec![0u8; ROOM_SEALED_KEYS_BYTES];
-            sealed[0] = serein_core::call_room_keys::ROOM_KEY_VERSION;
-            sealed[1..9].copy_from_slice(&target_epoch.to_be_bytes());
-            sealed[9..25].copy_from_slice(sender.as_bytes());
-            sealed[25..57].copy_from_slice(&commitment);
-            let _ = recipient_key;
-            RoomKeyEnvelopeBody {
-                target_epoch,
-                commitment,
-                sender_device_id: *sender.as_bytes(),
-                envelope: sealed,
-            }
-        };
+        let grant =
+            |sender: Uuid, recipient_key: &SigningKey, target_epoch: u64, commitment: [u8; 32]| {
+                // The hub records only the pair receipt and checks the sealed envelope's
+                // public header (version, epoch, sender, roster digest) for consistency.
+                let mut sealed = vec![0u8; ROOM_SEALED_KEYS_BYTES];
+                sealed[0] = serein_core::call_room_keys::ROOM_KEY_VERSION;
+                sealed[1..9].copy_from_slice(&target_epoch.to_be_bytes());
+                sealed[9..25].copy_from_slice(sender.as_bytes());
+                sealed[25..57].copy_from_slice(&commitment);
+                let _ = recipient_key;
+                RoomKeyEnvelopeBody {
+                    target_epoch,
+                    commitment,
+                    sender_device_id: *sender.as_bytes(),
+                    envelope: sealed,
+                }
+            };
         let alice_to_bob = grant(id(11), &bob_key, target_epoch, tip.commitment);
         let bob_to_alice = grant(id(22), &alice_key, target_epoch, tip.commitment);
         hub.record_room_key_grant(call, id(1), id(11), id(22), &alice_to_bob)
@@ -8502,12 +8824,11 @@ mod tests {
         hub.record_room_key_grant(call, id(2), id(22), id(11), &bob_to_alice)
             .unwrap();
         let ready_body = |key: &SigningKey, device: Uuid| {
-            let signature: p256::ecdsa::Signature = key.sign(
-                &serein_core::call_room_candidate::room_ready_signing_bytes(
+            let signature: p256::ecdsa::Signature =
+                key.sign(&serein_core::call_room_candidate::room_ready_signing_bytes(
                     &tip.commitment,
                     device.as_bytes(),
-                ),
-            );
+                ));
             RoomReadyBody {
                 target_epoch,
                 commitment: tip.commitment,
@@ -8516,13 +8837,15 @@ mod tests {
         };
         let alice_ready = ready_body(&alice_key, id(11));
         let bob_ready = ready_body(&bob_key, id(22));
-        hub.record_room_ready(call, id(1), id(11), &alice_ready).unwrap();
+        hub.record_room_ready(call, id(1), id(11), &alice_ready)
+            .unwrap();
         // One device's proof is not enough; the commit must still fail closed.
         assert_eq!(
             hub.commit_room_stage(call, id(1), id(11), id(22), &commit, "YQ".to_owned()),
             Err(HubError::InvalidState)
         );
-        hub.record_room_ready(call, id(2), id(22), &bob_ready).unwrap();
+        hub.record_room_ready(call, id(2), id(22), &bob_ready)
+            .unwrap();
         hub.commit_room_stage(call, id(1), id(11), id(22), &commit, "YQ".to_owned())
             .unwrap();
         assert_eq!(hub.call_epoch(call).unwrap(), target_epoch);
@@ -8562,7 +8885,8 @@ mod tests {
         header[76..84].copy_from_slice(&0u64.to_be_bytes());
         header[84..88].copy_from_slice(&1u32.to_be_bytes());
         frame.extend_from_slice(&header);
-        frame.extend_from_slice(&[0x55; 1 + 2 * serein_core::call_room_media::ROOM_FRAME_TAG_BYTES]);
+        frame
+            .extend_from_slice(&[0x55; 1 + 2 * serein_core::call_room_media::ROOM_FRAME_TAG_BYTES]);
         let routed = hub
             .relay_room_media_frame(RoomRoutedFrame {
                 call_id: call,
@@ -8580,8 +8904,8 @@ mod tests {
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].ciphertext, frame);
         // Replaying the identical sequence is dropped idempotently.
-        assert_eq!(
-            hub.relay_room_media_frame(RoomRoutedFrame {
+        assert!(!hub
+            .relay_room_media_frame(RoomRoutedFrame {
                 call_id: call,
                 membership_epoch: target_epoch,
                 sender_device_id: id(11),
@@ -8591,9 +8915,7 @@ mod tests {
                 sequence: 0,
                 ciphertext: frame,
             })
-            .unwrap(),
-            false
-        );
+            .unwrap());
 
         // A pending third invitee's cancel_setup must preserve committed room_routes
         // and leave the established call intact.
@@ -8612,11 +8934,15 @@ mod tests {
             Err(HubError::InvalidInput),
             "duplicate target devices must be refused"
         );
-        hub.cancel_setup(call, id(3)).unwrap();
+        hub.accept(call, id(3), id(33)).unwrap();
+        hub.cancel_setup(call, id(3), id(33)).unwrap();
         assert_eq!(hub.room_tip(call).unwrap(), Some(tip));
         {
             let state = hub.state.lock().unwrap();
-            let active = state.calls.get(&call).expect("established call remains active");
+            let active = state
+                .calls
+                .get(&call)
+                .expect("established call remains active");
             assert!(active.room_routes.is_some());
         }
         // Removing the call must release replayed_control_count completely.
@@ -8646,15 +8972,36 @@ mod tests {
             RoomMember {
                 account: *id(1).as_bytes(),
                 device: *id(11).as_bytes(),
-                signing_fingerprint: Sha256::digest(alice_key.verifying_key().to_encoded_point(false).as_bytes()).into(),
+                signing_fingerprint: Sha256::digest(
+                    alice_key.verifying_key().to_encoded_point(false).as_bytes(),
+                )
+                .into(),
             },
             RoomMember {
                 account: *id(2).as_bytes(),
                 device: *id(22).as_bytes(),
-                signing_fingerprint: Sha256::digest(bob_key.verifying_key().to_encoded_point(false).as_bytes()).into(),
+                signing_fingerprint: Sha256::digest(
+                    bob_key.verifying_key().to_encoded_point(false).as_bytes(),
+                )
+                .into(),
             },
         ];
-        let bad_pred = RoomEpochTip { epoch: epoch_before, commitment: [0x99; 32] };
+        let verified_pred = RoomEpochTip {
+            epoch: epoch_before,
+            commitment: serein_core::call_room_candidate::room_bootstrap_commitment(
+                *call.as_bytes(),
+                epoch_before,
+                &roster,
+            )
+            .unwrap(),
+        };
+        // Setup emitted events before this attempt; observe only new effects below.
+        hub.poll(id(22)).unwrap();
+        let bad_pred = RoomEpochTip {
+            epoch: epoch_before,
+            commitment: [0x99; 32],
+        };
+        assert_ne!(verified_pred, bad_pred);
         let announcement = RoomCandidateAnnouncement {
             predecessor: bad_pred,
             target_epoch: epoch_before + 1,
@@ -8673,7 +9020,16 @@ mod tests {
         };
         assert!(hub
             .stage_and_relay_room_candidate(
-                call, id(1), id(11), id(2), id(22), bad_pred, &announcement, route, [0x44; 32], "YQ".to_owned(),
+                call,
+                id(1),
+                id(11),
+                id(2),
+                id(22),
+                verified_pred,
+                &announcement,
+                route,
+                [0x44; 32],
+                "YQ".to_owned(),
             )
             .is_err());
         assert_eq!(hub.call_epoch(call).unwrap(), epoch_before);

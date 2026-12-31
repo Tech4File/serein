@@ -304,7 +304,12 @@ impl VapidKey {
     /// The signature is the fixed-width `r || s` form the JWT spec requires, not ASN.1 DER — a
     /// DER signature verifies locally and is rejected by push services, which is exactly the kind
     /// of failure that would look like "the phone is offline" from the outside.
-    pub fn authorization(&self, endpoint: &str, subject: &str, now_secs: u64) -> Result<String, WebPushError> {
+    pub fn authorization(
+        &self,
+        endpoint: &str,
+        subject: &str,
+        now_secs: u64,
+    ) -> Result<String, WebPushError> {
         let (authority, _) = endpoint_parts(endpoint)?;
         let audience = format!("https://{authority}");
         let header = serde_json::json!({"typ": "JWT", "alg": "ES256"});
@@ -325,10 +330,7 @@ impl VapidKey {
             .map_err(|_| WebPushError::Signing)?;
         let compact = signature.to_bytes();
         let token = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(compact));
-        Ok(format!(
-            "vapid t={token}, k={}",
-            self.public_key_b64()
-        ))
+        Ok(format!("vapid t={token}, k={}", self.public_key_b64()))
     }
 }
 
@@ -375,11 +377,13 @@ pub fn request_headers_unsigned(urgency: &str) -> Vec<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::pkcs8::{EncodePrivateKey, DecodePrivateKey as _};
+    use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey};
 
     fn b64(s: &str) -> Vec<u8> {
         let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-        URL_SAFE_NO_PAD.decode(compact).expect("RFC values are base64url without padding")
+        URL_SAFE_NO_PAD
+            .decode(compact)
+            .expect("RFC values are base64url without padding")
     }
 
     /// The RFC 8291 §5 example, every input as published.
@@ -397,8 +401,12 @@ mod tests {
     }
 
     fn vector() -> Vector {
-        let as_private = p256::SecretKey::from_slice(&b64("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")).unwrap();
-        let ua_private = p256::SecretKey::from_slice(&b64("q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94")).unwrap();
+        let as_private =
+            p256::SecretKey::from_slice(&b64("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"))
+                .unwrap();
+        let ua_private =
+            p256::SecretKey::from_slice(&b64("q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94"))
+                .unwrap();
         let mut salt = [0_u8; 16];
         salt.copy_from_slice(&b64("DGv6ra1nlYgDCS1FRnbzlw"));
         Vector {
@@ -430,7 +438,8 @@ mod tests {
         let ua_public = ua_key.to_encoded_point(false);
         let as_public = p256::PublicKey::from_secret_scalar(&v.as_private.to_nonzero_scalar())
             .to_encoded_point(false);
-        let shared = p256::ecdh::diffie_hellman(v.as_private.to_nonzero_scalar(), ua_key.as_affine());
+        let shared =
+            p256::ecdh::diffie_hellman(v.as_private.to_nonzero_scalar(), ua_key.as_affine());
         let keys = derive_keys(
             shared.raw_secret_bytes(),
             &b64("BTBZMqHH6r4Tts7J_aSIgg"),
@@ -440,18 +449,43 @@ mod tests {
         )
         .unwrap();
         // Appendix A, value by value. One assertion per step, so a single wrong label says which.
-        assert_eq!(URL_SAFE_NO_PAD.encode(keys.prk_key), "Snr3JMxaHVDXHWJn5wdC52WjpCtd2EIEGBykDcZW32k", "PRK_key");
-        assert_eq!(URL_SAFE_NO_PAD.encode(keys.ikm), "S4lYMb_L0FxCeq0WhDx813KgSYqU26kOyzWUdsXYyrg", "IKM");
-        assert_eq!(URL_SAFE_NO_PAD.encode(keys.prk), "09_eUZGrsvxChDCGRCdkLiDXrReGOEVeSCdCcPBSJSc", "PRK");
-        assert_eq!(URL_SAFE_NO_PAD.encode(keys.cek), "oIhVW04MRdy2XN9CiKLxTg", "CEK");
-        assert_eq!(URL_SAFE_NO_PAD.encode(keys.nonce), "4h_95klXJ5E_qnoN", "NONCE");
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(keys.prk_key),
+            "Snr3JMxaHVDXHWJn5wdC52WjpCtd2EIEGBykDcZW32k",
+            "PRK_key"
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(keys.ikm),
+            "S4lYMb_L0FxCeq0WhDx813KgSYqU26kOyzWUdsXYyrg",
+            "IKM"
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(keys.prk),
+            "09_eUZGrsvxChDCGRCdkLiDXrReGOEVeSCdCcPBSJSc",
+            "PRK"
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(keys.cek),
+            "oIhVW04MRdy2XN9CiKLxTg",
+            "CEK"
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(keys.nonce),
+            "4h_95klXJ5E_qnoN",
+            "NONCE"
+        );
     }
 
     /// An independent AES-128-GCM (Node's built-in `node:crypto` OpenSSL cipher, with a Python
     /// stdlib `ctypes` `libcrypto` fallback — zero third-party packages required), run against
     /// the key schedule this file derives. Used so "the ciphertext matches" is not a claim a
     /// single implementation checks against itself.
-    fn python_gcm(cek_hex: &str, nonce_hex: &str, aad_hex: &str, plaintext_hex: &str) -> Option<Vec<u8>> {
+    fn python_gcm(
+        cek_hex: &str,
+        nonce_hex: &str,
+        aad_hex: &str,
+        plaintext_hex: &str,
+    ) -> Option<Vec<u8>> {
         let node_script = "const c=require('node:crypto'),k=Buffer.from(process.argv[1],'hex'),n=Buffer.from(process.argv[2],'hex'),a=Buffer.from(process.argv[3],'hex'),p=Buffer.from(process.argv[4],'hex'),g=c.createCipheriv('aes-128-gcm',k,n);g.setAAD(a);process.stdout.write(Buffer.concat([g.update(p),g.final(),g.getAuthTag()]).toString('hex'));";
         let output = std::process::Command::new("node")
             .args(["-e", node_script, cek_hex, nonce_hex, aad_hex, plaintext_hex])
@@ -500,8 +534,16 @@ mod tests {
             &v.salt,
         )
         .unwrap();
-        assert_eq!(&body[86..42 + 86], &v.printed_ciphertext[..42], "plaintext ciphertext must equal Appendix A");
-        assert_ne!(&body[86..], &v.printed_ciphertext[..], "the authenticate tag must differ, and for a stated reason");
+        assert_eq!(
+            &body[86..42 + 86],
+            &v.printed_ciphertext[..42],
+            "plaintext ciphertext must equal Appendix A"
+        );
+        assert_ne!(
+            &body[86..],
+            &v.printed_ciphertext[..],
+            "the authenticate tag must differ, and for a stated reason"
+        );
         let header = &body[..86];
         let plaintext = [v.plaintext, &[0x02]].concat();
         let expected = python_gcm(
@@ -511,14 +553,23 @@ mod tests {
             &hex(&plaintext),
         )
         .expect("the independent AES-GCM must be available in this workspace");
-        assert_eq!(&body[86..], &expected[..], "an independent AES-GCM agrees with this one");
-        let without_aad = python_gcm(&hex(&keys.cek), &hex(&keys.nonce), "", &hex(&plaintext)).unwrap();
+        assert_eq!(
+            &body[86..],
+            &expected[..],
+            "an independent AES-GCM agrees with this one"
+        );
+        let without_aad =
+            python_gcm(&hex(&keys.cek), &hex(&keys.nonce), "", &hex(&plaintext)).unwrap();
         assert_eq!(
             &v.printed_ciphertext[42..],
             &without_aad[42..],
             "the RFC's tag is the no-AAD tag; only the authentication tag differs"
         );
-        assert_ne!(&expected[42..], &v.printed_ciphertext[42..], "and it differs from the correct one");
+        assert_ne!(
+            &expected[42..],
+            &v.printed_ciphertext[42..],
+            "and it differs from the correct one"
+        );
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -535,9 +586,10 @@ mod tests {
         let mut body = encrypt_payload(&v.subscription, &nonce, [8_u8; 16], &as_secret).unwrap();
         let idlen = body[20] as usize;
         let as_public = p256::PublicKey::from_sec1_bytes(&body[21..21 + idlen]).unwrap();
-        let shared = p256::ecdh::diffie_hellman(v.ua_private.to_nonzero_scalar(), as_public.as_affine());
-        let ua_public =
-            p256::PublicKey::from_secret_scalar(&v.ua_private.to_nonzero_scalar()).to_encoded_point(false);
+        let shared =
+            p256::ecdh::diffie_hellman(v.ua_private.to_nonzero_scalar(), as_public.as_affine());
+        let ua_public = p256::PublicKey::from_secret_scalar(&v.ua_private.to_nonzero_scalar())
+            .to_encoded_point(false);
         let keys = derive_keys(
             shared.raw_secret_bytes(),
             &b64("BTBZMqHH6r4Tts7J_aSIgg"),
@@ -550,7 +602,10 @@ mod tests {
         let open = |body: &[u8]| {
             cipher.decrypt(
                 aes_gcm::Nonce::from_slice(&keys.nonce),
-                Payload { msg: &body[21 + idlen..], aad: &body[..21 + idlen] },
+                Payload {
+                    msg: &body[21 + idlen..],
+                    aad: &body[..21 + idlen],
+                },
             )
         };
         assert!(open(&body).is_ok(), "the honest body decrypts");
@@ -567,13 +622,16 @@ mod tests {
         let salt = [3_u8; 16];
         let body = encrypt_payload(&v.subscription, &nonce, salt, &as_secret).unwrap();
         assert!(
-            !body.windows(nonce.len()).any(|window| window == nonce.as_slice()),
+            !body
+                .windows(nonce.len())
+                .any(|window| window == nonce.as_slice()),
             "the ring nonce must never be visible to the push service"
         );
         // Recover the application server key from the body and run the receiver's derivation.
         let idlen = body[20] as usize;
         let as_public = p256::PublicKey::from_sec1_bytes(&body[21..21 + idlen]).unwrap();
-        let shared = p256::ecdh::diffie_hellman(v.ua_private.to_nonzero_scalar(), as_public.as_affine());
+        let shared =
+            p256::ecdh::diffie_hellman(v.ua_private.to_nonzero_scalar(), as_public.as_affine());
         let ua_public = p256::PublicKey::from_secret_scalar(&v.ua_private.to_nonzero_scalar())
             .to_encoded_point(false);
         let keys = derive_keys(
@@ -588,10 +646,17 @@ mod tests {
         let mut clear = cipher
             .decrypt(
                 aes_gcm::Nonce::from_slice(&keys.nonce),
-                Payload { msg: &body[21 + idlen..], aad: &body[..21 + idlen] },
+                Payload {
+                    msg: &body[21 + idlen..],
+                    aad: &body[..21 + idlen],
+                },
             )
             .expect("the subscriber must be able to decrypt its own wake-up");
-        assert_eq!(clear.pop(), Some(0x02), "the last-record delimiter is required");
+        assert_eq!(
+            clear.pop(),
+            Some(0x02),
+            "the last-record delimiter is required"
+        );
         assert_eq!(clear, nonce);
     }
 
@@ -606,15 +671,32 @@ mod tests {
             p256dh: URL_SAFE_NO_PAD.encode([4_u8; 65]),
             ..good.clone()
         };
-        assert_eq!(off_curve.validate(), Err(WebPushError::BadSubscriptionKey), "an off-curve point is refused");
+        assert_eq!(
+            off_curve.validate(),
+            Err(WebPushError::BadSubscriptionKey),
+            "an off-curve point is refused"
+        );
 
-        for bad in ["http://push.example.net/push/x", "https://", "https://push.example.net/push x"] {
-            let sub = WebPushSubscription { endpoint: bad.to_owned(), ..good.clone() };
+        for bad in [
+            "http://push.example.net/push/x",
+            "https://",
+            "https://push.example.net/push x",
+        ] {
+            let sub = WebPushSubscription {
+                endpoint: bad.to_owned(),
+                ..good.clone()
+            };
             assert_eq!(sub.validate(), Err(WebPushError::BadEndpoint), "{bad}");
         }
-        let short_auth = WebPushSubscription { auth: URL_SAFE_NO_PAD.encode([1_u8; 8]), ..good.clone() };
+        let short_auth = WebPushSubscription {
+            auth: URL_SAFE_NO_PAD.encode([1_u8; 8]),
+            ..good.clone()
+        };
         assert_eq!(short_auth.validate(), Err(WebPushError::BadAuthSecret));
-        let not_base64 = WebPushSubscription { p256dh: "not-base64!!".to_owned(), ..good };
+        let not_base64 = WebPushSubscription {
+            p256dh: "not-base64!!".to_owned(),
+            ..good
+        };
         assert_eq!(not_base64.validate(), Err(WebPushError::BadSubscriptionKey));
     }
 
@@ -622,33 +704,49 @@ mod tests {
     fn the_vapid_header_names_the_endpoint_origin_and_signs_es256() {
         let key = VapidKey::generate();
         let header = key
-            .authorization("https://push.example.net/push/JzLQ3raZ?x=1", "mailto:ops@serein.test", 1_700_000_000)
+            .authorization(
+                "https://push.example.net/push/JzLQ3raZ?x=1",
+                "mailto:ops@serein.test",
+                1_700_000_000,
+            )
             .unwrap();
         let (jwt, public) = header
             .strip_prefix("vapid t=")
             .and_then(|rest| rest.split_once(", k="))
             .expect("the header has the RFC 8292 shape");
-        assert_eq!(public, key.public_key_b64(), "the public key travels with the token");
+        assert_eq!(
+            public,
+            key.public_key_b64(),
+            "the public key travels with the token"
+        );
         let parts: Vec<&str> = jwt.split('.').collect();
         assert_eq!(parts.len(), 3, "a JWT has three parts");
-        let claims: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
-        assert_eq!(claims["aud"], "https://push.example.net", "the audience is the origin, not the path");
+        let claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(
+            claims["aud"], "https://push.example.net",
+            "the audience is the origin, not the path"
+        );
         assert_eq!(claims["sub"], "mailto:ops@serein.test");
         assert_eq!(claims["exp"], 1_700_000_000_u64 + VAPID_MAX_AGE_SECS);
         // JWTs carry the JWS fixed-width signature; a DER signature verifies locally and every
         // push service rejects it.
         let raw = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
         assert_eq!(raw.len(), 64, "ES256 signatures are 64 bytes in a JWT");
-        let verifying = VerifyingKey::from_sec1_bytes(&URL_SAFE_NO_PAD.decode(public).unwrap()).unwrap();
+        let verifying =
+            VerifyingKey::from_sec1_bytes(&URL_SAFE_NO_PAD.decode(public).unwrap()).unwrap();
         let signature = Signature::from_slice(&raw).unwrap();
         use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
-        let digest = <Sha256 as sha2::Digest>::digest(format!("{}.{}", parts[0], parts[1]).as_bytes());
+        let digest =
+            <Sha256 as sha2::Digest>::digest(format!("{}.{}", parts[0], parts[1]).as_bytes());
         verifying
             .verify_prehash(&digest, &signature)
             .expect("the VAPID token must verify against the key it advertises");
         // A different key must not verify the same token.
         let other = VapidKey::generate();
-        let other_key = VerifyingKey::from_sec1_bytes(&URL_SAFE_NO_PAD.decode(other.public_key_b64()).unwrap()).unwrap();
+        let other_key =
+            VerifyingKey::from_sec1_bytes(&URL_SAFE_NO_PAD.decode(other.public_key_b64()).unwrap())
+                .unwrap();
         assert!(other_key.verify_prehash(&digest, &signature).is_err());
     }
 
@@ -662,9 +760,20 @@ mod tests {
                 .to_encoded_point(false)
                 .as_bytes(),
         );
-        assert_eq!(loaded.public_key_b64(), expected, "the same key yields the same public point");
-        assert_eq!(loaded.public_key_b64().len(), 87, "an uncompressed P-256 point is 87 base64url chars");
-        assert_eq!(VapidKey::from_pkcs8_pem(b"not a key").err(), Some(WebPushError::Signing));
+        assert_eq!(
+            loaded.public_key_b64(),
+            expected,
+            "the same key yields the same public point"
+        );
+        assert_eq!(
+            loaded.public_key_b64().len(),
+            87,
+            "an uncompressed P-256 point is 87 base64url chars"
+        );
+        assert_eq!(
+            VapidKey::from_pkcs8_pem(b"not a key").err(),
+            Some(WebPushError::Signing)
+        );
         // A key that parses as PKCS#8 but is not P-256 is refused rather than mis-signed with.
         let wrong = p256::SecretKey::from_pkcs8_der(&[0_u8; 8]);
         assert!(wrong.is_err());
@@ -673,17 +782,37 @@ mod tests {
     #[test]
     fn every_required_header_is_present_and_ttl_is_zero() {
         let key = VapidKey::generate();
-        let headers =
-            request_headers(&key, "https://push.example.net/t/1", "mailto:ops@serein.test", 10, "high").unwrap();
+        let headers = request_headers(
+            &key,
+            "https://push.example.net/t/1",
+            "mailto:ops@serein.test",
+            10,
+            "high",
+        )
+        .unwrap();
         let names: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
-        for required in ["authorization", "content-encoding", "content-type", "urgency", "ttl"] {
+        for required in [
+            "authorization",
+            "content-encoding",
+            "content-type",
+            "urgency",
+            "ttl",
+        ] {
             assert!(names.contains(&required), "{required} must be sent");
         }
         let value = |wanted: &str| {
-            headers.iter().find(|(name, _)| *name == wanted).map(|(_, value)| value.as_str()).unwrap()
+            headers
+                .iter()
+                .find(|(name, _)| *name == wanted)
+                .map(|(_, value)| value.as_str())
+                .unwrap()
         };
         assert_eq!(value("ttl"), "0", "a ring is delivered now or dropped");
         assert_eq!(value("content-encoding"), "aes128gcm");
-        assert_eq!(value("urgency"), "high", "a full-screen ring is high urgency");
+        assert_eq!(
+            value("urgency"),
+            "high",
+            "a full-screen ring is high urgency"
+        );
     }
 }

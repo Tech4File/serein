@@ -61,7 +61,8 @@ test('Android lookup exposes a privacy-aware live profile card with message, acc
   assert.match(finder, /✓ Accept/);
   assert.match(finder, /◷ Pending/);
   assert.match(finder, /＋ Request/);
-  assert.match(finder, /email lookup works only when the account allows it/);
+  assert.match(finder, /R\.string\.ui_no_profile_is_available/);
+  assert.match(read('apps/android/app/src/main/res/values/strings.xml'), /email lookup works only when the account allows it/);
 });
 
 test('iOS Contacts offers a debounced exact-identity profile finder with relationship-aware controls', () => {

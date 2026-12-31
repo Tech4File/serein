@@ -16,6 +16,17 @@ GATE = ROOT / "scripts" / "check_swift_structure.py"
 SOURCES = ROOT / "apps" / "ios" / "SereinChat"
 
 
+class IOSWorkflowCoverageTests(unittest.TestCase):
+    def test_manual_diagnostic_builds_both_ios_configurations_with_native_framework(self):
+        workflow = (ROOT / ".github/workflows/ios-simulator-diagnostic.yml").read_text(encoding="utf-8")
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertIn("runs-on: macos-15", workflow)
+        self.assertIn("bash scripts/build_native_core.sh ios", workflow)
+        self.assertIn("for configuration in Debug Release", workflow)
+        self.assertIn("generic/platform=iOS Simulator", workflow)
+        self.assertIn("CODE_SIGNING_ALLOWED=NO build", workflow)
+
+
 class SwiftStructureGateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

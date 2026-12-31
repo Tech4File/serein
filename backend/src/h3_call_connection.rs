@@ -172,8 +172,15 @@ impl H3CallConnection {
             Frame::Datagram(data) => {
                 // Datagrams never create session state or cross device admission.
                 // Drop instead of queuing or turning loss/reordering into a control failure.
-                let Some(bridge) = self.bridge.as_ref() else { return Ok(Vec::new()); };
-                Ok(bridge.receive_datagram(&data).ok().map(H3CallOutput::Event).into_iter().collect())
+                let Some(bridge) = self.bridge.as_ref() else {
+                    return Ok(Vec::new());
+                };
+                Ok(bridge
+                    .receive_datagram(&data)
+                    .ok()
+                    .map(H3CallOutput::Event)
+                    .into_iter()
+                    .collect())
             }
             _ => Err(H3CallError::InvalidFrame),
         }
@@ -259,7 +266,10 @@ impl H3CallConnection {
     ) -> Result<Vec<H3CallOutput>, H3CallError> {
         if self.bridge.is_some() {
             if Some(id) == self.connect_id {
-                if offset.checked_add(data.len() as u64).is_none_or(|end| end > MAX_CONNECT_OFFSET) {
+                if offset
+                    .checked_add(data.len() as u64)
+                    .is_none_or(|end| end > MAX_CONNECT_OFFSET)
+                {
                     return Err(H3CallError::TooLarge);
                 }
                 // Duplicate request bytes are normal QUIC retransmissions.
@@ -269,7 +279,8 @@ impl H3CallConnection {
                     .map_err(H3CallError::Reassembly)?;
                 let close_capsule = self.receive_session_data(&added)?;
                 if close_capsule || self.connect_reassembly.is_finished() {
-                    if !close_capsule && (!self.data_frames.is_empty() || !self.capsules.is_empty()) {
+                    if !close_capsule && (!self.data_frames.is_empty() || !self.capsules.is_empty())
+                    {
                         return Err(H3CallError::InvalidFrame);
                     }
                     self.failed = true;
@@ -409,23 +420,42 @@ impl H3CallConnection {
         }
         self.data_frames.extend_from_slice(data);
         loop {
-            let Some((kind, a)) = take_value(&self.data_frames)? else { break; };
-            let Some((size, b)) = take_value(&self.data_frames[a..])? else { break; };
-            if size > MAX_SESSION_DATA_BYTES as u64 { return Err(H3CallError::TooLarge); }
-            if kind == 1 || matches!(kind, 3 | 4 | 5 | 7 | 0xd | 0x41) { return Err(H3CallError::InvalidFrame); }
+            let Some((kind, a)) = take_value(&self.data_frames)? else {
+                break;
+            };
+            let Some((size, b)) = take_value(&self.data_frames[a..])? else {
+                break;
+            };
+            if size > MAX_SESSION_DATA_BYTES as u64 {
+                return Err(H3CallError::TooLarge);
+            }
+            if kind == 1 || matches!(kind, 3 | 4 | 5 | 7 | 0xd | 0x41) {
+                return Err(H3CallError::InvalidFrame);
+            }
             let end = a + b + size as usize;
-            if self.data_frames.len() < end { break; }
+            if self.data_frames.len() < end {
+                break;
+            }
             if kind == 0 {
                 if self.capsules.len().saturating_add(size as usize) > MAX_CAPSULE_BYTES * 2 + 16 {
                     return Err(H3CallError::TooLarge);
                 }
-                self.capsules.extend_from_slice(&self.data_frames[a + b..end]);
+                self.capsules
+                    .extend_from_slice(&self.data_frames[a + b..end]);
                 loop {
-                    let Some((capsule, c)) = take_value(&self.capsules)? else { break; };
-                    let Some((len, d)) = take_value(&self.capsules[c..])? else { break; };
-                    if len > MAX_CAPSULE_BYTES as u64 { return Err(H3CallError::TooLarge); }
+                    let Some((capsule, c)) = take_value(&self.capsules)? else {
+                        break;
+                    };
+                    let Some((len, d)) = take_value(&self.capsules[c..])? else {
+                        break;
+                    };
+                    if len > MAX_CAPSULE_BYTES as u64 {
+                        return Err(H3CallError::TooLarge);
+                    }
                     let finish = c + d + len as usize;
-                    if self.capsules.len() < finish { break; }
+                    if self.capsules.len() < finish {
+                        break;
+                    }
                     if capsule == CLOSE_WEBTRANSPORT_SESSION {
                         let body = &self.capsules[c + d..finish];
                         if body.len() < 4 || std::str::from_utf8(&body[4..]).is_err() {
@@ -447,7 +477,9 @@ impl H3CallConnection {
     }
 
     pub fn request_complete(&self, id: u64) -> bool {
-        self.bridge.as_ref().is_some_and(|bridge| bridge.request_complete(id))
+        self.bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.request_complete(id))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -631,13 +663,22 @@ mod tests {
         };
         assert_eq!(event.authenticated_user_id, Some(user));
         assert_eq!(event.object_datagrams, vec![object()]);
-        let output = server.receive(Frame::ResetStream {
-            stream_id: 0, application_error_code: 0, final_size: 0,
-        }).unwrap();
-        let [H3CallOutput::Event(closed)] = output.as_slice() else { panic!() };
+        let output = server
+            .receive(Frame::ResetStream {
+                stream_id: 0,
+                application_error_code: 0,
+                final_size: 0,
+            })
+            .unwrap();
+        let [H3CallOutput::Event(closed)] = output.as_slice() else {
+            panic!()
+        };
         assert_eq!(closed.authenticated_device_id, Some(device));
         assert!(closed.connection_closed);
-        assert!(server.close().is_none(), "close notification is emitted only once");
+        assert!(
+            server.close().is_none(),
+            "close notification is emitted only once"
+        );
     }
     #[test]
     fn reordered_connect_waits_for_valid_settings_and_is_bounded() {
@@ -790,17 +831,46 @@ mod tests {
         server.start().unwrap();
         settings(&mut server);
         let request = connect();
-        let Frame::Stream { data: ref headers, .. } = request else { panic!() };
+        let Frame::Stream {
+            data: ref headers, ..
+        } = request
+        else {
+            panic!()
+        };
         let offset = headers.len() as u64;
         server.receive(request).unwrap();
         let drain = capsule(DRAIN_WEBTRANSPORT_SESSION, &[]);
         let close = capsule(CLOSE_WEBTRANSPORT_SESSION, &[0; 4]);
         let close_offset = offset + drain.len() as u64;
-        assert!(server.receive(Frame::Stream { stream_id: 0, offset, fin: false, data: drain }).unwrap().is_empty());
+        assert!(server
+            .receive(Frame::Stream {
+                stream_id: 0,
+                offset,
+                fin: false,
+                data: drain
+            })
+            .unwrap()
+            .is_empty());
         assert!(!server.is_closed());
-        assert!(server.receive(Frame::Stream { stream_id: 0, offset: close_offset + 1, fin: false, data: close[1..].to_vec() }).unwrap().is_empty());
+        assert!(server
+            .receive(Frame::Stream {
+                stream_id: 0,
+                offset: close_offset + 1,
+                fin: false,
+                data: close[1..].to_vec()
+            })
+            .unwrap()
+            .is_empty());
         assert!(!server.is_closed());
-        assert!(server.receive(Frame::Stream { stream_id: 0, offset: close_offset, fin: false, data: close[..1].to_vec() }).unwrap().is_empty());
+        assert!(server
+            .receive(Frame::Stream {
+                stream_id: 0,
+                offset: close_offset,
+                fin: false,
+                data: close[..1].to_vec()
+            })
+            .unwrap()
+            .is_empty());
         assert!(server.is_closed());
     }
     #[tokio::test]

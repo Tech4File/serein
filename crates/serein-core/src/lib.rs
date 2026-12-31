@@ -20,13 +20,14 @@ pub mod call_room_ffi;
 pub mod call_room_keys;
 pub mod call_room_media;
 pub mod call_room_packet;
+pub mod call_suite;
 pub mod call_track;
 pub mod double_ratchet;
 pub mod media_negotiation;
 pub mod media_readiness;
 pub mod push_auth;
-pub mod push_webpush;
 pub mod push_ringing;
+pub mod push_webpush;
 pub mod quic_crypto;
 
 /// First-party QUIC protocol primitives. This is scaffolding only; it does not

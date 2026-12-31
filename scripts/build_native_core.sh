@@ -5,6 +5,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE_MANIFEST="$ROOT/crates/serein-call-client/Cargo.toml"
 OUTPUT="$ROOT/target/native-core"
+# Cargo resolves a relative CARGO_TARGET_DIR against the caller's working directory.
+CARGO_OUTPUT="${CARGO_TARGET_DIR:-$ROOT/target}"
+[[ "$CARGO_OUTPUT" = /* ]] || CARGO_OUTPUT="$PWD/$CARGO_OUTPUT"
 MODE="${1:-help}"
 
 fail() { printf 'error: %s\n' "$*" >&2; exit 2; }
@@ -16,7 +19,7 @@ build_target() {
   local target="$1" destination="$2"
   need_target "$target"
   cargo build --manifest-path "$CORE_MANIFEST" --locked --release --target "$target"
-  local archive="$ROOT/target/$target/release/libserein_call_client.a"
+  local archive="$CARGO_OUTPUT/$target/release/libserein_call_client.a"
   [[ -s "$archive" ]] || fail "Cargo did not produce the expected static library: $archive"
   mkdir -p "$destination"
   install -m 0644 "$archive" "$destination/libserein_core.a"

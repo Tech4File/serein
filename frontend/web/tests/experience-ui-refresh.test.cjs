@@ -131,8 +131,8 @@ test('native profile and media surfaces use shared chips, full-screen presentati
   assert.match(androidConversation, /R\.drawable\.ic_nav_close_24/);
   assert.match(androidConversation, /R\.drawable\.ic_action_message_24/);
   assert.match(androidConversation, /R\.drawable\.ic_action_phone_24/);
-  assert.match(iosProduct, /profileAction\("Audio call unavailable", systemImage: "phone\.fill", enabled: false\)/);
-  assert.match(iosProduct, /profileAction\("Video call unavailable", systemImage: "video\.fill", enabled: false\)/);
+  assert.match(iosProduct, /profileAction\("Audio call", systemImage: "phone\.fill", enabled: !contact\.isReadOnly\)/);
+  assert.match(iosProduct, /profileAction\(SereinCallCoordinator\.nativeVideoAvailable \? "Video call" : "Video \(Debug\)",[\s\S]*?enabled: !contact\.isReadOnly && SereinCallCoordinator\.nativeVideoAvailable\)/);
   assert.doesNotMatch(iosProduct, /SereinCallReadinessView|CALL PREVIEW|minimizedCallPreview/);
   assert.match(iosProduct, /Audio call unavailable|Start an audio call over the authenticated QUIC\/MOQT session/);
   assert.match(iosProduct, /calls\.openOutgoingPreview\(mediaMode: 2\)/);

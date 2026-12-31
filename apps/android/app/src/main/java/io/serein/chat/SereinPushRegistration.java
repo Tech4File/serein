@@ -179,7 +179,7 @@ final class SereinPushRegistration {
         byte[] raw = new byte[16];
         new SecureRandom().nextBytes(raw);
         String token = SereinRingReceiver.base64Url(raw);
-        if (prefs.edit() != null) prefs.edit().putString(INSTANCE, token).apply();
+        prefs.edit().putString(INSTANCE, token).apply();
         return token;
     }
 }

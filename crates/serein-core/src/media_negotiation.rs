@@ -143,7 +143,10 @@ mod tests {
                 assert_eq!(negotiated.mode, MediaKind::Audio);
             }
             if let Ok(negotiated) = negotiate_accept(MediaKind::Video, intent) {
-                assert!(matches!(negotiated.mode, MediaKind::Audio | MediaKind::Video));
+                assert!(matches!(
+                    negotiated.mode,
+                    MediaKind::Audio | MediaKind::Video
+                ));
             }
         }
     }

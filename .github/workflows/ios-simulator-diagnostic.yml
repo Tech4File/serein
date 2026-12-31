@@ -1,0 +1,26 @@
+name: iOS simulator build diagnostic
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ios-simulator-build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/sync-version
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.94.0
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - name: Build the shared Rust XCFramework
+        run: bash scripts/build_native_core.sh ios
+      - name: Compile iOS simulator app in Debug and Release
+        run: |
+          set -euo pipefail
+          for configuration in Debug Release; do
+            xcodebuild -project apps/ios/SereinChat.xcodeproj -scheme SereinChat \
+              -configuration "$configuration" -destination 'generic/platform=iOS Simulator' \
+              CODE_SIGNING_ALLOWED=NO build
+          done

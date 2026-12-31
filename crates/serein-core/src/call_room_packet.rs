@@ -14,10 +14,12 @@ use std::collections::BTreeMap;
 
 use crate::call_packet::PacketError;
 use crate::call_room_keys::{
-    ROOM_FRAME_PREFIX_BYTES, ROOM_FRAME_VERSION, ROOM_SIGNATURE_MAX_BYTES,
-    ROOM_SIGNATURE_MIN_BYTES,
+    ROOM_FRAME_PREFIX_BYTES, ROOM_FRAME_VERSION, ROOM_SIGNATURE_MAX_BYTES, ROOM_SIGNATURE_MIN_BYTES,
 };
-use crate::call_room_media::{ROOM_FRAME_HEADER_BYTES, ROOM_FRAME_HEADER_VERSION, ROOM_FRAME_TAG_BYTES};
+use crate::call_room_media::{
+    ROOM_FRAME_HEADER_BYTES, ROOM_FRAME_HEADER_SUITE_V2_VERSION, ROOM_FRAME_HEADER_VERSION,
+    ROOM_FRAME_TAG_BYTES,
+};
 
 /// One fragment object is capped at the same 900-byte datagram budget as 1:1 media.
 pub const ROOM_PACKET_MAX_OBJECT_BYTES: usize = 900;
@@ -85,9 +87,7 @@ pub fn encode_room_media_object(
     Ok(object)
 }
 
-pub fn decode_room_media_object(
-    object: &[u8],
-) -> Result<(RoomObjectTrack, &[u8]), PacketError> {
+pub fn decode_room_media_object(object: &[u8]) -> Result<(RoomObjectTrack, &[u8]), PacketError> {
     if object.len() <= ROOM_MEDIA_OBJECT_HEADER_BYTES
         || object.len() > ROOM_MEDIA_OBJECT_MAX_BYTES
         || object.get(..4) != Some(ROOM_MEDIA_OBJECT_MAGIC)
@@ -96,12 +96,17 @@ pub fn decode_room_media_object(
         return Err(PacketError::InvalidFrame);
     }
     let media_kind = object[5];
-    let call_id: [u8; 16] = object[6..22].try_into().map_err(|_| PacketError::InvalidFrame)?;
+    let call_id: [u8; 16] = object[6..22]
+        .try_into()
+        .map_err(|_| PacketError::InvalidFrame)?;
     let membership_epoch = u64::from_be_bytes(
-        object[22..30].try_into().map_err(|_| PacketError::InvalidFrame)?,
+        object[22..30]
+            .try_into()
+            .map_err(|_| PacketError::InvalidFrame)?,
     );
-    let sender_device_id: [u8; 16] =
-        object[30..46].try_into().map_err(|_| PacketError::InvalidFrame)?;
+    let sender_device_id: [u8; 16] = object[30..46]
+        .try_into()
+        .map_err(|_| PacketError::InvalidFrame)?;
     let codec_profile = u16::from_be_bytes([object[46], object[47]]);
     let track = RoomObjectTrack {
         media_kind,
@@ -157,17 +162,26 @@ pub fn parse_room_fragment(packet: &[u8]) -> Result<RoomPacketFragment<'_>, Pack
     {
         return Err(PacketError::InvalidPacket);
     }
-    let first_object_id =
-        u64::from_be_bytes(packet[4..12].try_into().map_err(|_| PacketError::InvalidPacket)?);
+    let first_object_id = u64::from_be_bytes(
+        packet[4..12]
+            .try_into()
+            .map_err(|_| PacketError::InvalidPacket)?,
+    );
     let index = u16::from_be_bytes(
-        packet[12..14].try_into().map_err(|_| PacketError::InvalidPacket)?,
+        packet[12..14]
+            .try_into()
+            .map_err(|_| PacketError::InvalidPacket)?,
     ) as usize;
     let count = u16::from_be_bytes(
-        packet[14..16].try_into().map_err(|_| PacketError::InvalidPacket)?,
+        packet[14..16]
+            .try_into()
+            .map_err(|_| PacketError::InvalidPacket)?,
     ) as usize;
-    let frame_len =
-        u32::from_be_bytes(packet[16..20].try_into().map_err(|_| PacketError::InvalidPacket)?)
-            as usize;
+    let frame_len = u32::from_be_bytes(
+        packet[16..20]
+            .try_into()
+            .map_err(|_| PacketError::InvalidPacket)?,
+    ) as usize;
     let signature_len = packet[20] as usize;
     let signature_start = ROOM_PACKET_FIXED_HEADER_BYTES;
     let header_start = signature_start + signature_len;
@@ -179,7 +193,11 @@ pub fn parse_room_fragment(packet: &[u8]) -> Result<RoomPacketFragment<'_>, Pack
     }
     let signature = &packet[signature_start..header_start];
     let header = &packet[header_start..header_end];
-    if header[0] != ROOM_FRAME_HEADER_VERSION || !matches!(header[1], 1 | 2) {
+    if !matches!(
+        header[0],
+        ROOM_FRAME_HEADER_VERSION | ROOM_FRAME_HEADER_SUITE_V2_VERSION
+    ) || !matches!(header[1], 1 | 2)
+    {
         return Err(PacketError::InvalidPacket);
     }
     let overhead = ROOM_FRAME_PREFIX_BYTES
@@ -218,8 +236,11 @@ pub fn parse_room_fragment(packet: &[u8]) -> Result<RoomPacketFragment<'_>, Pack
     if payload.len() != expected_payload {
         return Err(PacketError::InvalidPacket);
     }
-    let sequence =
-        u64::from_be_bytes(header[76..84].try_into().map_err(|_| PacketError::InvalidPacket)?);
+    let sequence = u64::from_be_bytes(
+        header[76..84]
+            .try_into()
+            .map_err(|_| PacketError::InvalidPacket)?,
+    );
     Ok(RoomPacketFragment {
         header,
         signature,
@@ -239,11 +260,12 @@ pub fn packetize_room_frame(
     frame: &[u8],
     first_object_id: u64,
 ) -> Result<Vec<Vec<u8>>, PacketError> {
-    if frame.len() < ROOM_FRAME_PREFIX_BYTES
-        + ROOM_SIGNATURE_MIN_BYTES
-        + ROOM_FRAME_HEADER_BYTES
-        + 2 * ROOM_FRAME_TAG_BYTES
-        + 1
+    if frame.len()
+        < ROOM_FRAME_PREFIX_BYTES
+            + ROOM_SIGNATURE_MIN_BYTES
+            + ROOM_FRAME_HEADER_BYTES
+            + 2 * ROOM_FRAME_TAG_BYTES
+            + 1
         || frame.len() > ROOM_PACKET_MAX_FRAME_BYTES
         || frame[0] != ROOM_FRAME_VERSION
         || (frame[1] as usize) < ROOM_SIGNATURE_MIN_BYTES
@@ -258,7 +280,11 @@ pub fn packetize_room_frame(
         return Err(PacketError::InvalidFrame);
     }
     let header = &frame[header_start..body_start];
-    if header[0] != ROOM_FRAME_HEADER_VERSION || !matches!(header[1], 1 | 2) {
+    if !matches!(
+        header[0],
+        ROOM_FRAME_HEADER_VERSION | ROOM_FRAME_HEADER_SUITE_V2_VERSION
+    ) || !matches!(header[1], 1 | 2)
+    {
         return Err(PacketError::InvalidFrame);
     }
     let body = &frame[body_start..];
@@ -336,7 +362,10 @@ impl RoomPacketReassembler {
                 },
             );
         }
-        let pending = self.pending.get_mut(&sequence).ok_or(PacketError::InvalidPacket)?;
+        let pending = self
+            .pending
+            .get_mut(&sequence)
+            .ok_or(PacketError::InvalidPacket)?;
         if pending.declared_len != fragment.frame_len
             || pending.part_count != fragment.part_count
             || pending.first_object_id != fragment.first_object_id
@@ -482,7 +511,10 @@ mod tests {
         let object = encode_room_media_object(&track, &packets[0]).unwrap();
         let mut mislabeled = object.clone();
         mislabeled[46..48].copy_from_slice(&2u16.to_be_bytes());
-        assert_eq!(decode_room_media_object(&mislabeled), Err(PacketError::InvalidFrame));
+        assert_eq!(
+            decode_room_media_object(&mislabeled),
+            Err(PacketError::InvalidFrame)
+        );
         assert!(parse_room_fragment(&packets[0][..packets[0].len() - 1]).is_err());
         let mut wrong_magic = packets[0].clone();
         wrong_magic[0] = b'X';

@@ -16,6 +16,7 @@ final class SereinCallHandshakeCoordinator {
     private let membershipEpoch: UInt64
     private let envelopeMembershipEpoch: UInt64
     private var roomCommitment: Data?
+    let cipherSuite: UInt16
     private(set) var videoProfile: UInt16
     private var mediaProfile: UInt16
     private let initiator: Bool
@@ -43,10 +44,12 @@ final class SereinCallHandshakeCoordinator {
     private let lock = NSRecursiveLock()
 
     init(callID: UUID, localDeviceID: UUID, peerDeviceID: UUID, membershipEpoch: UInt64,
-         mediaMode: UInt8, mediaProfile: UInt16 = 2, initiator: Bool, relayNonce: Data,
+         mediaMode: UInt8, mediaProfile: UInt16 = 2, cipherSuite: UInt16 = SereinCoreBridge.callSuiteV2AES256GCMChaCha20Poly1305,
+         initiator: Bool, relayNonce: Data,
          localSigningKey: P256.Signing.PrivateKey, pinnedPeerSigningSEC1: Data,
          localPlatform: UInt8 = 0, peerPlatform: UInt8 = 0, localVideoCapabilities: UInt8 = 0,
          envelopeMembershipEpoch: UInt64? = nil, roomCommitment: Data? = nil) throws {
+        guard SereinCoreBridge.isCallSuiteImplemented(cipherSuite) else { throw RatchetError.invalidInput }
         let envelopeEpoch = envelopeMembershipEpoch ?? membershipEpoch
         guard localDeviceID != peerDeviceID, membershipEpoch > 0, envelopeEpoch > 0, (mediaMode == 1 || mediaMode == 2),
               localPlatform <= 3, peerPlatform <= 3, localVideoCapabilities <= 3, mediaMode == 2 || localVideoCapabilities == 0,
@@ -64,6 +67,7 @@ final class SereinCallHandshakeCoordinator {
         self.membershipEpoch = membershipEpoch
         self.envelopeMembershipEpoch = envelopeEpoch
         self.roomCommitment = roomCommitment
+        self.cipherSuite = cipherSuite
         self.videoProfile = video; self.mediaProfile = mediaProfile
         self.initiator = initiator
         self.localPlatform = localPlatform
@@ -176,6 +180,7 @@ final class SereinCallHandshakeCoordinator {
         let responderID = Self.uuidBytes(initiator ? peerDeviceID : localDeviceID)
         transcript = try SereinCoreBridge.CallHandshakeTranscript(callID: Self.uuidBytes(callID),
             membershipEpoch: membershipEpoch, relayNonce: relayNonce, mediaProfile: mediaProfile,
+            cipherSuite: cipherSuite,
             initiatorDeviceID: initiatorID, initiatorLayer1Public: initiator ? localLayer1 : peerLayer1,
             initiatorLayer2Public: initiator ? localLayer2 : peerLayer2,
             initiatorSigningPublicSEC1: initiator ? localSigningPublic : peerSigningPublic,

@@ -66,6 +66,28 @@ def included(path: Path, output: Path) -> bool:
     return True
 
 
+def source_files():
+    """Walk only potentially includable paths; never descend into build or private trees.
+
+    Filtering with included() remains authoritative. Pruning prevents Cargo targets and
+    generated SDK trees from making archive verification scale with build output size.
+    Directory symlinks are not followed, matching pathlib's recursive glob behavior.
+    """
+    for directory, subdirs, names in os.walk(ROOT, followlinks=False):
+        parent = Path(directory)
+        at_root = parent == ROOT
+        subdirs[:] = [name for name in subdirs
+                      if name not in EXCLUDED_COMPONENTS
+                      and not (at_root and name in PRIVATE_ROOT_PATHS)
+                      and not (parent / name).is_symlink()]
+        for name in names:
+            yield parent / name
+
+
+def markdown_files():
+    return (path for path in source_files() if path.name.endswith('.md'))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", nargs="?", help="ZIP path (default: repository-root/serein-source.zip)")
@@ -109,7 +131,7 @@ def main() -> int:
         candidates.add(wasm_runtime)
     # Markdown is broadly Git-ignored. Collect it explicitly; included() still
     # excludes private notes and anything else outside the archive policy.
-    candidates.update(ROOT.rglob("*.md"))
+    candidates.update(markdown_files())
     files = sorted(path for path in candidates if included(path, output))
     if not files:
         print("No source files found; refusing to create an empty archive.", file=sys.stderr)
@@ -142,7 +164,7 @@ def main() -> int:
         "entry_count": len(entries),
         "total_bytes": sum(len(data) for data in payload.values()),
         "source_sha256": source_sha256,
-        "excluded": ["/home/user/agent (memory, reports)", "secrets, local DB/data, build outputs, caches, nested ZIPs"],
+        "excluded": ["private local agent directories (memory, reports)", "secrets, local DB/data, build outputs, caches, nested ZIPs"],
         "note": "Timestamps are the real file modification times; verify with --verify or print this line with --stamp.",
     }
 
@@ -158,7 +180,7 @@ def main() -> int:
 
     with zipfile.ZipFile(output) as archive:
         names = set(archive.namelist())
-        omitted_docs = [path.relative_to(ROOT).as_posix() for path in ROOT.rglob("*.md")
+        omitted_docs = [path.relative_to(ROOT).as_posix() for path in markdown_files()
                         if included(path, output) and f"{archive_root}/{path.relative_to(ROOT).as_posix()}" not in names]
     if omitted_docs:
         output.unlink(missing_ok=True)
@@ -336,7 +358,7 @@ def _entry(root: str, relative: str, date_time) -> zipfile.ZipInfo:
 def tree_digest(output: Path) -> str:
     """Digest of what a build of the current tree would contain, without writing a ZIP."""
     entries = {}
-    for path in sorted(ROOT.rglob("*")):
+    for path in sorted(source_files()):
         if path.is_file() and included(path, output):
             entries[path.relative_to(ROOT).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     return source_digest(entries)
@@ -400,7 +422,7 @@ def verify(archive_path: Path) -> int:
             if disk.read_bytes() != archive.read(name):
                 problems.append(f"content differs from the tree: {name}")
         on_disk = {}
-        for path in ROOT.rglob("*"):
+        for path in source_files():
             if not path.is_file() or path == archive_path:
                 continue
             if included(path, archive_path):

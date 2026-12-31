@@ -482,6 +482,13 @@ mod tests {
             Err(BridgeError::InvalidState)
         ));
         assert!(bridge.send_control(0x3f02, b"ok").is_ok());
-        assert!(bridge.close().is_none());
+        assert!(
+            bridge.close().is_some(),
+            "authenticated close must emit cleanup event"
+        );
+        assert!(
+            bridge.close().is_none(),
+            "cleanup event is emitted only once"
+        );
     }
 }

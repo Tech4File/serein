@@ -176,7 +176,7 @@ final class SereinCallRinger {
             candidate.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) candidate.setLooping(true);
+            candidate.setLooping(true);
             candidate.play();
             ringtone = candidate;
         } catch (RuntimeException ignored) {
@@ -204,11 +204,7 @@ final class SereinCallRinger {
             }
             if (device == null || !device.hasVibrator()) return;
             vibrator = device;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                device.vibrate(VibrationEffect.createWaveform(VIBRATION_PATTERN, 0));
-            } else {
-                device.vibrate(VIBRATION_PATTERN, 0);
-            }
+            device.vibrate(VibrationEffect.createWaveform(VIBRATION_PATTERN, 0));
         } catch (RuntimeException ignored) {
             vibrator = null;
         }

@@ -105,7 +105,8 @@ pub(crate) fn issue_retry_token(
     {
         return None;
     }
-    let mut token = Vec::with_capacity(1 + 8 + 1 + assigned_cid.len() + 1 + original_dcid.len() + 16);
+    let mut token =
+        Vec::with_capacity(1 + 8 + 1 + assigned_cid.len() + 1 + original_dcid.len() + 16);
     token.extend_from_slice(&now_micros.to_be_bytes());
     token.push(assigned_cid.len() as u8);
     token.extend_from_slice(assigned_cid);
@@ -175,6 +176,9 @@ const MIN_CLIENT_INITIAL_DATAGRAM_BYTES: usize = 1200;
 const MEDIA_DATAGRAM_OVERHEAD_BYTES: usize = 96;
 const SERVER_ADDRESS_AMPLIFICATION: u64 = 3;
 const MAX_EVENT_LOOP_SLEEP: Duration = Duration::from_secs(1);
+/// Shutdown must not wait forever for a stalled dispatcher, but should give its
+/// bounded channel time to accept connection-close notices.
+const CLOSE_NOTICE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Authenticated sessions idle this long receive a 1-RTT PING. The peer's QUIC
 /// stack acknowledges it, which refreshes `last_activity` well inside
 /// `QUIC_SERVER_IDLE_TIMEOUT`, so a foreground session waiting for an invite is
@@ -238,7 +242,9 @@ pub fn server_config_from_pem_with_alpn(
 pub fn leaf_certificate_sha256(certificate_pem: &[u8]) -> Result<[u8; 32], String> {
     use sha2::Digest as _;
     let blocks = parse_pem_blocks(certificate_pem, "CERTIFICATE")?;
-    let leaf = blocks.first().ok_or_else(|| "QUIC TLS certificate chain is empty".to_owned())?;
+    let leaf = blocks
+        .first()
+        .ok_or_else(|| "QUIC TLS certificate chain is empty".to_owned())?;
     Ok(sha2::Sha256::digest(leaf.as_slice()).into())
 }
 
@@ -379,10 +385,10 @@ pub(crate) fn is_webtransport_dispatch_id(id: &[u8]) -> bool {
 }
 
 enum WireSession {
-    Native(QuicMoqSession),
+    Native(Box<QuicMoqSession>),
     Browser {
-        endpoint: QuicHandshakeEndpoint,
-        h3: Option<H3CallConnection>,
+        endpoint: Box<QuicHandshakeEndpoint>,
+        h3: Option<Box<H3CallConnection>>,
     },
 }
 
@@ -406,37 +412,64 @@ impl WireSession {
     fn send_ping(&mut self) -> Result<Vec<Vec<u8>>, ()> {
         match self {
             Self::Native(s) => s.send_ping().map_err(|_| ()),
-            Self::Browser { endpoint, .. } => {
-                endpoint.send_application_frames(&[Frame::Ping]).map_err(|_| ())
-            }
+            Self::Browser { endpoint, .. } => endpoint
+                .send_application_frames(&[Frame::Ping])
+                .map_err(|_| ()),
         }
     }
     fn is_transport_ready(&self) -> bool {
-        match self { Self::Native(s) => s.is_transport_ready(), Self::Browser { endpoint, .. } => endpoint.is_ready() }
+        match self {
+            Self::Native(s) => s.is_transport_ready(),
+            Self::Browser { endpoint, .. } => endpoint.is_ready(),
+        }
     }
     fn retained_retransmission_bytes(&self) -> usize {
-        match self { Self::Native(s) => s.retained_retransmission_bytes(), Self::Browser { endpoint, .. } => endpoint.retained_retransmission_bytes() }
+        match self {
+            Self::Native(s) => s.retained_retransmission_bytes(),
+            Self::Browser { endpoint, .. } => endpoint.retained_retransmission_bytes(),
+        }
     }
     fn congestion_window_bytes(&self) -> usize {
-        match self { Self::Native(s) => s.congestion_window_bytes(), Self::Browser { endpoint, .. } => endpoint.congestion_window_bytes() }
+        match self {
+            Self::Native(s) => s.congestion_window_bytes(),
+            Self::Browser { endpoint, .. } => endpoint.congestion_window_bytes(),
+        }
     }
     fn pacing_interval_micros(&self, bytes: usize) -> u64 {
-        match self { Self::Native(s) => s.pacing_interval_micros(bytes), Self::Browser { endpoint, .. } => endpoint.pacing_interval_micros(bytes) }
+        match self {
+            Self::Native(s) => s.pacing_interval_micros(bytes),
+            Self::Browser { endpoint, .. } => endpoint.pacing_interval_micros(bytes),
+        }
     }
     fn recovery_timeout(&self) -> Option<Duration> {
-        match self { Self::Native(s) => s.recovery_timeout(), Self::Browser { endpoint, .. } => endpoint.recovery_timeout() }
+        match self {
+            Self::Native(s) => s.recovery_timeout(),
+            Self::Browser { endpoint, .. } => endpoint.recovery_timeout(),
+        }
     }
     fn key_updates(&self) -> u32 {
-        match self { Self::Native(s) => s.key_updates(), Self::Browser { endpoint, .. } => endpoint.key_updates() }
+        match self {
+            Self::Native(s) => s.key_updates(),
+            Self::Browser { endpoint, .. } => endpoint.key_updates(),
+        }
     }
     fn take_validated_paths(&mut self) -> Vec<[u8; 8]> {
-        match self { Self::Native(s) => s.take_validated_paths(), Self::Browser { endpoint, .. } => endpoint.take_validated_paths() }
+        match self {
+            Self::Native(s) => s.take_validated_paths(),
+            Self::Browser { endpoint, .. } => endpoint.take_validated_paths(),
+        }
     }
     fn reset_path_state(&mut self) {
-        match self { Self::Native(s) => s.reset_path_state(), Self::Browser { endpoint, .. } => endpoint.reset_path_state() }
+        match self {
+            Self::Native(s) => s.reset_path_state(),
+            Self::Browser { endpoint, .. } => endpoint.reset_path_state(),
+        }
     }
     fn native(&mut self) -> &mut QuicMoqSession {
-        match self { Self::Native(s) => s, _ => unreachable!("native command routed to h3") }
+        match self {
+            Self::Native(s) => s,
+            _ => unreachable!("native command routed to h3"),
+        }
     }
 }
 
@@ -477,12 +510,19 @@ struct Connection {
 
 impl Connection {
     fn receive_webtransport(
-        &mut self, cid: &[u8], datagram: &[u8], route: &WebTransportRoute,
+        &mut self,
+        cid: &[u8],
+        datagram: &[u8],
+        route: &WebTransportRoute,
         events: &mpsc::Sender<QuicServerEvent>,
     ) -> Result<Vec<Vec<u8>>, ()> {
-        let WireSession::Browser { endpoint, h3 } = &mut self.session else { return Err(()); };
+        let WireSession::Browser { endpoint, h3 } = &mut self.session else {
+            return Err(());
+        };
         let mut result = endpoint.receive_datagram(datagram).map_err(|_| ())?;
-        if !endpoint.is_ready() { return Ok(result.outbound); }
+        if !endpoint.is_ready() {
+            return Ok(result.outbound);
+        }
         if h3.is_none() {
             // Require room for the maximum supported live object and the H3
             // association prefix; a reliable-only session is not a call carrier.
@@ -490,26 +530,37 @@ impl Connection {
             // Our QUIC DATAGRAM encoder adds a one-byte type and a two-byte length.
             let required = quic::webtransport_datagram::MAX_WEBTRANSPORT_DATAGRAM_BYTES as u64 + 3;
             let mut driver = H3CallConnection::new(
-                webtransport_dispatch_id(cid), self.peer, route.authority.clone(),
-                route.path.clone(), route.origin.clone(), endpoint.peer_max_datagram_frame_size() >= required,
-            ).map_err(|_| ())?;
+                webtransport_dispatch_id(cid),
+                self.peer,
+                route.authority.clone(),
+                route.path.clone(),
+                route.origin.clone(),
+                endpoint.peer_max_datagram_frame_size() >= required,
+            )
+            .map_err(|_| ())?;
             for frame in driver.start().map_err(|_| ())? {
-                result.outbound.extend(encode_webtransport_frame(endpoint, frame)?);
+                result
+                    .outbound
+                    .extend(encode_webtransport_frame(endpoint, frame)?);
             }
-            *h3 = Some(driver);
+            *h3 = Some(Box::new(driver));
         }
         let driver = h3.as_mut().ok_or(())?;
         for frame in result.application_frames {
             let output = driver.receive(frame).map_err(|_| ())?;
-            if driver.is_closed() { return Err(()); } // owner emits a single close event
+            if driver.is_closed() {
+                return Err(());
+            } // owner emits a single close event
             for action in output {
                 match action {
-                    H3CallOutput::Send(frame) => result.outbound.extend(encode_webtransport_frame(endpoint, frame)?),
+                    H3CallOutput::Send(frame) => result
+                        .outbound
+                        .extend(encode_webtransport_frame(endpoint, frame)?),
                     H3CallOutput::Event(event) => {
                         let lossy = !event.object_datagrams.is_empty();
                         match events.try_send(event) {
-                            Ok(()) => {},
-                            Err(mpsc::error::TrySendError::Full(_)) if lossy => {},
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) if lossy => {}
                             Err(_) => return Err(()),
                         }
                     }
@@ -522,16 +573,31 @@ impl Connection {
 
 /// Split reliable STREAM data below the QUIC minimum path MTU. FIN belongs to
 /// the final piece only; original offsets are preserved for loss recovery.
-fn encode_webtransport_frame(endpoint: &mut QuicHandshakeEndpoint, frame: Frame) -> Result<Vec<Vec<u8>>, ()> {
-    if let Frame::Stream { stream_id, offset, fin, data } = &frame {
+fn encode_webtransport_frame(
+    endpoint: &mut QuicHandshakeEndpoint,
+    frame: Frame,
+) -> Result<Vec<Vec<u8>>, ()> {
+    if let Frame::Stream {
+        stream_id,
+        offset,
+        fin,
+        data,
+    } = &frame
+    {
         if data.len() > 1024 {
             let mut packets = Vec::new();
             for (i, chunk) in data.chunks(1024).enumerate() {
                 let at = i * 1024;
-                packets.extend(endpoint.send_application_frames(&[Frame::Stream {
-                    stream_id: *stream_id, offset: *offset + at as u64,
-                    fin: *fin && at + chunk.len() == data.len(), data: chunk.to_vec(),
-                }]).map_err(|_| ())?);
+                packets.extend(
+                    endpoint
+                        .send_application_frames(&[Frame::Stream {
+                            stream_id: *stream_id,
+                            offset: *offset + at as u64,
+                            fin: *fin && at + chunk.len() == data.len(),
+                            data: chunk.to_vec(),
+                        }])
+                        .map_err(|_| ())?,
+                );
             }
             return Ok(packets);
         }
@@ -670,9 +736,16 @@ impl QuicUdpServer {
         })
     }
 
-    pub async fn bind_webtransport(address: SocketAddr, tls_config: Arc<ServerConfig>, route: WebTransportRoute) -> io::Result<Self> {
+    pub async fn bind_webtransport(
+        address: SocketAddr,
+        tls_config: Arc<ServerConfig>,
+        route: WebTransportRoute,
+    ) -> io::Result<Self> {
         if tls_config.alpn_protocols.as_slice() != [b"h3".to_vec()] {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "WebTransport requires exact h3 ALPN"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WebTransport requires exact h3 ALPN",
+            ));
         }
         let mut server = Self::bind(address, tls_config).await?;
         server.webtransport = Some(route);
@@ -719,61 +792,81 @@ impl QuicUdpServer {
         mut commands: mpsc::Receiver<QuicServerCommand>,
     ) -> io::Result<()> {
         let mut receive_buffer = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
-        let mut commands_open = true;
         if *shutdown.borrow() {
             return Ok(());
         }
-        loop {
-            let timer = self.next_timer();
-            tokio::select! {
-                // Reserving first is essential: try_send used to discard the
-                // notice when the channel was full, leaving a departed device
-                // indefinitely represented as connected in the dispatcher.
-                permit = events.reserve(), if !self.pending_closed.is_empty() => {
-                    match permit {
-                        Ok(permit) => {
-                            if let Some(notice) = self.pending_closed.pop_front() { permit.send(notice); }
+        let outcome: io::Result<()> = async {
+            loop {
+                let timer = self.next_timer();
+                tokio::select! {
+                    // Reserving first is essential: try_send used to discard the
+                    // notice when the channel was full, leaving a departed device
+                    // indefinitely represented as connected in the dispatcher.
+                    permit = events.reserve(), if !self.pending_closed.is_empty() => {
+                        match permit {
+                            Ok(permit) => {
+                                if let Some(notice) = self.pending_closed.pop_front() { permit.send(notice); }
+                            }
+                            Err(_) => break, // the dispatcher is gone; do not keep an orphan listener
                         }
-                        Err(_) => break, // the dispatcher is gone; do not keep an orphan listener
                     }
-                }
-                result = self.socket.recv_from(&mut receive_buffer) => {
-                    let (length, peer) = result?;
-                    let outbound = self.receive_datagram(peer, &receive_buffer[..length], &events);
-                    for (connection_id, packet) in outbound {
-                        self.send_packet(&connection_id, packet, peer, true).await?;
+                    result = self.socket.recv_from(&mut receive_buffer) => {
+                        let (length, peer) = result?;
+                        let outbound = self.receive_datagram(peer, &receive_buffer[..length], &events);
+                        for (connection_id, packet) in outbound {
+                            self.send_packet(&connection_id, packet, peer, true).await?;
+                        }
+                        while let Some((target, packet)) = self.pending_raw.pop() {
+                            let _ = self.socket.send_to(&packet, target).await;
+                        }
                     }
-                    while let Some((target, packet)) = self.pending_raw.pop() {
-                        let _ = self.socket.send_to(&packet, target).await;
+                    _ = async {
+                        if let Some(delay) = timer { time::sleep(delay).await; }
+                        else { std::future::pending::<()>().await; }
+                    } => {
+                        let due = self.poll_timers();
+                        for (connection_id, packet, peer) in due {
+                            self.send_packet(&connection_id, packet, peer, true).await?;
+                        }
+                        while let Some((target, packet)) = self.pending_raw.pop() {
+                            let _ = self.socket.send_to(&packet, target).await;
+                        }
+                        // Paced backlog whose slot has now opened.
+                        self.flush_all_deferred().await?;
                     }
-                }
-                _ = async {
-                    if let Some(delay) = timer { time::sleep(delay).await; }
-                    else { std::future::pending::<()>().await; }
-                } => {
-                    let due = self.poll_timers();
-                    for (connection_id, packet, peer) in due {
-                        self.send_packet(&connection_id, packet, peer, true).await?;
+                    command = commands.recv() => {
+                        match command {
+                            Some(command) => self.handle_command(command).await?,
+                            // Without trusted commands the dispatcher can no longer revoke,
+                            // authenticate, or control these sessions. Stop accepting traffic.
+                            None => break,
+                        }
                     }
-                    while let Some((target, packet)) = self.pending_raw.pop() {
-                        let _ = self.socket.send_to(&packet, target).await;
+                    _ = events.closed() => break, // never serve authenticated traffic without its dispatcher
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() { break; }
                     }
-                    // Paced backlog whose slot has now opened.
-                    self.flush_all_deferred().await?;
-                }
-                command = commands.recv(), if commands_open => {
-                    match command {
-                        Some(command) => self.handle_command(command).await?,
-                        None => commands_open = false,
-                    }
-                }
-                _ = events.closed() => break, // never serve authenticated traffic without its dispatcher
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() { break; }
                 }
             }
+            Ok(())
+        }.await;
+        // Listener stop, command-path loss, or a socket/command error must not leave
+        // authenticated devices marked connected in the shared dispatcher.
+        // Reuse the same FIFO notices as idle expiry; cap the entire drain so a
+        // stalled or gone consumer cannot prevent process shutdown indefinitely.
+        let ids: Vec<_> = self.connections.keys().cloned().collect();
+        for id in ids {
+            self.remove_connection(&id);
         }
-        Ok(())
+        let _ = time::timeout(CLOSE_NOTICE_DRAIN_TIMEOUT, async {
+            while let Some(notice) = self.pending_closed.pop_front() {
+                if events.send(notice).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        outcome
     }
 
     fn receive_datagram(
@@ -808,12 +901,17 @@ impl QuicUdpServer {
         if let Some(route) = &self.webtransport {
             // Experimental profile has one fixed UDP path. Do not allow a
             // packet from a different address to mutate session state.
-            if connection.peer != peer { return Vec::new(); }
+            if connection.peer != peer {
+                return Vec::new();
+            }
             let outbound = connection.receive_webtransport(&connection_id, datagram, route, events);
             if let Ok(packets) = outbound {
                 connection.last_activity = now;
                 if self.total_retransmission_bytes() <= MAX_TOTAL_RETRANSMISSION_BYTES {
-                    return packets.into_iter().map(|packet| (connection_id.clone(), packet)).collect();
+                    return packets
+                        .into_iter()
+                        .map(|packet| (connection_id.clone(), packet))
+                        .collect();
                 }
             }
             self.remove_connection(&connection_id);
@@ -836,9 +934,8 @@ impl QuicUdpServer {
         }
         if on_candidate_path {
             if let Some(pending) = connection.pending_path.as_mut() {
-                pending.received_bytes = pending
-                    .received_bytes
-                    .saturating_add(datagram.len() as u64);
+                pending.received_bytes =
+                    pending.received_bytes.saturating_add(datagram.len() as u64);
             }
         }
         let start_path_validation = !on_known_path && !on_candidate_path;
@@ -972,7 +1069,8 @@ impl QuicUdpServer {
             return Vec::new();
         }
         let authenticated_identity = connection.authenticated_identity;
-        let moqt_established = connection.session.native().moqt_phase() == moqt::SessionPhase::Established;
+        let moqt_established =
+            connection.session.native().moqt_phase() == moqt::SessionPhase::Established;
         if self.total_retransmission_bytes() > MAX_TOTAL_RETRANSMISSION_BYTES {
             // Evict the connection whose latest authenticated input exceeded
             // the process-wide recovery budget; never retain unbounded sender
@@ -1015,7 +1113,11 @@ impl QuicUdpServer {
         destination_cid: &[u8],
     ) -> Option<Vec<u8>> {
         if datagram.len() < MIN_CLIENT_INITIAL_DATAGRAM_BYTES
-            || self.connections.len().saturating_add(self.pending_closed.len()) >= MAX_QUIC_SERVER_CONNECTIONS
+            || self
+                .connections
+                .len()
+                .saturating_add(self.pending_closed.len())
+                >= MAX_QUIC_SERVER_CONNECTIONS
         {
             return None;
         }
@@ -1129,16 +1231,29 @@ impl QuicUdpServer {
         let local_cid = destination_cid.to_vec();
         let session = if self.webtransport.is_some() {
             let endpoint = QuicHandshakeEndpoint::server_h3_after_retry(
-                self.tls_config.clone(), original_dcid, local_cid.clone(),
-                source_connection_id.to_vec(), local_cid.clone(),
-            ).ok()?;
-            WireSession::Browser { endpoint, h3: None }
+                self.tls_config.clone(),
+                original_dcid,
+                local_cid.clone(),
+                source_connection_id.to_vec(),
+                local_cid.clone(),
+            )
+            .ok()?;
+            WireSession::Browser {
+                endpoint: Box::new(endpoint),
+                h3: None,
+            }
         } else {
             let endpoint = QuicHandshakeEndpoint::server_after_retry(
-                self.tls_config.clone(), original_dcid, local_cid.clone(),
-                source_connection_id.to_vec(), local_cid.clone(),
-            ).ok()?;
-            WireSession::Native(QuicMoqSession::new(endpoint, moqt::EndpointRole::Server).ok()?)
+                self.tls_config.clone(),
+                original_dcid,
+                local_cid.clone(),
+                source_connection_id.to_vec(),
+                local_cid.clone(),
+            )
+            .ok()?;
+            WireSession::Native(Box::new(
+                QuicMoqSession::new(endpoint, moqt::EndpointRole::Server).ok()?,
+            ))
         };
         self.routes.insert(local_cid.clone(), local_cid.clone());
         if let Some(budget) = self.source_budgets.get_mut(&source) {
@@ -1303,7 +1418,9 @@ impl QuicUdpServer {
     }
 
     async fn handle_command(&mut self, command: QuicServerCommand) -> io::Result<()> {
-        if self.webtransport.is_some() { return self.handle_webtransport_command(command).await; }
+        if self.webtransport.is_some() {
+            return self.handle_webtransport_command(command).await;
+        }
         match command {
             QuicServerCommand::Authenticate {
                 connection_id,
@@ -1318,7 +1435,8 @@ impl QuicUdpServer {
                         || device_id.is_nil()
                         || !connection.peer_setup_received
                         || connection.authenticated_identity.is_some()
-                        || connection.session.native().moqt_phase() != moqt::SessionPhase::Established
+                        || connection.session.native().moqt_phase()
+                            != moqt::SessionPhase::Established
                     {
                         self.remove_connection(&connection_id);
                         return Ok(());
@@ -1329,7 +1447,8 @@ impl QuicUdpServer {
                     body.extend_from_slice(SEREIN_AUTH_ACCEPTED_MAGIC);
                     body.extend_from_slice(device_id.as_bytes());
                     match connection
-                        .session.native()
+                        .session
+                        .native()
                         .send_control(SEREIN_AUTHENTICATED_CONTROL_TYPE, &body)
                     {
                         Ok(packets) => (connection.peer, packets),
@@ -1341,7 +1460,8 @@ impl QuicUdpServer {
                 };
                 // The authentication acknowledgement is reliable control, not media.
                 for packet in output.1 {
-                    self.send_packet(&connection_id, packet, output.0, true).await?;
+                    self.send_packet(&connection_id, packet, output.0, true)
+                        .await?;
                 }
             }
             QuicServerCommand::Close { connection_id } => {
@@ -1393,7 +1513,11 @@ impl QuicUdpServer {
                         self.remove_connection(&connection_id);
                         return Ok(());
                     }
-                    match connection.session.native().send_control(message_type, &body) {
+                    match connection
+                        .session
+                        .native()
+                        .send_control(message_type, &body)
+                    {
                         Ok(packets) => (connection.peer, packets),
                         Err(_) => {
                             self.remove_connection(&connection_id);
@@ -1402,7 +1526,8 @@ impl QuicUdpServer {
                     }
                 };
                 for packet in output.1 {
-                    self.send_packet(&connection_id, packet, output.0, true).await?;
+                    self.send_packet(&connection_id, packet, output.0, true)
+                        .await?;
                 }
             }
             QuicServerCommand::SendRequestResponse {
@@ -1419,7 +1544,8 @@ impl QuicUdpServer {
                         return Ok(());
                     }
                     match connection
-                        .session.native()
+                        .session
+                        .native()
                         .send_request_response(stream_id, response, true)
                     {
                         Ok(packets) => (connection.peer, packets),
@@ -1430,7 +1556,8 @@ impl QuicUdpServer {
                     }
                 };
                 for packet in output.1 {
-                    self.send_packet(&connection_id, packet, output.0, true).await?;
+                    self.send_packet(&connection_id, packet, output.0, true)
+                        .await?;
                 }
             }
             QuicServerCommand::SendObjectDatagram {
@@ -1448,7 +1575,10 @@ impl QuicUdpServer {
                     // RFC 9002 §7: a live media datagram is dropped, never queued,
                     // when the congestion window is full. Old audio must not be
                     // delivered late, and the peer's ACKs reopen the window.
-                    if !media_datagram_fits_window(connection.session.native(), object.payload.len()) {
+                    if !media_datagram_fits_window(
+                        connection.session.native(),
+                        object.payload.len(),
+                    ) {
                         connection.congestion_dropped =
                             connection.congestion_dropped.saturating_add(1);
                         return Ok(());
@@ -1462,7 +1592,8 @@ impl QuicUdpServer {
                     }
                 };
                 for packet in output.1 {
-                    self.send_packet(&connection_id, packet, output.0, true).await?;
+                    self.send_packet(&connection_id, packet, output.0, true)
+                        .await?;
                 }
             }
         }
@@ -1473,43 +1604,76 @@ impl QuicUdpServer {
         use QuicServerCommand::*;
         let cid = match &command {
             RevokeDevice { device_id } => {
-                let ids: Vec<_> = self.connections.iter().filter_map(|(cid, conn)| {
-                    conn.authenticated_identity.is_some_and(|(_, id)| id == *device_id).then(|| cid.clone())
-                }).collect();
-                for id in ids { self.remove_connection(&id); }
+                let ids: Vec<_> = self
+                    .connections
+                    .iter()
+                    .filter(|(_, conn)| {
+                        conn.authenticated_identity
+                            .is_some_and(|(_, id)| id == *device_id)
+                    })
+                    .map(|(cid, _)| cid.clone())
+                    .collect();
+                for id in ids {
+                    self.remove_connection(&id);
+                }
                 return Ok(());
             }
             RevokeAll => {
                 let ids: Vec<_> = self.connections.keys().cloned().collect();
-                for id in ids { self.remove_connection(&id); }
+                for id in ids {
+                    self.remove_connection(&id);
+                }
                 return Ok(());
             }
-            Authenticate { connection_id, .. } | Close { connection_id }
-            | ConnectionIdentity { connection_id, .. } | SendControl { connection_id, .. }
-            | SendObjectDatagram { connection_id, .. } | SendRequestResponse { connection_id, .. } => {
-                if !is_webtransport_dispatch_id(connection_id) { return Ok(()); }
+            Authenticate { connection_id, .. }
+            | Close { connection_id }
+            | ConnectionIdentity { connection_id, .. }
+            | SendControl { connection_id, .. }
+            | SendObjectDatagram { connection_id, .. }
+            | SendRequestResponse { connection_id, .. } => {
+                if !is_webtransport_dispatch_id(connection_id) {
+                    return Ok(());
+                }
                 connection_id[1..].to_vec()
             }
         };
         let command = match command {
             ConnectionIdentity { response, .. } => {
-                let _ = response.send(self.connections.get(&cid).and_then(|conn| conn.authenticated_identity));
+                let _ = response.send(
+                    self.connections
+                        .get(&cid)
+                        .and_then(|conn| conn.authenticated_identity),
+                );
                 return Ok(());
             }
-            Close { .. } => { self.remove_connection(&cid); return Ok(()); }
+            Close { .. } => {
+                self.remove_connection(&cid);
+                return Ok(());
+            }
             command => command,
         };
-        let Some(conn) = self.connections.get_mut(&cid) else { return Ok(()); };
-        let WireSession::Browser { endpoint, h3 } = &mut conn.session else { return Ok(()); };
-        let identity = match &command { Authenticate { user_id, device_id, .. } => Some((*user_id, *device_id)), _ => None };
+        let Some(conn) = self.connections.get_mut(&cid) else {
+            return Ok(());
+        };
+        let WireSession::Browser { endpoint, h3 } = &mut conn.session else {
+            return Ok(());
+        };
+        let identity = match &command {
+            Authenticate {
+                user_id, device_id, ..
+            } => Some((*user_id, *device_id)),
+            _ => None,
+        };
         let lossy = matches!(&command, SendObjectDatagram { .. });
         // A media datagram is dropped, never queued without bound, when the congestion window is
         // full or the paced backlog is already at its cap. Inside those bounds it may wait for
         // its pacing slot: a video keyframe is dozens of fragments, and dropping every fragment
         // that arrives before its slot would make a complete keyframe nearly impossible.
-        if lossy && (!endpoint.congestion_can_send(1100)
-            || conn.deferred.len() >= MAX_DEFERRED_DATAGRAMS
-            || conn.deferred_bytes.saturating_add(1100) > MAX_DEFERRED_BYTES) {
+        if lossy
+            && (!endpoint.congestion_can_send(1100)
+                || conn.deferred.len() >= MAX_DEFERRED_DATAGRAMS
+                || conn.deferred_bytes.saturating_add(1100) > MAX_DEFERRED_BYTES)
+        {
             conn.congestion_dropped = conn.congestion_dropped.saturating_add(1);
             return Ok(());
         }
@@ -1517,24 +1681,39 @@ impl QuicUdpServer {
             let driver = h3.as_mut().ok_or(())?;
             let mut packets = Vec::new();
             for action in driver.command(command).map_err(|_| ())? {
-                let H3CallOutput::Send(frame) = action else { return Err(()); };
+                let H3CallOutput::Send(frame) = action else {
+                    return Err(());
+                };
                 let retire = match &frame {
-                    Frame::Stream { stream_id, fin: true, .. } if driver.request_complete(*stream_id) => Some(*stream_id),
+                    Frame::Stream {
+                        stream_id,
+                        fin: true,
+                        ..
+                    } if driver.request_complete(*stream_id) => Some(*stream_id),
                     _ => None,
                 };
                 packets.extend(encode_webtransport_frame(endpoint, frame)?);
-                if let Some(id) = retire { endpoint.retire_peer_bidi(id).map_err(|_| ())?; }
+                if let Some(id) = retire {
+                    endpoint.retire_peer_bidi(id).map_err(|_| ())?;
+                }
             }
             Ok::<_, ()>(packets)
         })();
-        let Ok(packets) = encoded else { self.remove_connection(&cid); return Ok(()); };
-        if let Some(identity) = identity { conn.authenticated_identity = Some(identity); }
+        let Ok(packets) = encoded else {
+            self.remove_connection(&cid);
+            return Ok(());
+        };
+        if let Some(identity) = identity {
+            conn.authenticated_identity = Some(identity);
+        }
         let peer = conn.peer;
         if self.total_retransmission_bytes() > MAX_TOTAL_RETRANSMISSION_BYTES {
             self.remove_connection(&cid);
             return Ok(());
         }
-        for packet in packets { self.send_packet(&cid, packet, peer, true).await?; }
+        for packet in packets {
+            self.send_packet(&cid, packet, peer, true).await?;
+        }
         Ok(())
     }
 
@@ -1545,18 +1724,28 @@ impl QuicUdpServer {
                 let mut idle =
                     QUIC_SERVER_IDLE_TIMEOUT.saturating_sub(connection.last_activity.elapsed());
                 if self.webtransport.is_some() && connection.authenticated_identity.is_none() {
-                    idle = idle.min(Duration::from_secs(15).saturating_sub(connection.admitted_at.elapsed()));
+                    idle = idle.min(
+                        Duration::from_secs(15).saturating_sub(connection.admitted_at.elapsed()),
+                    );
                 }
                 if connection.authenticated_identity.is_some() {
                     let quiet = connection.last_activity.max(connection.last_keepalive);
-                    idle = idle.min(KEEPALIVE_INTERVAL.saturating_sub(quiet.elapsed()).max(Duration::from_millis(1)));
+                    idle = idle.min(
+                        KEEPALIVE_INTERVAL
+                            .saturating_sub(quiet.elapsed())
+                            .max(Duration::from_millis(1)),
+                    );
                 }
                 let pacer_due = if connection.deferred.is_empty() {
                     idle
                 } else {
                     let now = pacer_now_micros(connection.pacer_epoch);
                     Duration::from_micros(
-                        connection.pacer.next_send_micros().saturating_sub(now).max(1),
+                        connection
+                            .pacer
+                            .next_send_micros()
+                            .saturating_sub(now)
+                            .max(1),
                     )
                     .min(idle)
                 };
@@ -1587,7 +1776,8 @@ impl QuicUdpServer {
             .iter()
             .filter(|(_, connection)| {
                 now.saturating_duration_since(connection.last_activity) >= QUIC_SERVER_IDLE_TIMEOUT
-                    || self.webtransport.is_some() && connection.authenticated_identity.is_none()
+                    || self.webtransport.is_some()
+                        && connection.authenticated_identity.is_none()
                         && connection.admitted_at.elapsed() >= Duration::from_secs(15)
             })
             .map(|(id, _)| id.clone())
@@ -1789,7 +1979,11 @@ impl QuicUdpServer {
         if let Some((user_id, device_id)) = connection.authenticated_identity {
             debug_assert!(self.pending_closed.len() < MAX_QUIC_SERVER_CONNECTIONS);
             self.pending_closed.push_back(QuicServerEvent {
-                connection_id: if self.webtransport.is_some() { webtransport_dispatch_id(connection_id) } else { connection_id.to_vec() },
+                connection_id: if self.webtransport.is_some() {
+                    webtransport_dispatch_id(connection_id)
+                } else {
+                    connection_id.to_vec()
+                },
                 peer: connection.peer,
                 transport_ready: false,
                 moqt_established: false,
@@ -1971,7 +2165,9 @@ mod tests {
             // Spread the openings over one window per rate allowance, exactly like
             // a slow-drip client would.
             let at = start
-                + Duration::from_secs(5 + (index / INITIALS_PER_SOURCE_IP_PER_SECOND as usize) as u64);
+                + Duration::from_secs(
+                    5 + (index / INITIALS_PER_SOURCE_IP_PER_SECOND as usize) as u64,
+                );
             assert!(open.allow_initial(at));
             open.note_opened();
         }
@@ -2003,8 +2199,14 @@ mod tests {
             Some(odcid.to_vec())
         );
         // Replayed from another address, or with another CID: refused.
-        assert_eq!(verify_retry_token(&secret, other_peer, &token, &assigned, 2_000), None);
-        assert_eq!(verify_retry_token(&secret, peer, &token, &[0x23u8; 8], 2_000), None);
+        assert_eq!(
+            verify_retry_token(&secret, other_peer, &token, &assigned, 2_000),
+            None
+        );
+        assert_eq!(
+            verify_retry_token(&secret, peer, &token, &[0x23u8; 8], 2_000),
+            None
+        );
         // Expired: refused.
         assert_eq!(
             verify_retry_token(
@@ -2019,9 +2221,18 @@ mod tests {
         // Tampered or truncated: refused.
         let mut tampered = token.clone();
         tampered[9] ^= 0x01;
-        assert_eq!(verify_retry_token(&secret, peer, &tampered, &assigned, 2_000), None);
-        assert_eq!(verify_retry_token(&secret, peer, &token[..token.len() - 1], &assigned, 2_000), None);
-        assert_eq!(verify_retry_token(&secret, peer, &[], &assigned, 2_000), None);
+        assert_eq!(
+            verify_retry_token(&secret, peer, &tampered, &assigned, 2_000),
+            None
+        );
+        assert_eq!(
+            verify_retry_token(&secret, peer, &token[..token.len() - 1], &assigned, 2_000),
+            None
+        );
+        assert_eq!(
+            verify_retry_token(&secret, peer, &[], &assigned, 2_000),
+            None
+        );
     }
 
     #[tokio::test]
@@ -2163,7 +2374,10 @@ mod tests {
                 break;
             }
         }
-        assert!(client.is_transport_ready(), "handshake completes over peer A");
+        assert!(
+            client.is_transport_ready(),
+            "handshake completes over peer A"
+        );
         assert_eq!(server.path_migrations(), 0);
 
         // A datagram from a new address while the handshake was still unconfirmed
@@ -2174,7 +2388,11 @@ mod tests {
             // sender guards until the path is validated; only the challenge goes out.
             let _ = server.receive_datagram(peer_b, packet, &events_tx);
         }
-        assert_eq!(server.path_migrations(), 0, "no migration before validation");
+        assert_eq!(
+            server.path_migrations(),
+            0,
+            "no migration before validation"
+        );
         let challenge = server
             .pending_raw
             .iter()
@@ -2219,19 +2437,29 @@ mod tests {
             let _ = server.receive_datagram(peer_a, packet, &events_tx);
         }
         let connection = server.connections.values().next().expect("one connection");
-        assert_eq!(connection.peer, peer_b, "migration is not undone without proof");
+        assert_eq!(
+            connection.peer, peer_b,
+            "migration is not undone without proof"
+        );
     }
 
     #[tokio::test]
     async fn close_notices_wait_for_dispatcher_capacity_and_keep_order() {
         let (_, config) = configs();
-        let mut server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), config).await.unwrap();
+        let mut server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), config)
+            .await
+            .unwrap();
         let notice = |id: u8| QuicServerEvent {
-            connection_id: vec![id], peer: "127.0.0.1:12345".parse().unwrap(),
-            transport_ready: false, moqt_established: false, ticket_only: false,
+            connection_id: vec![id],
+            peer: "127.0.0.1:12345".parse().unwrap(),
+            transport_ready: false,
+            moqt_established: false,
+            ticket_only: false,
             authenticated_user_id: Some(uuid::Uuid::from_u128(1)),
             authenticated_device_id: Some(uuid::Uuid::from_u128(2)),
-            moqt_events: vec![], object_datagrams: vec![], application_frames: vec![],
+            moqt_events: vec![],
+            object_datagrams: vec![],
+            application_frames: vec![],
             connection_closed: true,
         };
         server.pending_closed.push_back(notice(1));
@@ -2244,7 +2472,10 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(events_rx.recv().await.unwrap().connection_id, vec![0]);
         for expected in [1, 2] {
-            let event = time::timeout(Duration::from_secs(1), events_rx.recv()).await.unwrap().unwrap();
+            let event = time::timeout(Duration::from_secs(1), events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
             assert!(event.connection_closed);
             assert_eq!(event.connection_id, vec![expected]);
         }
@@ -2253,15 +2484,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listener_stops_on_lost_command_path_and_drains_queued_close_notice() {
+        let (_, config) = configs();
+        let mut server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), config)
+            .await
+            .unwrap();
+        let notice = QuicServerEvent {
+            connection_id: vec![42],
+            peer: "127.0.0.1:12345".parse().unwrap(),
+            transport_ready: false,
+            moqt_established: false,
+            ticket_only: true,
+            authenticated_user_id: Some(uuid::Uuid::from_u128(1)),
+            authenticated_device_id: Some(uuid::Uuid::from_u128(2)),
+            moqt_events: vec![],
+            object_datagrams: vec![],
+            application_frames: vec![],
+            connection_closed: true,
+        };
+        server.pending_closed.push_back(notice);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (events_tx, mut events_rx) = mpsc::channel(1);
+        let (commands_tx, commands_rx) = mpsc::channel(1);
+        drop(commands_tx);
+        let task = tokio::spawn(server.run(shutdown_rx, events_tx, commands_rx));
+        let event = time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.connection_id, vec![42]);
+        assert!(event.connection_closed);
+        time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_path_loss_reports_authenticated_connection_closed() {
+        let (client_config, server_config) = configs();
+        let mut server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), server_config)
+            .await
+            .unwrap();
+        let (events_tx, mut events_rx) = mpsc::channel(32);
+        let peer: SocketAddr = "127.0.0.1:42000".parse().unwrap();
+        let endpoint = QuicHandshakeEndpoint::client(
+            client_config,
+            ServerName::try_from("localhost".to_owned()).unwrap(),
+            vec![0x33; 8],
+            vec![0x11; 8],
+        )
+        .unwrap();
+        let mut client = QuicMoqSession::new(endpoint, moqt::EndpointRole::Client).unwrap();
+        let mut outgoing = client.start().unwrap();
+        for _ in 0..32 {
+            let mut incoming = Vec::new();
+            for packet in outgoing.drain(..) {
+                incoming.extend(
+                    server
+                        .receive_datagram(peer, &packet, &events_tx)
+                        .into_iter()
+                        .map(|(_, p)| p),
+                );
+                while let Some((_, packet)) = server.pending_raw.pop() {
+                    incoming.push(packet);
+                }
+            }
+            for packet in incoming {
+                outgoing.extend(client.receive_datagram(&packet).unwrap().outbound);
+            }
+            if client.is_transport_ready() {
+                break;
+            }
+        }
+        assert!(client.is_transport_ready());
+        let user = uuid::Uuid::from_u128(7);
+        let device = uuid::Uuid::from_u128(8);
+        let (id, connection) = server.connections.iter_mut().next().unwrap();
+        let id = id.clone();
+        // Trusted dispatcher state is injected here; no login or ticket validation is tested.
+        connection.authenticated_identity = Some((user, device));
+        while events_rx.try_recv().is_ok() {}
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (commands_tx, commands_rx) = mpsc::channel(1);
+        drop(commands_tx);
+        let task = tokio::spawn(server.run(shutdown_rx, events_tx, commands_rx));
+        let event = time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.connection_id, id);
+        assert_eq!(event.authenticated_user_id, Some(user));
+        assert_eq!(event.authenticated_device_id, Some(device));
+        assert!(event.connection_closed);
+        assert!(!event.transport_ready);
+        task.await.unwrap().unwrap();
+        assert!(events_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn listener_shutdown_does_not_hang_on_full_dispatcher_channel() {
+        let (_, config) = configs();
+        let mut server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), config)
+            .await
+            .unwrap();
+        let notice = || QuicServerEvent {
+            connection_id: vec![42],
+            peer: "127.0.0.1:12345".parse().unwrap(),
+            transport_ready: false,
+            moqt_established: false,
+            ticket_only: true,
+            authenticated_user_id: Some(uuid::Uuid::from_u128(1)),
+            authenticated_device_id: Some(uuid::Uuid::from_u128(2)),
+            moqt_events: vec![],
+            object_datagrams: vec![],
+            application_frames: vec![],
+            connection_closed: true,
+        };
+        server.pending_closed.push_back(notice());
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        events_tx.send(notice()).await.unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (commands_tx, commands_rx) = mpsc::channel(1);
+        drop(commands_tx);
+        let task = tokio::spawn(server.run(shutdown_rx, events_tx, commands_rx));
+        time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn listener_stops_if_dispatcher_is_gone_even_without_pending_notices() {
         let (_, config) = configs();
-        let server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), config).await.unwrap();
+        let server = QuicUdpServer::bind("127.0.0.1:0".parse().unwrap(), config)
+            .await
+            .unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let (events_tx, events_rx) = mpsc::channel(1);
         let (_commands_tx, commands_rx) = mpsc::channel(1);
         drop(events_rx);
         let task = tokio::spawn(server.run(shutdown_rx, events_tx, commands_rx));
-        time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+        time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@
 //   * frames are closed on every path, including the ones nobody took.
 
 const test = require('node:test');
+const fixture = require('./video-fixture.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -87,34 +88,11 @@ function makeCodecs(state) {
 /// objects per frame, so reassembly is genuinely exercised.
 const sealer = () => ({
   encryptEncodedFrame: clear => Uint8Array.from(clear, byte => byte ^ 0x5a),
-  frameEncodedObjects: async (encrypted, objectId) => {
-    const half = Math.ceil(encrypted.length / 2);
-    return [
-      { objectId, payload: encrypted.slice(0, half) },
-      { objectId: objectId + 1, payload: encrypted.slice(half) },
-    ];
-  },
+  frameEncodedObjects: async (encrypted, objectId) => fixture.split(encrypted, objectId),
 });
 const opener = () => ({ decryptEncodedFrame: bytes => Uint8Array.from(bytes, byte => byte ^ 0x5a) });
 
-const reassembler = () => {
-  const pending = new Map();
-  return {
-    push({ objectId, payload }) {
-      const first = Math.floor((objectId - 1) / 2);
-      const parts = pending.get(first) || [];
-      parts.push(Uint8Array.from(payload));
-      pending.set(first, parts);
-      if (parts.length < 2) return null;
-      pending.delete(first);
-      const merged = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-      let offset = 0;
-      for (const part of parts) { merged.set(part, offset); offset += part.length; }
-      return merged;
-    },
-    close() { pending.clear(); },
-  };
-};
+const reassembler = fixture.reassembler;
 
 /** A frame that records how many times it was cloned and closed — the leak check. */
 function makeFrame() {
@@ -182,16 +160,7 @@ const b64 = bytes => Buffer.from(bytes).toString('base64').replace(/\+/g, '-').r
  * the call identity and media kind in the header — the publisher's alias never arrives.
  */
 function relayedRoomObject(fragment, { sender, mediaKind = 2, callId = CALL_ID, epoch = 5 } = {}) {
-  const hex = value => value.replace(/-/g, '').match(/../g).map(pair => parseInt(pair, 16));
-  const header = new Uint8Array(46);
-  header.set([0x53, 0x52, 0x4d, 0x4f, 1, mediaKind], 0);
-  header.set(hex(callId), 6);
-  new DataView(header.buffer).setBigUint64(22, BigInt(epoch), false);
-  header.set(hex(ROOM_SENDERS[sender] || sender), 30);
-  const object = new Uint8Array(header.length + fragment.length);
-  object.set(header, 0);
-  object.set(fragment, header.length);
-  return object;
+  return fixture.object(fragment, { callId, sender: ROOM_SENDERS[sender] || sender, epoch, mediaKind });
 }
 
 /**

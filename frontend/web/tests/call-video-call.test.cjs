@@ -9,6 +9,7 @@
 // frame may exist — framing, keyframe gate, ordering, demand vocabulary — is the real modules
 // and the real shared core.
 const test = require('node:test');
+const fixture = require('./video-fixture.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -35,16 +36,7 @@ const b64 = bytes => Buffer.from(bytes).toString('base64').replace(/\+/g, '-').r
  * that attributed objects by alias would drop every one of these.
  */
 function relayedVideoObject(fragment, { callId = CALL_ID, epoch = 3, sender = 'a', mediaKind = 2, alias = 41 } = {}) {
-  const hex = value => value.replace(/-/g, '').match(/../g).map(pair => parseInt(pair, 16));
-  const header = new Uint8Array(46);
-  header.set([0x53, 0x52, 0x4d, 0x4f, 1, mediaKind], 0);
-  header.set(hex(callId), 6);
-  new DataView(header.buffer).setBigUint64(22, BigInt(epoch), false);
-  header.set(hex(SENDERS[sender]), 30);
-  const object = new Uint8Array(header.length + fragment.length);
-  object.set(header, 0);
-  object.set(fragment, header.length);
-  return { object, alias };
+  return { object: fixture.object(fragment, { callId, sender: SENDERS[sender], epoch, mediaKind }), alias };
 }
 
 function loadCore() {
@@ -117,36 +109,11 @@ function makeCodecs(state) {
 /** Reversible stand-in for the sealed media handle, plus the session-side framing call. */
 const sealer = () => ({
   encryptEncodedFrame: clear => Uint8Array.from(clear, byte => byte ^ 0x5a),
-  frameEncodedObjects: async (encrypted, objectId) => {
-    const half = Math.ceil(encrypted.length / 2);
-    return [
-      { objectId, payload: encrypted.slice(0, half) },
-      { objectId: objectId + 1, payload: encrypted.slice(half) },
-    ];
-  },
+  frameEncodedObjects: async (encrypted, objectId) => fixture.split(encrypted, objectId),
 });
 const opener = () => ({ decryptEncodedFrame: bytes => Uint8Array.from(bytes, byte => byte ^ 0x5a) });
 
-const reassembler = () => {
-  const pending = new Map();
-  return {
-    push({ objectId, payload }) {
-      // The channel numbers objects from 1 and emits two per frame, so (1,2), (3,4), … are
-      // the frames. Grouping must follow the sender's numbering, not an even/odd guess.
-      const first = Math.floor((objectId - 1) / 2);
-      const parts = pending.get(first) || [];
-      parts.push(Uint8Array.from(payload));
-      pending.set(first, parts);
-      if (parts.length < 2) return null;
-      pending.delete(first);
-      const merged = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-      let offset = 0;
-      for (const part of parts) { merged.set(part, offset); offset += part.length; }
-      return merged;
-    },
-    close() { pending.clear(); },
-  };
-};
+const reassembler = fixture.reassembler;
 
 /** A pair of endpoints joined by a transport that really moves the packets. */
 async function makePair({ membershipEpoch = 3, localFrames = null } = {}) {
@@ -356,4 +323,67 @@ test('the call module states honestly that video is still unavailable', async ()
   assert.equal(status.capabilities.video_capture, 'webcam_mediastreamtrackprocessor_source_only_unverified');
   assert.equal(status.capabilities.video_render, 'canvas_2d_source_only_unverified');
   assert.equal(win.SereinVideoCall.VIDEO_MEDIA_KIND, 2);
+});
+
+function makeFailureHarness({ failPeer = 0, failCapture = false, failPrepare = false } = {}) {
+  const state = { renderers: [], channels: [], sessions: [], captureStops: 0, captureStarts: 0 };
+  const win = loadPage(['call-video-call.js']);
+  win.SereinVideoMediaChannel = { async createVideoMediaChannel() {
+    const channel = { closed: false, prepare: async () => { if (failPrepare) throw new Error('authorization failed'); },
+      setSending() {}, publish: async () => true, handleTrackEvent() {}, stats: () => ({}), close() { this.closed = true; } };
+    state.channels.push(channel); return channel;
+  } };
+  win.SereinVideoSession = { async createVideoSession() {
+    if (failPeer && state.channels.length === failPeer) throw new Error('peer session failed');
+    const session = { closed: false, stats: () => ({ encodeQueueSize: 0 }), close() { this.closed = true; } };
+    state.sessions.push(session); return session;
+  } };
+  const rendererFactory = { probe: () => ({ supported: true }), createVideoRenderer() {
+    const renderer = { closed: false, close() { this.closed = true; }, stats: () => ({}) };
+    state.renderers.push(renderer); return renderer;
+  } };
+  const captureFactory = { probe: () => ({ supported: true }), async createVideoCapture() {
+    if (failCapture) throw new Error('capture factory failed');
+    return { async start() { state.captureStarts++; }, stop() { state.captureStops++; }, stats: () => ({}) };
+  } };
+  const transport = { async sendMediaPacket() {} };
+  const opts = {
+    core: { frameVideoPayload() {} }, handshake: { mediaReady: true, mediaSession: () => ({}) },
+    membershipEpoch: 1, callId: CALL_ID, localDeviceId: DEVICE_A, sendControl: async () => {},
+    VideoEncoderCtor: function() {}, VideoDecoderCtor: function() {}, captureFactory, rendererFactory,
+    peers: [{ id: DEVICE_B, transport, reassembler: { push() {} } },
+      { id: '123e4567-e89b-42d3-a456-4266141740b3', transport, reassembler: { push() {} } }],
+  };
+  return { win, opts, state };
+}
+
+test('video room construction rolls back all prior peer resources when a later peer fails', async () => {
+  const { win, opts, state } = makeFailureHarness({ failPeer: 2 });
+  await assert.rejects(win.SereinVideoCall.startGroupVideoCall(opts), /peer session failed/);
+  assert.equal(state.renderers.length, 2); assert.ok(state.renderers.every(x => x.closed));
+  assert.equal(state.channels.length, 2); assert.ok(state.channels.every(x => x.closed));
+  assert.equal(state.sessions.length, 1); assert.equal(state.sessions[0].closed, true);
+});
+
+test('video room construction rolls back all peer resources when capture factory fails', async () => {
+  const { win, opts, state } = makeFailureHarness({ failCapture: true });
+  await assert.rejects(win.SereinVideoCall.startGroupVideoCall(opts), /capture factory failed/);
+  assert.ok(state.renderers.every(x => x.closed)); assert.ok(state.channels.every(x => x.closed));
+  assert.ok(state.sessions.every(x => x.closed));
+});
+
+test('failed room authorization tears down all resources without opening the camera', async () => {
+  const { win, opts, state } = makeFailureHarness({ failPrepare: true });
+  const room = await win.SereinVideoCall.startGroupVideoCall(opts);
+  await assert.rejects(room.start(), /authorization failed/);
+  assert.equal(state.captureStarts, 0); assert.equal(state.captureStops, 1);
+  assert.ok(state.renderers.every(x => x.closed)); assert.ok(state.channels.every(x => x.closed));
+  assert.ok(state.sessions.every(x => x.closed)); assert.equal(room.stats().closed, true);
+});
+
+test('single video setup rolls back its renderer when link creation fails', async () => {
+  const { win, opts, state } = makeFailureHarness({ failPeer: 1 });
+  await assert.rejects(win.SereinVideoCall.startVideoCall({ ...opts, ...opts.peers[0], initiator: true,
+    peerDeviceId: DEVICE_B }), /peer session failed/);
+  assert.equal(state.renderers[0].closed, true); assert.equal(state.channels[0].closed, true);
 });

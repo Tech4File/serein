@@ -622,10 +622,7 @@ mod tests {
             // Local media alone is not enough: the peer's readiness proof is required.
             assert_eq!(serein_core_call_lifecycle_media_ready(handle, 10), -4);
             assert_eq!(serein_core_call_lifecycle_mutual_media_ready(handle), 0);
-            assert_eq!(
-                serein_core_call_lifecycle_mutual_media_confirmed(handle),
-                1
-            );
+            assert_eq!(serein_core_call_lifecycle_mutual_media_confirmed(handle), 1);
             assert_eq!(serein_core_call_lifecycle_mutual_media_ready(handle), 1);
             assert_eq!(serein_core_call_lifecycle_media_ready(handle, 10), 1);
             assert_eq!(
@@ -762,7 +759,10 @@ mod tests {
         call.confirm_layer1().unwrap();
         call.confirm_layer2().unwrap();
         // A reconnect clears the media proof: the new session must earn its own.
-        assert_eq!(call.media_ready(recovered), Err(CallLifecycleError::NotReady));
+        assert_eq!(
+            call.media_ready(recovered),
+            Err(CallLifecycleError::NotReady)
+        );
         assert!(!call.mutual_media_readiness());
         call.confirm_mutual_media_readiness().unwrap();
         assert!(call.mutual_media_readiness());
@@ -829,7 +829,10 @@ mod tests {
         // The paused timer resumes from the pre-reconnect elapsed value.
         assert_eq!(call.connected_elapsed_ms(60), Some(20 + 10));
         // Resuming twice is an invalid transition, not a silent success.
-        assert_eq!(call.resume_connected(60), Err(CallLifecycleError::InvalidTransition));
+        assert_eq!(
+            call.resume_connected(60),
+            Err(CallLifecycleError::InvalidTransition)
+        );
     }
 
     #[test]
@@ -864,8 +867,14 @@ mod tests {
     #[test]
     fn resume_connected_is_refused_outside_reconnecting() {
         let mut call = connected_call();
-        assert_eq!(call.resume_connected(50), Err(CallLifecycleError::InvalidTransition));
+        assert_eq!(
+            call.resume_connected(50),
+            Err(CallLifecycleError::InvalidTransition)
+        );
         call.end(CallEndReason::LocalEnd, 60);
-        assert_eq!(call.resume_connected(70), Err(CallLifecycleError::InvalidTransition));
+        assert_eq!(
+            call.resume_connected(70),
+            Err(CallLifecycleError::InvalidTransition)
+        );
     }
 }

@@ -33,12 +33,31 @@ class CallDiagnosticTests(unittest.TestCase):
         finally:
             server.shutdown(); server.server_close(); t.join()
 
+    def test_configured_webtransport_is_named_but_never_implies_a_working_call(self):
+        class Configured(Handler):
+            def do_GET(self):
+                body = json.dumps({"status": "ready", "call_relay": {"enabled": True,
+                    "listen_addr": "0.0.0.0:9443", "webtransport": "listener_started_draft02_profile_browser_interop_unverified"}}).encode()
+                self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        server = http.server.HTTPServer(('127.0.0.1', 0), Configured)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            result = subprocess.run(['bash', 'scripts/codespaces-call-check.sh', str(server.server_port)],
+                cwd=ROOT, env={**os.environ, 'SEREIN_QUIC_PUBLIC_ENDPOINT':'relay.example:1234'},
+                text=True, capture_output=True, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('reports a WebTransport listener', result.stdout)
+            self.assertIn('browser interoperability and encrypted call readiness are unverified', result.stdout)
+            self.assertNotIn('browser audio and video cannot start', result.stdout)
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+
     def test_udp_check_and_invalid_ports_are_honest(self):
         env = {**os.environ, 'SEREIN_QUIC_LISTEN_ADDR':'0.0.0.0:9443', 'SEREIN_QUIC_PUBLIC_ENDPOINT':'relay.example:1234'}
         result = subprocess.run(['bash', 'scripts/udp-tunnel.sh', '--check'], cwd=ROOT, env=env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0)
         self.assertIn('not a reachability test', result.stdout)
-        self.assertIn('does not implement WebTransport', result.stdout)
+        self.assertIn('does not configure or prove browser WebTransport interoperability', result.stdout)
         result = subprocess.run(['bash', 'scripts/udp-tunnel.sh', '--port', '70000', '--check'], cwd=ROOT, env=env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn('Invalid UDP port', result.stderr)
@@ -50,7 +69,7 @@ class CallDiagnosticTests(unittest.TestCase):
             result = subprocess.run(['bash', 'scripts/udp-tunnel.sh', '--provider', 'playit'], cwd=ROOT, env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0)
             self.assertIn('Environment variables are not shared', result.stdout)
-            self.assertIn('will not make Web calls work', result.stdout)
+            self.assertIn('does not prove Web calls work', result.stdout)
             self.assertNotIn('companion', result.stdout)
 
 if __name__ == '__main__': unittest.main()

@@ -29,7 +29,11 @@ pub enum FlowControlError {
     /// A `MAX_DATA` frame tried to lower the send limit, which §4.1 forbids.
     PeerLimitRegressed { current: u64, offered: u64 },
     /// Sending these bytes would exceed the peer's advertised limit.
-    SendBudgetExhausted { limit: u64, sent: u64, requested: u64 },
+    SendBudgetExhausted {
+        limit: u64,
+        sent: u64,
+        requested: u64,
+    },
 }
 
 impl core::fmt::Display for FlowControlError {
@@ -39,10 +43,9 @@ impl core::fmt::Display for FlowControlError {
                 f,
                 "peer exceeded our initial_max_data ({received} > {limit})"
             ),
-            Self::PeerLimitRegressed { current, offered } => write!(
-                f,
-                "peer lowered its MAX_DATA limit ({offered} < {current})"
-            ),
+            Self::PeerLimitRegressed { current, offered } => {
+                write!(f, "peer lowered its MAX_DATA limit ({offered} < {current})")
+            }
             Self::SendBudgetExhausted {
                 limit,
                 sent,
@@ -152,9 +155,7 @@ impl FlowControl {
     /// what keeps this honest: credit only ever grows by a bounded window at a time, so a
     /// peer cannot be handed an unbounded budget in one frame.
     pub fn grow_local_window(&mut self) -> u64 {
-        let next = self
-            .local_limit
-            .saturating_add(self.local_window_size);
+        let next = self.local_limit.saturating_add(self.local_window_size);
         self.local_limit = next.min(MAX_LOCAL_WINDOW);
         self.local_limit
     }

@@ -54,7 +54,7 @@ final class SereinAlertDialog extends Dialog {
         if (spec.title != null && spec.title.length() > 0) {
             TextView title = SereinUi.text(context, spec.title.toString(), 18, SereinUi.text(context), true);
             title.setContentDescription(spec.title.toString());
-            if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
+            title.setAccessibilityHeading(true);
             title.setPadding(0, SereinUi.dp(context, 16), 0, SereinUi.dp(context, 4));
             shell.addView(title);
         }

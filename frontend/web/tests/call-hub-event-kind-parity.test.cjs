@@ -92,7 +92,7 @@ test('every client can actually send every call-control kind', () => {
   // transport-level kind guard, and both of these once stopped at 9 — so add_member (10),
   // media readiness (11) and video keyframe requests (12) could never be sent from
   // Android or iOS at all. The bound must track the shared core's kind space.
-  assert.match(androidBridge, /kind < 4 \|\| kind > 12/);
+  assert.match(androidBridge, /kind == 3 \|\| \(kind >= 4 && kind <= 12\)/);
   assert.doesNotMatch(androidBridge, /kind < 4 \|\| kind > 11/);
   assert.match(iosBridge, /\(4\.\.\.12\)\.contains\(kind\)/);
   assert.doesNotMatch(iosBridge, /\(4\.\.\.11\)\.contains\(kind\)/);
@@ -119,11 +119,11 @@ test('account exclusivity events are acted on by every client', () => {
   // that claimed a call was being set up, on every platform.
   assert.match(webApp, /event\.kind\s*===\s*'call_refused'[\s\S]{0,900}finishActiveCall\('CALL NOT PLACED'/);
   assert.match(webApp, /event\.kind\s*===\s*'invite_withdrawn'[\s\S]{0,900}stopIncomingRingtone\('invite_withdrawn'\)/);
-  assert.match(iosCoordinator, /case "call_refused":[\s\S]{0,400}finishUnexpected/);
+  assert.match(iosCoordinator, /case "call_refused":[\s\S]{0,800}finishUnexpected/);
   assert.match(iosCoordinator, /case "invite_withdrawn":[\s\S]{0,400}finishUnexpected/);
   assert.match(androidActivity, /"invite_withdrawn"\.equals\(kind\)/);
   assert.match(androidActivity, /"call_refused"\.equals\(kind\)/);
-  assert.match(androidActivity, /case "invite_withdrawn": finishAndroidCallControl/);
+  assert.match(androidActivity, /case "invite_withdrawn":\s*if\(callController!=null\)callController\.stopActiveCallLocally\(\);\s*finishAndroidCallControl/);
 });
 
 test('every shipped frontend script parses', () => {

@@ -225,7 +225,10 @@ impl MediaReadiness {
 
     /// Build the proof to send once the local encoder and decoder are live and at
     /// least one inbound frame of the declared profile has decoded.
-    pub fn proof_body(&mut self, decoded_frames: u32) -> Result<CallSetupBody, MediaReadinessError> {
+    pub fn proof_body(
+        &mut self,
+        decoded_frames: u32,
+    ) -> Result<CallSetupBody, MediaReadinessError> {
         if !self.can_send_proof() {
             return Err(if self.failed {
                 MediaReadinessError::Failed
@@ -243,7 +246,8 @@ impl MediaReadiness {
             peer_nonce: peer.nonce,
             nonce: self.nonce,
         };
-        body.encode().map_err(|_| MediaReadinessError::InvalidInput)?;
+        body.encode()
+            .map_err(|_| MediaReadinessError::InvalidInput)?;
         self.proof_sent = true;
         Ok(body)
     }
@@ -497,7 +501,10 @@ mod tests {
 
         // Local media is only ready once the encoder runs and the decoder exists.
         a.note_local_ready(true, false);
-        assert!(!a.can_send_proof(), "an encoder alone cannot claim readiness");
+        assert!(
+            !a.can_send_proof(),
+            "an encoder alone cannot claim readiness"
+        );
         a.note_local_ready(true, true);
         b.note_local_ready(true, true);
 
@@ -527,9 +534,16 @@ mod tests {
         let b_proof = b.proof_body(2).unwrap();
 
         // A proof before the declaration it refers to is refused and fails the attempt.
-        let mut early = MediaReadiness::new(CALL_AUDIO_PROFILE_OPUS as u8, 48_000, 960, nonce(9)).unwrap();
-        assert_eq!(early.on_body(&b_proof), Err(MediaReadinessError::OutOfOrder));
-        assert!(early.failed(), "an ordering violation is fatal for the attempt");
+        let mut early =
+            MediaReadiness::new(CALL_AUDIO_PROFILE_OPUS as u8, 48_000, 960, nonce(9)).unwrap();
+        assert_eq!(
+            early.on_body(&b_proof),
+            Err(MediaReadinessError::OutOfOrder)
+        );
+        assert!(
+            early.failed(),
+            "an ordering violation is fatal for the attempt"
+        );
         assert_eq!(
             early.on_body(&b.declare_body().unwrap()),
             Err(MediaReadinessError::Failed)
@@ -537,7 +551,10 @@ mod tests {
         assert!(!early.mutual());
 
         a.on_body(&b_proof).unwrap();
-        assert_eq!(a.on_body(&b_proof), Err(MediaReadinessError::DuplicateMessage));
+        assert_eq!(
+            a.on_body(&b_proof),
+            Err(MediaReadinessError::DuplicateMessage)
+        );
         assert_eq!(
             a.on_body(&b.declare_body().unwrap()),
             Err(MediaReadinessError::DuplicateMessage)
@@ -563,7 +580,10 @@ mod tests {
             peer_nonce: nonce(7),
             nonce: nonce(2),
         };
-        assert_eq!(a.on_body(&forged), Err(MediaReadinessError::PeerNonceMismatch));
+        assert_eq!(
+            a.on_body(&forged),
+            Err(MediaReadinessError::PeerNonceMismatch)
+        );
         // Proof whose own nonce is not the one this peer declared.
         let swapped = CallSetupBody::MediaReadinessProof {
             profile: CALL_AUDIO_PROFILE_OPUS as u8,
@@ -571,14 +591,18 @@ mod tests {
             peer_nonce: nonce(1),
             nonce: nonce(8),
         };
-        assert_eq!(a.on_body(&swapped), Err(MediaReadinessError::PeerNonceMismatch));
+        assert_eq!(
+            a.on_body(&swapped),
+            Err(MediaReadinessError::PeerNonceMismatch)
+        );
         // A well-formed proof still works afterwards: those failures are not fatal.
         assert!(a.on_body(&b.proof_body(3).unwrap()).is_ok());
     }
 
     #[test]
     fn a_profile_disagreement_fails_the_call_closed() {
-        let mut a = MediaReadiness::new(CALL_AUDIO_PROFILE_OPUS as u8, 48_000, 960, nonce(1)).unwrap();
+        let mut a =
+            MediaReadiness::new(CALL_AUDIO_PROFILE_OPUS as u8, 48_000, 960, nonce(1)).unwrap();
         let b = MediaReadiness::new(CALL_AUDIO_PROFILE_PCM16 as u8, 16_000, 640, nonce(2)).unwrap();
         assert_eq!(
             a.on_body(&b.declare_body().unwrap()),
@@ -619,16 +643,23 @@ mod tests {
             MediaReadiness::canonical_media(CALL_AUDIO_PROFILE_PCM16 as u8),
             Some((16_000, 640))
         );
-        assert_eq!(profile_name(CALL_AUDIO_PROFILE_OPUS as u8), Some("opus_48k"));
+        assert_eq!(
+            profile_name(CALL_AUDIO_PROFILE_OPUS as u8),
+            Some("opus_48k")
+        );
         assert_eq!(profile_name(7), None);
 
         // A readiness object refuses a body of another kind outright.
-        let mut readiness = MediaReadiness::new(CALL_AUDIO_PROFILE_OPUS as u8, 48_000, 960, nonce(1)).unwrap();
+        let mut readiness =
+            MediaReadiness::new(CALL_AUDIO_PROFILE_OPUS as u8, 48_000, 960, nonce(1)).unwrap();
         let key_share = CallSetupBody::PublicShares {
             layer1: [3; 32],
             layer2: [4; 32],
         };
-        assert_eq!(readiness.on_body(&key_share), Err(MediaReadinessError::InvalidInput));
+        assert_eq!(
+            readiness.on_body(&key_share),
+            Err(MediaReadinessError::InvalidInput)
+        );
         // A zero-frame claim is not a proof.
         readiness.note_local_ready(true, true);
         let (mut c, d) = pair();
@@ -650,43 +681,103 @@ mod tests {
             assert!(!a.is_null() && !b.is_null());
 
             let mut body = vec![0_u8; 256];
-            let a_declare = serein_core_media_readiness_declare_body(a, body.as_mut_ptr(), body.len());
+            let a_declare =
+                serein_core_media_readiness_declare_body(a, body.as_mut_ptr(), body.len());
             assert!(a_declare > 0);
             let a_declare = body[..a_declare as usize].to_vec();
-            let b_declare = serein_core_media_readiness_declare_body(b, body.as_mut_ptr(), body.len());
+            let b_declare =
+                serein_core_media_readiness_declare_body(b, body.as_mut_ptr(), body.len());
             assert!(b_declare > 0);
             let b_declare = body[..b_declare as usize].to_vec();
 
             // Bodies arrive as (phase, payload) pairs, exactly as the setup-body FFI
             // decoder returns them.
-            assert_eq!(serein_core_media_readiness_accept(a, a_declare[1], b_declare[2..].as_ptr(), b_declare.len() - 2), 1);
-            assert_eq!(serein_core_media_readiness_accept(b, b_declare[1], a_declare[2..].as_ptr(), a_declare.len() - 2), 1);
+            assert_eq!(
+                serein_core_media_readiness_accept(
+                    a,
+                    a_declare[1],
+                    b_declare[2..].as_ptr(),
+                    b_declare.len() - 2
+                ),
+                1
+            );
+            assert_eq!(
+                serein_core_media_readiness_accept(
+                    b,
+                    b_declare[1],
+                    a_declare[2..].as_ptr(),
+                    a_declare.len() - 2
+                ),
+                1
+            );
             // Encoding a proof before local media is live is refused.
             let mut proof = vec![0_u8; 256];
-            assert_eq!(serein_core_media_readiness_proof_body(a, 2, proof.as_mut_ptr(), proof.len()), -6);
+            assert_eq!(
+                serein_core_media_readiness_proof_body(a, 2, proof.as_mut_ptr(), proof.len()),
+                -6
+            );
             assert_eq!(serein_core_media_readiness_local_ready(a, 1, 0), 1);
-            assert_eq!(serein_core_media_readiness_proof_body(a, 2, proof.as_mut_ptr(), proof.len()), -6);
+            assert_eq!(
+                serein_core_media_readiness_proof_body(a, 2, proof.as_mut_ptr(), proof.len()),
+                -6
+            );
             assert_eq!(serein_core_media_readiness_local_ready(a, 1, 1), 1);
             assert_eq!(serein_core_media_readiness_local_ready(b, 1, 1), 1);
-            assert_eq!(serein_core_media_readiness_status(a), STATUS_LOCAL_READY as i32);
+            assert_eq!(
+                serein_core_media_readiness_status(a),
+                STATUS_LOCAL_READY as i32
+            );
 
-            let a_proof = serein_core_media_readiness_proof_body(a, 2, proof.as_mut_ptr(), proof.len());
+            let a_proof =
+                serein_core_media_readiness_proof_body(a, 2, proof.as_mut_ptr(), proof.len());
             assert!(a_proof > 0);
             let a_proof = proof[..a_proof as usize].to_vec();
-            let b_proof = serein_core_media_readiness_proof_body(b, 5, proof.as_mut_ptr(), proof.len());
+            let b_proof =
+                serein_core_media_readiness_proof_body(b, 5, proof.as_mut_ptr(), proof.len());
             assert!(b_proof > 0);
             let b_proof = proof[..b_proof as usize].to_vec();
 
-            assert_eq!(serein_core_media_readiness_status(a), STATUS_LOCAL_READY as i32);
-            assert_eq!(serein_core_media_readiness_accept(a, a_proof[1], b_proof[2..].as_ptr(), b_proof.len() - 2), 1);
-            assert_eq!(serein_core_media_readiness_accept(b, b_proof[1], a_proof[2..].as_ptr(), a_proof.len() - 2), 1);
-            let mutual = STATUS_LOCAL_READY as i32 | STATUS_PEER_PROVEN as i32 | STATUS_MUTUAL_READY as i32;
+            assert_eq!(
+                serein_core_media_readiness_status(a),
+                STATUS_LOCAL_READY as i32
+            );
+            assert_eq!(
+                serein_core_media_readiness_accept(
+                    a,
+                    a_proof[1],
+                    b_proof[2..].as_ptr(),
+                    b_proof.len() - 2
+                ),
+                1
+            );
+            assert_eq!(
+                serein_core_media_readiness_accept(
+                    b,
+                    b_proof[1],
+                    a_proof[2..].as_ptr(),
+                    a_proof.len() - 2
+                ),
+                1
+            );
+            let mutual =
+                STATUS_LOCAL_READY as i32 | STATUS_PEER_PROVEN as i32 | STATUS_MUTUAL_READY as i32;
             assert_eq!(serein_core_media_readiness_status(a), mutual);
             assert_eq!(serein_core_media_readiness_status(b), mutual);
 
             // A replayed proof and a truncated payload are both refused.
-            assert_eq!(serein_core_media_readiness_accept(a, a_proof[1], b_proof[2..].as_ptr(), b_proof.len() - 2), -4);
-            assert_eq!(serein_core_media_readiness_accept(a, a_proof[1], b_proof.as_ptr(), 3), -1);
+            assert_eq!(
+                serein_core_media_readiness_accept(
+                    a,
+                    a_proof[1],
+                    b_proof[2..].as_ptr(),
+                    b_proof.len() - 2
+                ),
+                -4
+            );
+            assert_eq!(
+                serein_core_media_readiness_accept(a, a_proof[1], b_proof.as_ptr(), 3),
+                -1
+            );
 
             serein_core_media_readiness_free(a);
             serein_core_media_readiness_free(b);

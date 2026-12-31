@@ -264,6 +264,7 @@ test('sign-out revokes push reachability and re-sign-in re-registers the new dev
   assert.ok(voip.includes('guard let token = unregisteredToken ?? tokenDescription, api != nil else { return false }'));
   const android = read('apps', 'android', 'app', 'src', 'main', 'java', 'io', 'serein', 'chat', 'MainActivity.java');
   assert.ok(!android.includes('SereinPushRegistration.clearPending(this)'), 'uploading the endpoint must not erase it from local prefs');
+  assert.match(read('apps', 'android', 'app', 'src', 'main', 'AndroidManifest.xml'), /<queries>[\s\S]*?org\.unifiedpush\.android\.distributor\.REGISTER[\s\S]*?<\/queries>/, 'Android 11+ must discover the optional distributor');
   const onResumeMatches = android.match(/@Override\s+protected\s+void\s+onResume\s*\(\s*\)/g) || [];
   assert.strictEqual(onResumeMatches.length, 1, 'MainActivity must declare exactly one onResume()');
 });

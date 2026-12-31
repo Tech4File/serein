@@ -108,17 +108,26 @@ fn read_u64(body: &[u8], cursor: &mut usize) -> Result<u64, RoomControlError> {
     let end = cursor.checked_add(8).ok_or(RoomControlError::Bounds)?;
     let slice = body.get(*cursor..end).ok_or(RoomControlError::Bounds)?;
     *cursor = end;
-    Ok(u64::from_be_bytes(slice.try_into().map_err(|_| RoomControlError::Bounds)?))
+    Ok(u64::from_be_bytes(
+        slice.try_into().map_err(|_| RoomControlError::Bounds)?,
+    ))
 }
 
-fn read_fixed<const N: usize>(body: &[u8], cursor: &mut usize) -> Result<[u8; N], RoomControlError> {
+fn read_fixed<const N: usize>(
+    body: &[u8],
+    cursor: &mut usize,
+) -> Result<[u8; N], RoomControlError> {
     let end = cursor.checked_add(N).ok_or(RoomControlError::Bounds)?;
     let slice = body.get(*cursor..end).ok_or(RoomControlError::Bounds)?;
     *cursor = end;
-    Ok(slice.try_into().map_err(|_| RoomControlError::Bounds)?)
+    slice.try_into().map_err(|_| RoomControlError::Bounds)
 }
 
-fn check_envelope(body: &[u8], expected_phase: u8, exact_payload: Option<usize>) -> Result<&[u8], RoomControlError> {
+fn check_envelope(
+    body: &[u8],
+    expected_phase: u8,
+    exact_payload: Option<usize>,
+) -> Result<&[u8], RoomControlError> {
     if body.len() < ROOM_CONTROL_HEADER_BYTES || body.len() > ROOM_CONTROL_MAX_BODY_BYTES {
         return Err(RoomControlError::Bounds);
     }
@@ -130,7 +139,10 @@ fn check_envelope(body: &[u8], expected_phase: u8, exact_payload: Option<usize>)
     }
     let payload = &body[ROOM_CONTROL_HEADER_BYTES..];
     let max = ROOM_CONTROL_MAX_BODY_BYTES - ROOM_CONTROL_HEADER_BYTES;
-    if payload.is_empty() || payload.len() > max || exact_payload.is_some_and(|length| payload.len() != length) {
+    if payload.is_empty()
+        || payload.len() > max
+        || exact_payload.is_some_and(|length| payload.len() != length)
+    {
         return Err(RoomControlError::Bounds);
     }
     Ok(payload)
@@ -167,11 +179,13 @@ pub fn decode_room_control(body: &[u8]) -> Result<RoomControlMessage, RoomContro
     }
 }
 
-pub fn encode_room_candidate(body: &RoomCandidateAnnouncement) -> Result<Vec<u8>, RoomControlError> {
+pub fn encode_room_candidate(
+    body: &RoomCandidateAnnouncement,
+) -> Result<Vec<u8>, RoomControlError> {
     if body.predecessor.epoch == 0
         || is_zero(&body.predecessor.commitment)
         || body.target_epoch <= body.predecessor.epoch
-        || !(2..=ROOM_MAX_DEVICES as usize).contains(&body.roster.len())
+        || !(2..=ROOM_MAX_DEVICES).contains(&body.roster.len())
         || body.routes.is_empty()
         || body.routes.len() > MAX_ROUTES
     {
@@ -193,9 +207,15 @@ pub fn encode_room_candidate(body: &RoomCandidateAnnouncement) -> Result<Vec<u8>
     let mut routes = body.routes.clone();
     routes.sort_unstable_by_key(|route| (route.sender, route.kind, route.profile));
     for index in 1..routes.len() {
-        if (routes[index - 1].sender, routes[index - 1].kind, routes[index - 1].profile)
-            == (routes[index].sender, routes[index].kind, routes[index].profile)
-        {
+        if (
+            routes[index - 1].sender,
+            routes[index - 1].kind,
+            routes[index - 1].profile,
+        ) == (
+            routes[index].sender,
+            routes[index].kind,
+            routes[index].profile,
+        ) {
             return Err(RoomControlError::Duplicate);
         }
     }
@@ -215,14 +235,21 @@ pub fn encode_room_candidate(body: &RoomCandidateAnnouncement) -> Result<Vec<u8>
                 return Err(RoomControlError::Duplicate);
             }
         }
-        if route.recipients.iter().any(|id| *id == route.sender || !contains(*id)) {
+        if route
+            .recipients
+            .iter()
+            .any(|id| *id == route.sender || !contains(*id))
+        {
             return Err(RoomControlError::InvalidInput);
         }
         normalized_routes.push(route);
     }
     let capacity = CANDIDATE_FIXED_BYTES
         + roster.len() * MEMBER_BYTES
-        + normalized_routes.iter().map(|route| ROUTE_FIXED_BYTES + route.recipients.len() * 16).sum::<usize>();
+        + normalized_routes
+            .iter()
+            .map(|route| ROUTE_FIXED_BYTES + route.recipients.len() * 16)
+            .sum::<usize>();
     if capacity + ROOM_CONTROL_HEADER_BYTES > ROOM_CONTROL_MAX_BODY_BYTES {
         return Err(RoomControlError::Bounds);
     }
@@ -266,14 +293,19 @@ pub fn decode_room_candidate(body: &[u8]) -> Result<RoomCandidateAnnouncement, R
     if predecessor_epoch == 0
         || is_zero(&predecessor_commitment)
         || target_epoch <= predecessor_epoch
-        || !(2..=ROOM_MAX_DEVICES as usize).contains(&roster_len)
+        || !(2..=ROOM_MAX_DEVICES).contains(&roster_len)
         || route_count == 0
         || route_count > MAX_ROUTES
     {
         return Err(RoomControlError::InvalidInput);
     }
-    let roster_bytes = roster_len.checked_mul(MEMBER_BYTES).ok_or(RoomControlError::Bounds)?;
-    if cursor.checked_add(roster_bytes).is_none_or(|end| end > payload.len()) {
+    let roster_bytes = roster_len
+        .checked_mul(MEMBER_BYTES)
+        .ok_or(RoomControlError::Bounds)?;
+    if cursor
+        .checked_add(roster_bytes)
+        .is_none_or(|end| end > payload.len())
+    {
         return Err(RoomControlError::Bounds);
     }
     let mut roster = Vec::with_capacity(roster_len);
@@ -284,7 +316,11 @@ pub fn decode_room_candidate(body: &[u8]) -> Result<RoomCandidateAnnouncement, R
         if is_zero(&account) || is_zero(&device) || is_zero(&signing_fingerprint) {
             return Err(RoomControlError::InvalidInput);
         }
-        roster.push(RoomMember { account, device, signing_fingerprint });
+        roster.push(RoomMember {
+            account,
+            device,
+            signing_fingerprint,
+        });
     }
     // The encoded order is canonical: sorted by account, device, fingerprint.
     if roster.windows(2).any(|pair| {
@@ -297,7 +333,10 @@ pub fn decode_room_candidate(body: &[u8]) -> Result<RoomCandidateAnnouncement, R
     }
     let mut routes: Vec<RoomTrackRoute> = Vec::with_capacity(route_count);
     for _ in 0..route_count {
-        if cursor.checked_add(ROUTE_FIXED_BYTES).is_none_or(|end| end > payload.len()) {
+        if cursor
+            .checked_add(ROUTE_FIXED_BYTES)
+            .is_none_or(|end| end > payload.len())
+        {
             return Err(RoomControlError::Bounds);
         }
         let sender = read_fixed::<16>(payload, &mut cursor)?;
@@ -315,7 +354,10 @@ pub fn decode_room_candidate(body: &[u8]) -> Result<RoomCandidateAnnouncement, R
             return Err(RoomControlError::InvalidInput);
         }
         let recipient_bytes = count.checked_mul(16).ok_or(RoomControlError::Bounds)?;
-        if cursor.checked_add(recipient_bytes).is_none_or(|end| end > payload.len()) {
+        if cursor
+            .checked_add(recipient_bytes)
+            .is_none_or(|end| end > payload.len())
+        {
             return Err(RoomControlError::Bounds);
         }
         let mut recipients = Vec::with_capacity(count);
@@ -323,22 +365,34 @@ pub fn decode_room_candidate(body: &[u8]) -> Result<RoomCandidateAnnouncement, R
             recipients.push(read_fixed::<16>(payload, &mut cursor)?);
         }
         if recipients.windows(2).any(|pair| pair[0] >= pair[1])
-            || recipients.iter().any(|id| *id == sender
-                || !roster.iter().any(|member| member.device == *id))
+            || recipients
+                .iter()
+                .any(|id| *id == sender || !roster.iter().any(|member| member.device == *id))
         {
             return Err(RoomControlError::Duplicate);
         }
         let key = (sender, kind, profile);
-        if routes.last().is_some_and(|prior| (prior.sender, prior.kind, prior.profile) >= key) {
+        if routes
+            .last()
+            .is_some_and(|prior| (prior.sender, prior.kind, prior.profile) >= key)
+        {
             return Err(RoomControlError::InvalidInput);
         }
-        routes.push(RoomTrackRoute { sender, kind, profile, recipients });
+        routes.push(RoomTrackRoute {
+            sender,
+            kind,
+            profile,
+            recipients,
+        });
     }
     if cursor != payload.len() {
         return Err(RoomControlError::Bounds);
     }
     Ok(RoomCandidateAnnouncement {
-        predecessor: RoomEpochTip { epoch: predecessor_epoch, commitment: predecessor_commitment },
+        predecessor: RoomEpochTip {
+            epoch: predecessor_epoch,
+            commitment: predecessor_commitment,
+        },
         target_epoch,
         roster,
         routes,
@@ -355,7 +409,9 @@ pub fn encode_room_key_envelope(body: &RoomKeyEnvelopeBody) -> Result<Vec<u8>, R
         return Err(RoomControlError::InvalidInput);
     }
     let sealed_epoch = u64::from_be_bytes(
-        body.envelope[1..9].try_into().map_err(|_| RoomControlError::InvalidInput)?,
+        body.envelope[1..9]
+            .try_into()
+            .map_err(|_| RoomControlError::InvalidInput)?,
     );
     if sealed_epoch != body.target_epoch
         || &body.envelope[9..25] != body.sender_device_id.as_slice()
@@ -374,13 +430,22 @@ pub fn encode_room_key_envelope(body: &RoomKeyEnvelopeBody) -> Result<Vec<u8>, R
 }
 
 pub fn decode_room_key_envelope(body: &[u8]) -> Result<RoomKeyEnvelopeBody, RoomControlError> {
-    let payload = check_envelope(body, ROOM_CONTROL_PHASE_KEY_ENVELOPE, Some(KEY_ENVELOPE_PAYLOAD_BYTES))?;
+    let payload = check_envelope(
+        body,
+        ROOM_CONTROL_PHASE_KEY_ENVELOPE,
+        Some(KEY_ENVELOPE_PAYLOAD_BYTES),
+    )?;
     let mut cursor = 0usize;
     let target_epoch = read_u64(payload, &mut cursor)?;
     let commitment = read_fixed::<32>(payload, &mut cursor)?;
     let sender_device_id = read_fixed::<16>(payload, &mut cursor)?;
     let envelope = payload[cursor..].to_vec();
-    let decoded = RoomKeyEnvelopeBody { target_epoch, commitment, sender_device_id, envelope };
+    let decoded = RoomKeyEnvelopeBody {
+        target_epoch,
+        commitment,
+        sender_device_id,
+        envelope,
+    };
     // Re-encode verifies the embedded sealed-header fields and bounds.
     if encode_room_key_envelope(&decoded)?.as_slice() != body {
         return Err(RoomControlError::InvalidInput);
@@ -410,7 +475,11 @@ pub fn decode_room_ready(body: &[u8]) -> Result<RoomReadyBody, RoomControlError>
     if target_epoch == 0 || is_zero(&commitment) || is_zero(&signature) {
         return Err(RoomControlError::InvalidInput);
     }
-    Ok(RoomReadyBody { target_epoch, commitment, signature })
+    Ok(RoomReadyBody {
+        target_epoch,
+        commitment,
+        signature,
+    })
 }
 
 pub fn encode_room_commit(body: &RoomCommitBody) -> Result<Vec<u8>, RoomControlError> {
@@ -439,8 +508,14 @@ pub fn decode_room_commit(body: &[u8]) -> Result<RoomCommitBody, RoomControlErro
     let predecessor_epoch = read_u64(payload, &mut cursor)?;
     let predecessor_commitment = read_fixed::<32>(payload, &mut cursor)?;
     let decoded = RoomCommitBody {
-        predecessor: RoomEpochTip { epoch: predecessor_epoch, commitment: predecessor_commitment },
-        target: RoomEpochTip { epoch: target_epoch, commitment: target_commitment },
+        predecessor: RoomEpochTip {
+            epoch: predecessor_epoch,
+            commitment: predecessor_commitment,
+        },
+        target: RoomEpochTip {
+            epoch: target_epoch,
+            commitment: target_commitment,
+        },
     };
     if encode_room_commit(&decoded)?.as_slice() != body {
         return Err(RoomControlError::InvalidInput);
@@ -454,17 +529,34 @@ mod tests {
     use crate::call_room_candidate::room_candidate_commitment;
 
     fn member(n: u8) -> RoomMember {
-        RoomMember { account: [n; 16], device: [n + 10; 16], signing_fingerprint: [n + 20; 32] }
+        RoomMember {
+            account: [n; 16],
+            device: [n + 10; 16],
+            signing_fingerprint: [n + 20; 32],
+        }
     }
 
     fn announcement() -> RoomCandidateAnnouncement {
         RoomCandidateAnnouncement {
-            predecessor: RoomEpochTip { epoch: 2, commitment: [0x42; 32] },
+            predecessor: RoomEpochTip {
+                epoch: 2,
+                commitment: [0x42; 32],
+            },
             target_epoch: 3,
             roster: vec![member(2), member(1)],
             routes: vec![
-                RoomTrackRoute { sender: [12; 16], kind: 1, profile: 1, recipients: vec![[11; 16]] },
-                RoomTrackRoute { sender: [11; 16], kind: 1, profile: 1, recipients: vec![[12; 16]] },
+                RoomTrackRoute {
+                    sender: [12; 16],
+                    kind: 1,
+                    profile: 1,
+                    recipients: vec![[11; 16]],
+                },
+                RoomTrackRoute {
+                    sender: [11; 16],
+                    kind: 1,
+                    profile: 1,
+                    recipients: vec![[12; 16]],
+                },
             ],
         }
     }
@@ -478,18 +570,30 @@ mod tests {
         assert_eq!(decoded.target_epoch, 3);
         assert_eq!(decoded.roster.len(), 2);
         assert_eq!(decoded.roster[0], member(1), "roster is canonically sorted");
-        assert_eq!(decoded.routes, candidate.routes);
+        let mut expected_routes = candidate.routes.clone();
+        expected_routes.sort_by_key(|route| (route.sender, route.kind, route.profile));
+        assert_eq!(
+            decoded.routes, expected_routes,
+            "routes are canonically sorted"
+        );
         let commitment = room_candidate_commitment(
-            [7; 16], candidate.predecessor, candidate.predecessor,
-            candidate.target_epoch, &candidate.roster, &candidate.routes,
-        ).unwrap();
+            [7; 16],
+            candidate.predecessor,
+            candidate.predecessor,
+            candidate.target_epoch,
+            &candidate.roster,
+            &candidate.routes,
+        )
+        .unwrap();
         assert_ne!(commitment, [0; 32]);
 
         let mut altered = encoded.clone();
-        altered[2] ^= 1;
+        altered[0] ^= 1; // Invalid wire version, not a valid changed epoch.
         assert!(decode_room_candidate(&altered).is_err());
         assert!(decode_room_candidate(&encoded[..encoded.len() - 1]).is_err());
-        assert!(decode_room_candidate(&[ROOM_CONTROL_VERSION, ROOM_CONTROL_PHASE_CANDIDATE]).is_err());
+        assert!(
+            decode_room_candidate(&[ROOM_CONTROL_VERSION, ROOM_CONTROL_PHASE_CANDIDATE]).is_err()
+        );
 
         // Unsorted raw roster entries are rejected rather than silently reordered.
         let first = ROOM_CONTROL_HEADER_BYTES + CANDIDATE_FIXED_BYTES;
@@ -522,23 +626,37 @@ mod tests {
         assert!(encode_room_key_envelope(&altered).is_err());
         assert!(decode_room_key_envelope(&encoded[..encoded.len() - 1]).is_err());
 
-        let ready = RoomReadyBody { target_epoch: 4, commitment: [4; 32], signature: [9; 64] };
+        let ready = RoomReadyBody {
+            target_epoch: 4,
+            commitment: [4; 32],
+            signature: [9; 64],
+        };
         let encoded = encode_room_ready(&ready).unwrap();
         assert_eq!(decode_room_ready(&encoded).unwrap(), ready);
         assert!(decode_room_ready(&encoded[..encoded.len() - 1]).is_err());
 
         let commit = RoomCommitBody {
-            predecessor: RoomEpochTip { epoch: 3, commitment: [3; 32] },
-            target: RoomEpochTip { epoch: 4, commitment: [4; 32] },
+            predecessor: RoomEpochTip {
+                epoch: 3,
+                commitment: [3; 32],
+            },
+            target: RoomEpochTip {
+                epoch: 4,
+                commitment: [4; 32],
+            },
         };
         let encoded = encode_room_commit(&commit).unwrap();
         assert_eq!(decode_room_commit(&encoded).unwrap(), commit);
         assert!(decode_room_commit(&[ROOM_CONTROL_VERSION, ROOM_CONTROL_PHASE_COMMIT]).is_err());
         // A commit never moves backward or repeats the predecessor epoch.
         assert!(encode_room_commit(&RoomCommitBody {
-            target: RoomEpochTip { epoch: 3, commitment: [4; 32] },
+            target: RoomEpochTip {
+                epoch: 3,
+                commitment: [4; 32]
+            },
             ..commit
-        }).is_err());
+        })
+        .is_err());
     }
 
     #[test]
@@ -546,9 +664,15 @@ mod tests {
         let encoded = encode_room_candidate(&announcement()).unwrap();
         let mut wrong_version = encoded.clone();
         wrong_version[0] = 2;
-        assert_eq!(decode_room_candidate(&wrong_version), Err(RoomControlError::UnsupportedVersion));
+        assert_eq!(
+            decode_room_candidate(&wrong_version),
+            Err(RoomControlError::UnsupportedVersion)
+        );
         let mut wrong_phase = encoded;
         wrong_phase[1] = ROOM_CONTROL_PHASE_COMMIT;
-        assert_eq!(decode_room_candidate(&wrong_phase), Err(RoomControlError::UnsupportedPhase));
+        assert_eq!(
+            decode_room_candidate(&wrong_phase),
+            Err(RoomControlError::UnsupportedPhase)
+        );
     }
 }

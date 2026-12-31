@@ -297,7 +297,8 @@ impl MoqtControlAdapter {
     /// reassembled and our response direction has also ended. A FIN observed
     /// out of order alone is not sufficient to recycle QUIC stream credit.
     pub fn incoming_request_complete(&self, stream_id: u64) -> bool {
-        self.incoming_requests.get(&stream_id)
+        self.incoming_requests
+            .get(&stream_id)
             .is_some_and(|stream| stream.reassembler.is_finished() && stream.response_fin_sent)
     }
 
@@ -799,16 +800,23 @@ mod tests {
             let stream_id = (round as u64) * 4;
             let request = MoqtRequest::Subscribe(moqt::SubscribeMessage {
                 request_id: round as u64,
-                track: moqt::FullTrackName::new(vec![b"calls".to_vec()], b"audio".to_vec()).unwrap(),
+                track: moqt::FullTrackName::new(vec![b"calls".to_vec()], b"audio".to_vec())
+                    .unwrap(),
                 parameters: vec![],
             });
-            let outbound = wire(client
-                .send_request(stream_id, request, true)
-                .unwrap_or_else(|error| panic!("client refused request {round}: {error:?}")));
+            let outbound = wire(
+                client
+                    .send_request(stream_id, request, true)
+                    .unwrap_or_else(|error| panic!("client refused request {round}: {error:?}")),
+            );
             let received = server
                 .receive_stream(outbound.0, outbound.1, outbound.2, &outbound.3)
                 .unwrap_or_else(|error| panic!("server refused request {round}: {error:?}"));
-            assert_eq!(received.len(), 1, "server accepted request {round} without an event");
+            assert_eq!(
+                received.len(),
+                1,
+                "server accepted request {round} without an event"
+            );
             let reply = server
                 .send_request_response(
                     stream_id,

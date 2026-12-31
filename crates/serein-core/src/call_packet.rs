@@ -86,9 +86,7 @@ pub fn encode_media_object(
 ///
 /// Rejects anything that is not exactly one canonical header plus a bounded fragment, so a
 /// truncated, padded or unsupported object is refused rather than guessed at.
-pub fn decode_media_object(
-    object: &[u8],
-) -> Result<(MediaObjectTrack, &[u8]), MediaObjectError> {
+pub fn decode_media_object(object: &[u8]) -> Result<(MediaObjectTrack, &[u8]), MediaObjectError> {
     if object.len() <= MEDIA_OBJECT_HEADER_BYTES
         || object.len() > MAX_MEDIA_OBJECT_BYTES
         || object.get(..4) != Some(MEDIA_OBJECT_MAGIC)
@@ -305,7 +303,7 @@ pub fn packetize_encrypted_frame(
 fn validate_scmf_header(header: &[u8], frame_len: usize) -> Result<(), PacketError> {
     if header.len() != SCMF_HEADER_BYTES
         || header.get(..4) != Some(SCMF_MAGIC)
-        || header[4] != 1
+        || !matches!(header[4], 1 | 2)
         || !matches!(header[5], 1 | 2)
         || header[6] > 1
         || header[7..9] == [0, 0]
@@ -563,8 +561,10 @@ pub unsafe extern "C" fn serein_core_call_media_objects_encode(
         if cursor + 10 > records_len {
             return -1;
         }
-        let length =
-            usize::from(u16::from_be_bytes([records[cursor + 8], records[cursor + 9]]));
+        let length = usize::from(u16::from_be_bytes([
+            records[cursor + 8],
+            records[cursor + 9],
+        ]));
         cursor += 10;
         if !(PACKET_HEADER_BYTES + SCMF_HEADER_BYTES + 1..=MAX_OBJECT_BYTES).contains(&length)
             || cursor + length > records_len
@@ -588,8 +588,10 @@ pub unsafe extern "C" fn serein_core_call_media_objects_encode(
     let mut source = 0usize;
     let mut write = 0usize;
     while source < records_len {
-        let length =
-            usize::from(u16::from_be_bytes([records[source + 8], records[source + 9]]));
+        let length = usize::from(u16::from_be_bytes([
+            records[source + 8],
+            records[source + 9],
+        ]));
         output[write..write + 8].copy_from_slice(&records[source..source + 8]);
         // The record length covers the object the companion will publish: the public track
         // header plus the fragment, not the bare fragment.
@@ -601,8 +603,7 @@ pub unsafe extern "C" fn serein_core_call_media_objects_encode(
         write += 10;
         output[write..write + MEDIA_OBJECT_HEADER_BYTES].copy_from_slice(&header);
         write += MEDIA_OBJECT_HEADER_BYTES;
-        output[write..write + length]
-            .copy_from_slice(&records[source + 10..source + 10 + length]);
+        output[write..write + length].copy_from_slice(&records[source + 10..source + 10 + length]);
         write += length;
         source += 10 + length;
     }
@@ -617,18 +618,40 @@ pub unsafe extern "C" fn serein_core_call_media_objects_encode(
 /// Pointers must reference valid, non-overlapping regions of their stated sizes.
 #[no_mangle]
 pub unsafe extern "C" fn serein_core_call_media_object_extract(
-    object: *const u8, object_len: usize, media_kind: u8, call_id: *const u8,
-    membership_epoch: u64, sender_device_id: *const u8, output: *mut u8, capacity: usize,
+    object: *const u8,
+    object_len: usize,
+    media_kind: u8,
+    call_id: *const u8,
+    membership_epoch: u64,
+    sender_device_id: *const u8,
+    output: *mut u8,
+    capacity: usize,
 ) -> isize {
-    if object.is_null() || call_id.is_null() || sender_device_id.is_null() || output.is_null()
-        || object_len > MAX_MEDIA_OBJECT_BYTES { return -1; }
+    if object.is_null()
+        || call_id.is_null()
+        || sender_device_id.is_null()
+        || output.is_null()
+        || object_len > MAX_MEDIA_OBJECT_BYTES
+    {
+        return -1;
+    }
     let data = unsafe { std::slice::from_raw_parts(object, object_len) };
-    let (track, fragment) = match decode_media_object(data) { Ok(v) => v, Err(_) => return -1 };
+    let (track, fragment) = match decode_media_object(data) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    };
     let expected_call = unsafe { std::slice::from_raw_parts(call_id, 16) };
     let expected_sender = unsafe { std::slice::from_raw_parts(sender_device_id, 16) };
-    if track.media_kind != media_kind || track.call_id != expected_call
-        || track.membership_epoch != membership_epoch || track.sender_device_id != expected_sender { return -1; }
-    if capacity < fragment.len() { return -5; }
+    if track.media_kind != media_kind
+        || track.call_id != expected_call
+        || track.membership_epoch != membership_epoch
+        || track.sender_device_id != expected_sender
+    {
+        return -1;
+    }
+    if capacity < fragment.len() {
+        return -5;
+    }
     unsafe { std::ptr::copy_nonoverlapping(fragment.as_ptr(), output, fragment.len()) };
     fragment.len() as isize
 }
@@ -781,8 +804,10 @@ mod tests {
         let mut objects = 0usize;
         while cursor < encoded.len() {
             let object_id = u64::from_be_bytes(encoded[cursor..cursor + 8].try_into().unwrap());
-            let length =
-                usize::from(u16::from_be_bytes([encoded[cursor + 8], encoded[cursor + 9]]));
+            let length = usize::from(u16::from_be_bytes([
+                encoded[cursor + 8],
+                encoded[cursor + 9],
+            ]));
             cursor += 10;
             let object = &encoded[cursor..cursor + length];
             let (track, fragment) = decode_media_object(object).unwrap();
@@ -790,7 +815,10 @@ mod tests {
             assert_eq!(track.call_id, call_id);
             assert_eq!(track.membership_epoch, 5);
             assert_eq!(track.sender_device_id, sender);
-            assert_eq!(parse_fragment(fragment).unwrap().object_id(), Some(object_id));
+            assert_eq!(
+                parse_fragment(fragment).unwrap().object_id(),
+                Some(object_id)
+            );
             objects += 1;
             cursor += length;
         }
@@ -1062,41 +1090,84 @@ mod media_object_tests {
         let mut wrong_kind = track;
         wrong_kind.media_kind = MEDIA_KIND_VIDEO;
         assert_eq!(
-            encode_media_object(&wrong_kind, &fragment).map(|object| decode_media_object(&object).is_ok()),
+            encode_media_object(&wrong_kind, &fragment)
+                .map(|object| decode_media_object(&object).is_ok()),
             Ok(false)
         );
         let mut wrong_sender = track;
         wrong_sender.sender_device_id = [0x33; 16];
-        assert_eq!(decode_media_object(&encode_media_object(&wrong_sender, &fragment).unwrap()), Err(MediaObjectError::InvalidObject));
+        assert_eq!(
+            decode_media_object(&encode_media_object(&wrong_sender, &fragment).unwrap()),
+            Err(MediaObjectError::InvalidObject)
+        );
         let mut wrong_call = track;
         wrong_call.call_id = [0x44; 16];
-        assert!(decode_media_object(&encode_media_object(&wrong_call, &fragment).unwrap()).is_err());
+        assert!(
+            decode_media_object(&encode_media_object(&wrong_call, &fragment).unwrap()).is_err()
+        );
     }
 
     #[test]
     fn native_ffi_extracts_only_the_exact_track_for_encrypted_audio() {
         use crate::call_media::{CallMediaContext, CallMediaSession, MediaKind};
         for profile in [1, 2] {
-            let context = CallMediaContext { call_id: [17; 16], sender_device_id: [34; 16],
-                recipient_device_id: [51; 16], direction: 0, media_kind: MediaKind::Audio, codec_profile: profile };
+            let context = CallMediaContext {
+                call_id: [17; 16],
+                sender_device_id: [34; 16],
+                recipient_device_id: [51; 16],
+                direction: 0,
+                media_kind: MediaKind::Audio,
+                codec_profile: profile,
+            };
             let mut tx = CallMediaSession::new(&[1; 32], &[2; 32], context).unwrap();
             let mut rx = CallMediaSession::new(&[1; 32], &[2; 32], context).unwrap();
-            let raw = if profile == 2 { vec![0x35; 640] } else { vec![0x57; 100] };
+            let raw = if profile == 2 {
+                vec![0x35; 640]
+            } else {
+                vec![0x57; 100]
+            };
             let encrypted = tx.encrypt(&raw).unwrap();
             let packets = packetize_encrypted_frame(&encrypted, 7).unwrap();
-            let track = MediaObjectTrack { media_kind: 1, call_id: context.call_id,
-                membership_epoch: 9, sender_device_id: context.sender_device_id };
+            let track = MediaObjectTrack {
+                media_kind: 1,
+                call_id: context.call_id,
+                membership_epoch: 9,
+                sender_device_id: context.sender_device_id,
+            };
             let mut reassembler = CallPacketReassembler::default();
             let mut complete = None;
             for packet in packets.iter() {
                 let object = encode_media_object(&track, packet).unwrap();
                 let mut out = [0u8; 900];
-                let n = unsafe { serein_core_call_media_object_extract(object.as_ptr(), object.len(), 1,
-                    track.call_id.as_ptr(), 9, track.sender_device_id.as_ptr(), out.as_mut_ptr(), out.len()) };
+                let n = unsafe {
+                    serein_core_call_media_object_extract(
+                        object.as_ptr(),
+                        object.len(),
+                        1,
+                        track.call_id.as_ptr(),
+                        9,
+                        track.sender_device_id.as_ptr(),
+                        out.as_mut_ptr(),
+                        out.len(),
+                    )
+                };
                 assert_eq!(n as usize, packet.len());
                 assert_eq!(&out[..n as usize], packet.as_slice());
-                assert_eq!(unsafe { serein_core_call_media_object_extract(object.as_ptr(), object.len(), 1,
-                    track.call_id.as_ptr(), 10, track.sender_device_id.as_ptr(), out.as_mut_ptr(), out.len()) }, -1);
+                assert_eq!(
+                    unsafe {
+                        serein_core_call_media_object_extract(
+                            object.as_ptr(),
+                            object.len(),
+                            1,
+                            track.call_id.as_ptr(),
+                            10,
+                            track.sender_device_id.as_ptr(),
+                            out.as_mut_ptr(),
+                            out.len(),
+                        )
+                    },
+                    -1
+                );
                 complete = reassembler.push(&out[..n as usize], 1).unwrap();
             }
             assert_eq!(rx.decrypt(&complete.unwrap()).unwrap(), raw);
@@ -1116,28 +1187,52 @@ mod media_object_tests {
             .remove(0);
         let good = encode_media_object(&track, &fragment).unwrap();
 
-        assert_eq!(decode_media_object(&[]), Err(MediaObjectError::InvalidObject));
-        assert_eq!(decode_media_object(&good[..MEDIA_OBJECT_HEADER_BYTES]), Err(MediaObjectError::InvalidObject));
+        assert_eq!(
+            decode_media_object(&[]),
+            Err(MediaObjectError::InvalidObject)
+        );
+        assert_eq!(
+            decode_media_object(&good[..MEDIA_OBJECT_HEADER_BYTES]),
+            Err(MediaObjectError::InvalidObject)
+        );
         let mut bad_magic = good.clone();
         bad_magic[0] = b'X';
-        assert_eq!(decode_media_object(&bad_magic), Err(MediaObjectError::InvalidObject));
+        assert_eq!(
+            decode_media_object(&bad_magic),
+            Err(MediaObjectError::InvalidObject)
+        );
         let mut bad_version = good.clone();
         bad_version[4] = 2;
-        assert_eq!(decode_media_object(&bad_version), Err(MediaObjectError::InvalidObject));
+        assert_eq!(
+            decode_media_object(&bad_version),
+            Err(MediaObjectError::InvalidObject)
+        );
         let mut bad_kind = good.clone();
         bad_kind[5] = 3;
-        assert_eq!(decode_media_object(&bad_kind), Err(MediaObjectError::InvalidObject));
+        assert_eq!(
+            decode_media_object(&bad_kind),
+            Err(MediaObjectError::InvalidObject)
+        );
         let mut zero_call = good.clone();
         zero_call[6..22].fill(0);
-        assert_eq!(decode_media_object(&zero_call), Err(MediaObjectError::InvalidObject));
+        assert_eq!(
+            decode_media_object(&zero_call),
+            Err(MediaObjectError::InvalidObject)
+        );
         let mut zero_epoch = good.clone();
         zero_epoch[22..30].fill(0);
-        assert_eq!(decode_media_object(&zero_epoch), Err(MediaObjectError::InvalidObject));
+        assert_eq!(
+            decode_media_object(&zero_epoch),
+            Err(MediaObjectError::InvalidObject)
+        );
         // A trailing byte changes nothing about the declared track but must still be refused,
         // because the fragment length is part of the object's canonical geometry.
         let mut padded = good.clone();
         padded.push(0);
-        assert_eq!(decode_media_object(&padded), Err(MediaObjectError::InvalidObject));
+        assert_eq!(
+            decode_media_object(&padded),
+            Err(MediaObjectError::InvalidObject)
+        );
         assert_eq!(
             encode_media_object(&track, &[]),
             Err(MediaObjectError::InvalidObject),

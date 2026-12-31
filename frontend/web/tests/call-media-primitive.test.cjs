@@ -130,7 +130,7 @@ test('browser media capture starts only after pinned endpoint confirmation and d
   assert.match(webCss, /@media\(max-width:520px\)\{#callReadinessDialog\.call-preview-dialog/);
   assert.match(webCss, /call-preview-dialog button:focus-visible/);
   assert.doesNotMatch(webUi, /runCallMediaSelfTest|Test local encryption/);
-  assert.doesNotMatch(webUi, /getUserMedia\s*\(/);
+  assert.match(webUi, /async function startRoomMediaPlane\(call, snapshot\)[\s\S]*?session\?\.committed[\s\S]*?getUserMedia\s*\(/);
 });
 
 test('signed call-control APIs have matching C, WASM, JNI, and Swift surfaces', () => {
@@ -725,14 +725,22 @@ test('Android audio lifecycle is permission-gated, bounded, and reports connecte
   assert.doesNotMatch(controller + adapter + media, /WebRTC|WebSocket|WebTransport/);
 });
 
-test('Android mute and speaker controls are visible only for a confirmed live audio session and route state is restored', () => {
+test('Android group capture retains mute controls without claiming connected and 1:1 route state is restored', () => {
   const activity = read('apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java');
   const controller = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallController.java');
   const adapter = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaController.java');
   const media = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallMediaSession.java');
   const manifest = read('apps/android/app/src/main/AndroidManifest.xml');
   assert.match(activity, /text\.startsWith\("Connected: encrypted "\)/);
-  assert.match(activity, /boolean visible=callMediaConnected&&activeControlCallId!=null/);
+  assert.match(activity, /boolean visible=\(callMediaConnected\|\|callGroupAudioActive\)&&activeControlCallId!=null/);
+  assert.match(activity, /onGroupAudioState\(UUID callId,long epoch,boolean captureStarted,String message\)/);
+  assert.match(activity, /pauseCallDurationTicker\(\);callReconnecting=false;callGroupAudioActive=captureStarted/);
+  assert.match(controller, /captureStarted && !roomAudioRunning/);
+  assert.match(controller, /roomCaptureGeneration == captureGeneration/);
+  assert.match(controller, /Microphone read failed/);
+  assert.match(activity, /speakerCallButton\.setEnabled\(callMediaConnected\)/);
+  assert.match(controller, /private volatile boolean lastMutedState/);
+  assert.match(controller, /if \(lastMutedState\) Arrays\.fill\(buf, \(byte\) 0\)/);
   assert.match(activity, /callActionRow\.setVisibility\(visible\?View\.VISIBLE:View\.GONE\)/);
   assert.match(activity, /muteCallButton\.setOnClickListener\(v->toggleCallMute\(\)\)/);
   assert.match(activity, /speakerCallButton\.setOnClickListener\(v->toggleCallSpeakerphone\(\)\)/);

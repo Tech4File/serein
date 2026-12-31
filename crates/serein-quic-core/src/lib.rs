@@ -25,20 +25,22 @@ pub mod frame;
 pub mod moqt;
 pub mod moqt_datagram;
 pub mod packet;
+pub mod qpack;
+mod qpack_tables;
 pub mod recovery;
 pub mod stream_flow;
 pub mod transport_parameters;
 pub mod webtransport_datagram;
 pub mod webtransport_h3;
-pub mod qpack;
-mod qpack_tables;
+pub use congestion::{
+    initial_window_bytes, minimum_window_bytes, CongestionController, CongestionError,
+};
 pub use frame::{decode_frames, encode_frames, Frame, FrameEncodeError, FrameParseError};
 pub use packet::{
     packet_number_width, parse_long_header, parse_short_header, reconstruct_packet_number,
     truncate_packet_number, LongHeader, LongPacketType, PacketHeaderError, PacketNumberError,
     ShortHeader, MAX_QUIC_PACKET_NUMBER, QUIC_V1_VERSION,
 };
-pub use congestion::{initial_window_bytes, minimum_window_bytes, CongestionController, CongestionError};
 pub use recovery::{
     ack_frame_ranges, AckOutcome, AckRange, RecoveryError, RecoveryState, SentPacket,
 };

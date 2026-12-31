@@ -102,6 +102,8 @@
       throw new TypeError('Authenticated call audio prerequisites are unavailable.');
 
     let closed = false;
+    let stopping = null;
+    const startupWaiters = new Set();
     let started = false;
     let stream = null;
     let context = null;
@@ -150,6 +152,38 @@
     const earlyTrackEvents = new Map();
 
     function requireOpen() { if (closed) throw new Error('Call audio session is closed.'); }
+    async function duringStartup(operation, releaseLate) {
+      requireOpen();
+      let onStop;
+      const cancellation = new Promise((_, reject) => {
+        onStop = () => reject(new Error('Call audio session is closed.'));
+        startupWaiters.add(onStop);
+      });
+      const pending = Promise.resolve().then(() => { requireOpen(); return operation(); }).then(value => {
+        if (closed) {
+          try { releaseLate?.(value); } catch { /* already closed */ }
+          throw new Error('Call audio session is closed.');
+        }
+        return value;
+      });
+      try {
+        const value = await Promise.race([pending, cancellation]);
+        if (closed) {
+          try { releaseLate?.(value); } catch { /* already closed */ }
+          throw new Error('Call audio session is closed.');
+        }
+        return value;
+      } finally { startupWaiters.delete(onStop); }
+    }
+    async function settleWithin(operation, milliseconds) {
+      let timer;
+      try {
+        await Promise.race([Promise.resolve().then(operation), new Promise(resolve => {
+          timer = global.setTimeout(resolve, milliseconds);
+        })]);
+      } catch { /* cleanup is best-effort */ }
+      finally { global.clearTimeout(timer); }
+    }
     // UUID text -> the 16 wire bytes the object header carries. Both are validated UUIDs above.
     function uuidBytes(value) {
       const hex = value.replace(/-/g, '');
@@ -579,28 +613,28 @@
         const trackRole = initiator ? 0 : 1;
         outbound = handshake.mediaSession(trackRole, AUDIO_KIND);
         inbound = handshake.mediaSession(1 - trackRole, AUDIO_KIND);
-        const nextReassembler = await core.createCallPacketReassembler();
-        if (closed) { nextReassembler.close(); throw new Error('Call audio session is closed.'); }
+        const nextReassembler = await duringStartup(() => core.createCallPacketReassembler(), late => late?.close());
         reassembler = nextReassembler;
         // Both operations wait for explicit authorization; no capture before both.
-        const publish = await authorizeTrackWithRetry('publish', localDeviceId, TRACK_ALIAS);
+        const publish = await duringStartup(() => authorizeTrackWithRetry('publish', localDeviceId, TRACK_ALIAS));
         requireOpen();
         publishStreamId = publish.streamId;
         await publish.response;
         requireOpen();
-        const subscribe = await authorizeTrackWithRetry('subscribe', peerDeviceId, null);
+        const subscribe = await duringStartup(() => authorizeTrackWithRetry('subscribe', peerDeviceId, null));
         requireOpen();
         subscribeStreamId = subscribe.streamId;
         await subscribe.response;
         requireOpen();
-        const nextStream = await global.navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 48000 }, video: false });
-        if (closed) { for (const track of nextStream.getTracks()) track.stop(); throw new Error('Call audio session is closed.'); }
+        const nextStream = await duringStartup(
+          () => global.navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 48000 }, video: false }),
+          late => { for (const track of late?.getTracks() || []) { try { track.stop(); } catch {} } });
         stream = nextStream;
         context = audioContextFactory({ sampleRate: 48000 });
         if (context.sampleRate !== 48000) throw new Error('This browser cannot provide a 48 kHz audio clock for the selected Opus profile.');
-        await context.resume();
+        await duringStartup(() => context.resume());
         requireOpen();
-        await context.audioWorklet.addModule(new URL('call-audio-worklet.js', global.location.href));
+        await duringStartup(() => context.audioWorklet.addModule(new URL('call-audio-worklet.js', global.location.href)));
         requireOpen();
         source = context.createMediaStreamSource(stream);
         tap = new global.AudioWorkletNode(context, 'serein-audio-tap', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1] });
@@ -621,7 +655,7 @@
           // and AudioBufferSource playback is the decoder.
           noteLocalMediaReady();
         } else {
-          const support = await global.AudioEncoder.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000 });
+          const support = await duringStartup(() => global.AudioEncoder.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000 }));
           requireOpen();
           if (!support?.supported) throw new Error('This browser does not provide the required 48 kHz mono Opus encoder.');
           encoder = new global.AudioEncoder({ output: queueEncryptedFrame, error: error => onStatus('AUDIO ENCODER FAILED · NOT CONNECTED', error.message || 'Opus encoder failed.') });
@@ -663,30 +697,37 @@
     }
 
     async function stop() {
+      if (stopping) return stopping;
       if (closed) return;
       closed = true; started = false; captureGeneration += 1;
+      for (const reject of startupWaiters) reject();
+      startupWaiters.clear();
       for (const bytes of pendingPlaintext) bytes.fill(0);
       pendingPlaintext.clear();
+      pcmOut?.fill(0);
       for (const waiter of responses.values()) waiter.reject(new Error('Call audio session closed.'));
       responses.clear();
       try { tap?.port.close(); tap?.disconnect(); } catch {}
       try { source?.disconnect(); mutedGain?.disconnect(); } catch {}
-      try { for (const track of stream?.getTracks() || []) track.stop(); } catch {}
-      try { await encoder?.flush(); } catch {}
-      try { encoder?.close(); } catch {}
+      try { for (const track of stream?.getTracks() || []) { try { track.stop(); } catch {} } } catch {}
+      const closingEncoder = encoder, closingContext = context;
       try { decoder?.close(); } catch {}
       try { reassembler?.close(); } catch {}
       for (const node of scheduledPlayback) { try { node.stop(); } catch {} try { node.disconnect(); } catch {} }
       scheduledPlayback.clear();
-      // A wedged transport write must not trap the user on hang-up forever.
-      await new Promise(resolve => {
-        const timer = global.setTimeout(resolve, 1000);
-        sendChain.catch(() => {}).finally(() => { global.clearTimeout(timer); resolve(); });
-      });
-      try { await context?.close(); } catch {}
-      stream = null; context = null; source = null; tap = null; mutedGain = null;
-      encoder = null; decoder = null; reassembler = null; outbound = null; inbound = null;
-      pcmOut = null; pcmPlayed = 0; muted = false; connectedAt = null;
+      stopping = (async () => {
+        // Browser codec, transport and AudioContext shutdown can each stall.
+        // Stop capture first, then bound them concurrently rather than trapping hang-up.
+        await Promise.all([
+          (async () => { await settleWithin(() => closingEncoder?.flush(), 1000); try { closingEncoder?.close(); } catch {} })(),
+          settleWithin(() => sendChain, 1000),
+          settleWithin(() => closingContext?.close(), 1000),
+        ]);
+        stream = null; context = null; source = null; tap = null; mutedGain = null;
+        encoder = null; decoder = null; reassembler = null; outbound = null; inbound = null;
+        pcmOut = null; pcmPlayed = 0; muted = false; connectedAt = null;
+      })();
+      return stopping;
     }
 
     return Object.freeze({ start, stop, setMuted, handleTrackEvent, receiveObject,

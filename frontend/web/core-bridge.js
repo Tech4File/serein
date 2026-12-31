@@ -1124,12 +1124,16 @@
       }
     },
     async createCallHandshakeTranscript({ callId: callValue, membershipEpoch, relayNonce: nonceValue,
-      mediaProfile, roomCommitment: roomCommitmentValue = null,
+      mediaProfile, cipherSuite = 2, roomCommitment: roomCommitmentValue = null,
       initiatorDeviceId: initiatorIdValue, initiatorLayer1Public: initiatorLayer1Value,
       initiatorLayer2Public: initiatorLayer2Value, initiatorSigningPublicSec1: initiatorSignerValue,
       responderDeviceId: responderIdValue, responderLayer1Public: responderLayer1Value,
       responderLayer2Public: responderLayer2Value, responderSigningPublicSec1: responderSignerValue }) {
       await ready; requireWasmRatchet();
+      if (!Number.isInteger(cipherSuite) || (cipherSuite !== 1 && cipherSuite !== 2))
+        throw new Error('Requested call cipher suite is unsupported or unknown.');
+      if (cipherSuite === 2 && !this.callSuiteExportsAvailable)
+        throw new Error('Rebuild frontend/web/serein_core.wasm to use suite 2 (AES-256-GCM + ChaCha20-Poly1305).');
       const callId = bytes(callValue, 'call ID', 16), nonce = bytes(nonceValue, 'public relay nonce', 32);
       const roomCommitment = roomCommitmentValue ? bytes(roomCommitmentValue, 'room commitment', 32) : null;
       const initiatorId = bytes(initiatorIdValue, 'initiator device ID', 16);
@@ -1150,15 +1154,27 @@
       const pointers = values.map(value => alloc(value.length));
       try {
         values.forEach((value, index) => write(pointers[index], value));
+        const useSuiteForRoom = roomCommitment && typeof exports.serein_core_call_handshake_transcript_for_room_with_suite === 'function';
+        const useSuitePair = !roomCommitment && typeof exports.serein_core_call_handshake_transcript_new_with_suite === 'function';
         const handle = roomCommitment
-          ? exports.serein_core_call_handshake_transcript_for_room(
-            pointers[0], BigInt(membershipEpoch), pointers[1], mediaProfile, pointers[10],
-            pointers[2], pointers[3], pointers[4], pointers[5],
-            pointers[6], pointers[7], pointers[8], pointers[9])
-          : exports.serein_core_call_handshake_transcript_new(
-            pointers[0], BigInt(membershipEpoch), pointers[1], mediaProfile,
-            pointers[2], pointers[3], pointers[4], pointers[5],
-            pointers[6], pointers[7], pointers[8], pointers[9]);
+          ? (useSuiteForRoom
+            ? exports.serein_core_call_handshake_transcript_for_room_with_suite(
+              pointers[0], BigInt(membershipEpoch), pointers[1], mediaProfile, cipherSuite, pointers[10],
+              pointers[2], pointers[3], pointers[4], pointers[5],
+              pointers[6], pointers[7], pointers[8], pointers[9])
+            : exports.serein_core_call_handshake_transcript_for_room(
+              pointers[0], BigInt(membershipEpoch), pointers[1], mediaProfile, pointers[10],
+              pointers[2], pointers[3], pointers[4], pointers[5],
+              pointers[6], pointers[7], pointers[8], pointers[9]))
+          : (useSuitePair
+            ? exports.serein_core_call_handshake_transcript_new_with_suite(
+              pointers[0], BigInt(membershipEpoch), pointers[1], mediaProfile, cipherSuite,
+              pointers[2], pointers[3], pointers[4], pointers[5],
+              pointers[6], pointers[7], pointers[8], pointers[9])
+            : exports.serein_core_call_handshake_transcript_new(
+              pointers[0], BigInt(membershipEpoch), pointers[1], mediaProfile,
+              pointers[2], pointers[3], pointers[4], pointers[5],
+              pointers[6], pointers[7], pointers[8], pointers[9]));
         if (!handle) throw new Error('Call transcript fields, device keys, or ephemeral shares were invalid.');
         return wrapHandshakeTranscript(handle);
       } finally { values.forEach((value, index) => { wipe(pointers[index], value.length); release(pointers[index], value.length); }); }
@@ -1239,6 +1255,68 @@
         if (n <= 0) throw new Error(`Shared call setup body decoding failed (${n}).`);
         return Object.freeze({ phase: new Uint8Array(exports.memory.buffer, phasePtr, 1)[0], payload: copy(payloadPtr, n) });
       } finally { wipe(bodyPtr, body.length); release(bodyPtr, body.length); wipe(phasePtr, 1); release(phasePtr, 1); wipe(payloadPtr, 104); release(payloadPtr, 104); }
+    },
+    /** Shared-core call cipher-suite metadata and negotiation helpers.
+     *  Suite 2 (AES-256-GCM + ChaCha20-Poly1305) is preferred whenever both peers
+     *  support it and the rebuilt WASM exposes suite exports. Suite 1 (dual
+     *  AES-256-GCM) remains strictly for explicit legacy v1 compatibility. */
+    get callSuiteExportsAvailable() {
+      return typeof exports?.serein_core_call_suite_supported_mask === 'function'
+        && typeof exports?.serein_core_call_suite_is_implemented === 'function'
+        && typeof exports?.serein_core_call_suite_distinct_algorithms === 'function'
+        && typeof exports?.serein_core_call_suite_negotiate === 'function';
+    },
+    async callSuiteInfo() {
+      await ready; requireWasmRatchet();
+      if (!this.callSuiteExportsAvailable) {
+        return Object.freeze({
+          available: false,
+          supportedMask: 1,
+          knownMask: 3,
+          activeSuite: 1,
+          distinctAlgorithms: false,
+          v2Implemented: false,
+          migrationPolicy: 'prefer_v2_aes256gcm_chacha20poly1305_legacy_v1_explicit_only_fail_closed_on_mismatch',
+          note: 'Rebuild frontend/web/serein_core.wasm to enable suite 2 (AES-256-GCM + ChaCha20-Poly1305).',
+        });
+      }
+      const supportedMask = exports.serein_core_call_suite_supported_mask();
+      const knownMask = exports.serein_core_call_suite_known_mask();
+      const v2Implemented = exports.serein_core_call_suite_is_implemented(2) === 1;
+      const activeSuite = v2Implemented ? 2 : 1;
+      return Object.freeze({
+        available: true,
+        supportedMask,
+        knownMask,
+        activeSuite,
+        distinctAlgorithms: exports.serein_core_call_suite_distinct_algorithms(activeSuite) === 1,
+        v2Implemented,
+        migrationPolicy: 'prefer_v2_aes256gcm_chacha20poly1305_legacy_v1_explicit_only_fail_closed_on_mismatch',
+      });
+    },
+    async negotiateCallSuite({ localMask = 3, peerMask = 3 } = {}) {
+      await ready; requireWasmRatchet();
+      if (!Number.isInteger(localMask) || localMask < 0 || localMask > 0xffff
+        || !Number.isInteger(peerMask) || peerMask < 0 || peerMask > 0xffff)
+        throw new RangeError('Call cipher-suite masks must be 16-bit integers.');
+      if (!this.callSuiteExportsAvailable) {
+        // Strict fail-closed fallback on an older prebuilt WASM (only suite 1 exists inside it).
+        if (localMask === 0 || peerMask === 0) throw new Error('Call cipher-suite mask cannot be empty.');
+        if ((localMask & ~3) !== 0 || (peerMask & ~3) !== 0) throw new Error('Unknown call cipher suite bit.');
+        const mutual = localMask & peerMask;
+        if (mutual === 0) throw new Error('No mutually supported call cipher suite.');
+        if ((mutual & 1) === 0) throw new Error('Rebuild frontend/web/serein_core.wasm to use suite 2 (AES-256-GCM + ChaCha20-Poly1305).');
+        return 1;
+      }
+      const result = exports.serein_core_call_suite_negotiate(localMask, peerMask);
+      if (result > 0) return result;
+      const messages = {
+        '-1': 'Call cipher-suite mask cannot be empty.',
+        '-2': 'Unknown call cipher suite bit.',
+        '-3': 'Requested call cipher suite is reserved but not implemented in this build.',
+        '-4': 'No mutually supported call cipher suite.',
+      };
+      throw new Error(messages[String(result)] || `Call cipher-suite negotiation failed (${result}).`);
     },
     /** Shared-core call audio profile selection (1 = Opus, 2 = PCM16). */
     async callAudioProfile({ localPlatform = 0, peerPlatform = 0 } = {}) {
@@ -1487,16 +1565,23 @@
       return this.frameVideoPayload(payloadValue, { keyframe, profile });
     },
     /** Create one volatile room media runtime at an already authenticated epoch tip. */
-    async createCallRoomRuntime({ callId: callValue, localDeviceId: localValue, epoch, commitment: commitmentValue }) {
+    async createCallRoomRuntime({ callId: callValue, localDeviceId: localValue, epoch, commitment: commitmentValue, cipherSuite = 2 }) {
       await ready; requireRoomCore();
+      if (!Number.isInteger(cipherSuite) || (cipherSuite !== 1 && cipherSuite !== 2))
+        throw new RangeError('Room call cipher suite must be 1 or 2.');
+      const hasSuiteCtor = typeof exports.serein_core_call_room_new_with_suite === 'function';
+      if (cipherSuite === 2 && !hasSuiteCtor)
+        throw new Error('Rebuild frontend/web/serein_core.wasm to use suite 2 (AES-256-GCM + ChaCha20-Poly1305) in group rooms.');
       const callId = bytes(callValue, 'call ID', 16), local = bytes(localValue, 'local device ID', 16);
       const commitment = bytes(commitmentValue, 'room epoch commitment', 32);
       if (!Number.isSafeInteger(epoch) || epoch < 1) throw new RangeError('Room epoch must be a positive safe integer.');
       const callPtr = alloc(16), localPtr = alloc(16), commitPtr = alloc(32);
       try {
         write(callPtr, callId); write(localPtr, local); write(commitPtr, commitment);
-        const handle = exports.serein_core_call_room_new(callPtr, localPtr, BigInt(epoch), commitPtr) >>> 0;
-        if (!handle) throw new Error('Shared core rejected the room runtime identity or epoch tip.');
+        const handle = (hasSuiteCtor
+          ? exports.serein_core_call_room_new_with_suite(callPtr, localPtr, BigInt(epoch), commitPtr, cipherSuite)
+          : exports.serein_core_call_room_new(callPtr, localPtr, BigInt(epoch), commitPtr)) >>> 0;
+        if (!handle) throw new Error('Shared core rejected the room runtime identity, epoch tip, or cipher suite.');
         return wrapRoomMediaRuntime(handle);
       } finally {
         wipe(callPtr, 16); wipe(localPtr, 16); wipe(commitPtr, 32);

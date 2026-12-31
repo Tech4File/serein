@@ -45,7 +45,7 @@ test('Android presents the invite as a call: full-screen, CATEGORY_CALL, bounded
 test('Android stops ringing on every terminal call path', () => {
   const activity = read(`${androidDir}/SereinConversationActivity.java`);
   assert.match(activity, /private SereinCallRinger callRinger;/);
-  assert.match(activity, /private void startIncomingCallRing\(\)[\s\S]*?callRinger\.start\(contact\.optString\("display_name","contact"\),false\)/);
+  assert.match(activity, /private void startIncomingCallRing\(\)[\s\S]*?callRinger\.start\(contact\.optString\("display_name","contact"\),videoInvite\)/);
   assert.match(activity, /SereinUi\.showStyledDialog\(incomingCallDialog,true\);\n\s*startIncomingCallRing\(\);/);
   assert.match(activity, /stopIncomingCallRing\("answered"\)/);
   assert.match(activity, /stopIncomingCallRing\("declined"\)/);

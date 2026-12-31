@@ -69,6 +69,7 @@ final class SereinCallRoomSession {
     private let lock = NSRecursiveLock()
 
     private var runtime: SereinCoreBridge.RoomMediaRuntime?
+    let cipherSuite: UInt16
     private var activeEpoch: UInt64
     private var activeCommitment: Data
     private var activeAudioProfile: UInt16 = 2
@@ -110,8 +111,11 @@ final class SereinCallRoomSession {
         let bootstrap = try SereinCoreBridge.roomBootstrapCommitment(
             callID: callBytes, epoch: initialEpoch, rosterBlock: rosterBlock)
         self.activeCommitment = bootstrap
+        let suite = SereinCoreBridge.callSuiteV2AES256GCMChaCha20Poly1305
+        self.cipherSuite = suite
         self.runtime = try SereinCoreBridge.RoomMediaRuntime(
-            callID: callBytes, localDeviceID: localBytes, epoch: initialEpoch, commitment: bootstrap)
+            callID: callBytes, localDeviceID: localBytes, epoch: initialEpoch, commitment: bootstrap,
+            cipherSuite: suite)
     }
 
     var currentEpoch: UInt64 { lock.lock(); defer { lock.unlock() }; return activeEpoch }
@@ -394,6 +398,7 @@ final class SereinCallRoomSession {
             let pair = try SereinCallHandshakeCoordinator(
                 callID: callID, localDeviceID: localDeviceID, peerDeviceID: member.deviceID,
                 membershipEpoch: stagedTip.epoch, mediaMode: 1, mediaProfile: audioProf,
+                cipherSuite: cipherSuite,
                 initiator: localHex < peerHex, relayNonce: relayNonce,
                 localSigningKey: localSigningKey, pinnedPeerSigningSEC1: pin.signingPublicSEC1,
                 envelopeMembershipEpoch: tip.epoch, roomCommitment: stagedTip.commitment)

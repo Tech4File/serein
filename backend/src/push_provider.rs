@@ -27,16 +27,16 @@
 //! exactly what would have been sent, and the capability document says
 //! `configured_pending_first_delivery` until a real wake-up is observed.
 
-use serein_core::push_auth::{
-    apns_token_release, fcm_token_release, ApnsConfig, TokenError, TokenRelease,
-};
+use serde_json::json;
 /// Which provider a device's wake-up goes through. Re-exported from the shared core so there is
 /// one definition of "APNs" and "FCM" in the product.
 pub use serein_core::push_auth::ProviderKind;
-use serde_json::json;
-use tracing::{debug, warn};
+use serein_core::push_auth::{
+    apns_token_release, fcm_token_release, ApnsConfig, TokenError, TokenRelease,
+};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tracing::{debug, warn};
 
 /// Base64url without padding, as both providers require for their tokens.
 fn b64url(bytes: &[u8]) -> String {
@@ -72,10 +72,7 @@ pub enum ProviderError {
     Unreachable(&'static str),
     /// The provider answered and refused the message. Whether the device is dead is stated by
     /// [`ProviderError::is_token_dead`] rather than guessed by the caller.
-    Refused {
-        status: u16,
-        reason: &'static str,
-    },
+    Refused { status: u16, reason: &'static str },
 }
 
 impl ProviderError {
@@ -199,7 +196,10 @@ impl ApnsTokenCache {
         F: FnOnce() -> Result<String, ProviderError>,
     {
         let now = unix_now_ms();
-        let mut slot = self.inner.lock().map_err(|_| ProviderError::Signing("token_cache_poisoned"))?;
+        let mut slot = self
+            .inner
+            .lock()
+            .map_err(|_| ProviderError::Signing("token_cache_poisoned"))?;
         let age = slot.as_ref().map(|(_, minted)| now.saturating_sub(*minted));
         match apns_token_release(age).map_err(ProviderError::Config)? {
             TokenRelease::Reuse | TokenRelease::ReuseTooFresh => {
@@ -269,8 +269,7 @@ impl FcmConfig {
         if email.is_empty() {
             return Err(TokenError::Missing("fcm_client_email"));
         }
-        if !email.contains('@') || !email.ends_with(".gserviceaccount.com") || email.contains(' ')
-        {
+        if !email.contains('@') || !email.ends_with(".gserviceaccount.com") || email.contains(' ') {
             return Err(TokenError::Malformed("fcm_client_email"));
         }
         if config.key_id.is_empty() {
@@ -366,7 +365,10 @@ impl FcmTokenCache {
         A: FnOnce(&str) -> Result<(String, u64), ProviderError>,
     {
         let now = unix_now_ms();
-        let mut slot = self.inner.lock().map_err(|_| ProviderError::Signing("token_cache_poisoned"))?;
+        let mut slot = self
+            .inner
+            .lock()
+            .map_err(|_| ProviderError::Signing("token_cache_poisoned"))?;
         let (expires_in_ms, remaining_ms) = match slot.as_ref() {
             Some(cached) => (
                 Some(cached.expires_in_ms),
@@ -477,7 +479,14 @@ mod tests {
         let private = dir.join("key.pem");
         let public = dir.join("pub.pem");
         let generated = std::process::Command::new("openssl")
-            .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out"])
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out",
+            ])
             .arg(&private)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -508,8 +517,13 @@ mod tests {
     /// Decode the base64 body of a PEM file into DER, without pulling in a PEM crate.
     fn pem_body(pem: &str) -> Vec<u8> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
-        STANDARD.decode(body.trim()).expect("PEM body must be base64")
+        let body: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        STANDARD
+            .decode(body.trim())
+            .expect("PEM body must be base64")
     }
 
     fn ring_envelope() -> [u8; 18] {
@@ -654,7 +668,10 @@ mod tests {
         assert_eq!(claims["scope"], FCM_SCOPE);
         assert_eq!(claims["aud"], FCM_TOKEN_URL);
         assert_eq!(claims["exp"], 1_700_003_600_u64);
-        assert_eq!(config.send_url(), "https://fcm.googleapis.com/v1/projects/serein-dev/messages:send");
+        assert_eq!(
+            config.send_url(),
+            "https://fcm.googleapis.com/v1/projects/serein-dev/messages:send"
+        );
 
         // Verify the RS256 signature over the exact signing input. Google does this, so a token
         // that cannot be verified here would fail every real send with a confusing 401.
@@ -734,12 +751,32 @@ mod tests {
 
     #[test]
     fn only_answers_that_mean_the_token_is_gone_are_treated_as_dead() {
-        assert!(ProviderError::Refused { status: 410, reason: "unregistered" }.is_token_dead());
-        assert!(ProviderError::Refused { status: 404, reason: "bad_device_token" }.is_token_dead());
+        assert!(ProviderError::Refused {
+            status: 410,
+            reason: "unregistered"
+        }
+        .is_token_dead());
+        assert!(ProviderError::Refused {
+            status: 404,
+            reason: "bad_device_token"
+        }
+        .is_token_dead());
         // A transient provider failure must never prune a working phone's token.
-        assert!(!ProviderError::Refused { status: 503, reason: "unavailable" }.is_token_dead());
-        assert!(!ProviderError::Refused { status: 500, reason: "internal" }.is_token_dead());
-        assert!(!ProviderError::Refused { status: 429, reason: "throttled" }.is_token_dead());
+        assert!(!ProviderError::Refused {
+            status: 503,
+            reason: "unavailable"
+        }
+        .is_token_dead());
+        assert!(!ProviderError::Refused {
+            status: 500,
+            reason: "internal"
+        }
+        .is_token_dead());
+        assert!(!ProviderError::Refused {
+            status: 429,
+            reason: "throttled"
+        }
+        .is_token_dead());
         assert!(!ProviderError::NotConfigured("apns_key_missing").is_token_dead());
     }
 
@@ -812,15 +849,23 @@ pub fn validate_apns_device_token(token: &str) -> Result<(), ProviderError> {
         && token
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-' || byte == b'_');
-    if ok { Ok(()) } else { Err(ProviderError::NotConfigured("apns_device_token_malformed")) }
+    if ok {
+        Ok(())
+    } else {
+        Err(ProviderError::NotConfigured("apns_device_token_malformed"))
+    }
 }
 
 pub fn validate_fcm_device_token(token: &str) -> Result<(), ProviderError> {
     let ok = (100..=4096).contains(&token.len())
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b':');
-    if ok { Ok(()) } else { Err(ProviderError::NotConfigured("fcm_device_token_malformed")) }
+        && token.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b':'
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(ProviderError::NotConfigured("fcm_device_token_malformed"))
+    }
 }
 
 /// How a deployment is configured to wake phones, read once from the environment.
@@ -855,7 +900,10 @@ impl ProviderConfig {
     /// deployment that sets a key but no team id gets a reported reason, not a silent drop.
     pub fn from_env() -> Self {
         fn var(name: &str) -> Option<String> {
-            std::env::var(name).ok().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
         }
         let mut config = Self::default();
         // Web Push first: it is the only path that needs no account anywhere, so it must work in a
@@ -864,19 +912,17 @@ impl ProviderConfig {
             Some(path) => match std::fs::read(&path) {
                 Ok(bytes) if !bytes.is_empty() => {
                     match serein_core::push_webpush::VapidKey::from_pkcs8_pem(&bytes) {
-                        Ok(key) => {
-                            match var("SEREIN_VAPID_SUBJECT") {
-                                Some(subject)
-                                    if subject.starts_with("mailto:")
-                                        || subject.starts_with("https://") =>
-                                {
-                                    config.vapid = Some(key);
-                                    config.vapid_subject = Some(subject);
-                                }
-                                Some(_) => config.webpush_unavailable = Some("webpush_subject_invalid"),
-                                None => config.webpush_unavailable = Some("webpush_subject_missing"),
+                        Ok(key) => match var("SEREIN_VAPID_SUBJECT") {
+                            Some(subject)
+                                if subject.starts_with("mailto:")
+                                    || subject.starts_with("https://") =>
+                            {
+                                config.vapid = Some(key);
+                                config.vapid_subject = Some(subject);
                             }
-                        }
+                            Some(_) => config.webpush_unavailable = Some("webpush_subject_invalid"),
+                            None => config.webpush_unavailable = Some("webpush_subject_missing"),
+                        },
                         Err(_) => config.webpush_unavailable = Some("webpush_key_not_p256"),
                     }
                 }
@@ -893,7 +939,10 @@ impl ProviderConfig {
         ) {
             (Some(team), Some(key), Some(topic)) => {
                 let sandbox = var("SEREIN_APNS_ENVIRONMENT")
-                    .map(|value| value.eq_ignore_ascii_case("development") || value.eq_ignore_ascii_case("sandbox"))
+                    .map(|value| {
+                        value.eq_ignore_ascii_case("development")
+                            || value.eq_ignore_ascii_case("sandbox")
+                    })
                     .unwrap_or(true);
                 match ApnsConfig::new(team, key, topic, sandbox) {
                     Ok(parsed) => match var("SEREIN_APNS_KEY_P8") {
@@ -961,13 +1010,25 @@ impl ProviderConfig {
     pub fn unavailable_reason(&self, platform: ProviderKind) -> Option<&'static str> {
         match platform {
             ProviderKind::Apns => self.apns_unavailable.or({
-                if self.apns.is_none() { Some("apns_not_configured") } else { None }
+                if self.apns.is_none() {
+                    Some("apns_not_configured")
+                } else {
+                    None
+                }
             }),
             ProviderKind::Fcm => self.fcm_unavailable.or({
-                if self.fcm.is_none() { Some("fcm_not_configured") } else { None }
+                if self.fcm.is_none() {
+                    Some("fcm_not_configured")
+                } else {
+                    None
+                }
             }),
             ProviderKind::WebPush => self.webpush_unavailable.or({
-                if self.vapid.is_none() { Some("webpush_not_configured") } else { None }
+                if self.vapid.is_none() {
+                    Some("webpush_not_configured")
+                } else {
+                    None
+                }
             }),
         }
     }
@@ -1051,11 +1112,12 @@ impl<E: TokenExchange> ProviderTransport<E> {
                 parsed
             }
         };
-        let provider_name = if apns_signer.is_some() || fcm_signer.is_some() || config.vapid.is_some() {
-            "configured"
-        } else {
-            "none"
-        };
+        let provider_name =
+            if apns_signer.is_some() || fcm_signer.is_some() || config.vapid.is_some() {
+                "configured"
+            } else {
+                "none"
+            };
         let vapid = config.vapid.clone();
         let vapid_subject = config.vapid_subject.clone();
         Self {
@@ -1079,7 +1141,12 @@ impl<E: TokenExchange> ProviderTransport<E> {
         &self.config
     }
 
-    fn deliver_one(&self, device_id: uuid::Uuid, platform: ProviderKind, payload: &[u8]) -> Result<(), ProviderError> {
+    fn deliver_one(
+        &self,
+        device_id: uuid::Uuid,
+        platform: ProviderKind,
+        payload: &[u8],
+    ) -> Result<(), ProviderError> {
         let tokens = self
             .tokens
             .tokens_for(device_id)
@@ -1093,28 +1160,48 @@ impl<E: TokenExchange> ProviderTransport<E> {
                 let Some(device_token) = tokens.token_for(ProviderKind::Apns) else {
                     return self.deliver_subscription(&tokens, payload);
                 };
-                let signer = self.apns_signer.as_ref().ok_or(ProviderError::NotConfigured("apns_key_missing"))?;
-                let config = self.config.apns.as_ref().ok_or(ProviderError::NotConfigured("apns_not_configured"))?;
-                let provider_token = self.apns_cache.token(|| {
-                    apns_provider_token(config, signer, unix_now())
-                })?;
+                let signer = self
+                    .apns_signer
+                    .as_ref()
+                    .ok_or(ProviderError::NotConfigured("apns_key_missing"))?;
+                let config = self
+                    .config
+                    .apns
+                    .as_ref()
+                    .ok_or(ProviderError::NotConfigured("apns_not_configured"))?;
+                let provider_token = self
+                    .apns_cache
+                    .token(|| apns_provider_token(config, signer, unix_now()))?;
                 let headers = apns_headers(config, &provider_token);
                 let body = apns_payload(payload);
-                self.exchange
-                    .deliver_apns(config.host(), &provider_token, device_token, &headers, &body)
+                self.exchange.deliver_apns(
+                    config.host(),
+                    &provider_token,
+                    device_token,
+                    &headers,
+                    &body,
+                )
             }
             ProviderKind::Fcm => {
                 let Some(device_token) = tokens.token_for(ProviderKind::Fcm) else {
                     return self.deliver_subscription(&tokens, payload);
                 };
-                let signer = self.fcm_signer.as_ref().ok_or(ProviderError::NotConfigured("fcm_key_missing"))?;
-                let config = self.config.fcm.as_ref().ok_or(ProviderError::NotConfigured("fcm_not_configured"))?;
+                let signer = self
+                    .fcm_signer
+                    .as_ref()
+                    .ok_or(ProviderError::NotConfigured("fcm_key_missing"))?;
+                let config = self
+                    .config
+                    .fcm
+                    .as_ref()
+                    .ok_or(ProviderError::NotConfigured("fcm_not_configured"))?;
                 let access = self.fcm_cache.token(
                     || fcm_assertion(config, signer.as_ref(), unix_now()),
                     |assertion| self.exchange.exchange_fcm(assertion),
                 )?;
                 let body = fcm_message(device_token, payload);
-                self.exchange.deliver_fcm(&config.send_url(), &access, &body)
+                self.exchange
+                    .deliver_fcm(&config.send_url(), &access, &body)
             }
             ProviderKind::WebPush => self.deliver_subscription(&tokens, payload),
         }
@@ -1128,10 +1215,9 @@ impl<E: TokenExchange> ProviderTransport<E> {
     ) -> Result<(), ProviderError> {
         // No account, no access token, no exchange: one signed header and an encrypted body. The
         // subscription carries everything needed, so nothing has to be fetched first.
-        let subscription = tokens
-            .webpush
-            .as_ref()
-            .ok_or(ProviderError::NotConfigured("no_device_webpush_subscription"))?;
+        let subscription = tokens.webpush.as_ref().ok_or(ProviderError::NotConfigured(
+            "no_device_webpush_subscription",
+        ))?;
         let body = Self::webpush_body(subscription, payload)?;
         // VAPID is optional. A browser's push service requires it and will refuse an unsigned
         // POST; a self-hosted distributor may not care. Signing when a key exists and sending
@@ -1157,7 +1243,10 @@ impl<E: TokenExchange> ProviderTransport<E> {
     }
 
     /// Build one encrypted Web Push body for a subscription, with a fresh salt and ephemeral key.
-    fn webpush_body(subscription: &serein_core::push_webpush::WebPushSubscription, payload: &[u8]) -> Result<Vec<u8>, ProviderError> {
+    fn webpush_body(
+        subscription: &serein_core::push_webpush::WebPushSubscription,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, ProviderError> {
         let secret = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
         let mut salt = [0_u8; 16];
         use p256::elliptic_curve::rand_core::RngCore as _;
@@ -1272,12 +1361,30 @@ mod provider_tests {
             ));
             Ok(())
         }
-        fn deliver_fcm(&self, url: &str, access_token: &str, body: &serde_json::Value) -> Result<(), ProviderError> {
-            self.fcm.lock().unwrap().push((url.to_owned(), access_token.to_owned(), body.clone()));
+        fn deliver_fcm(
+            &self,
+            url: &str,
+            access_token: &str,
+            body: &serde_json::Value,
+        ) -> Result<(), ProviderError> {
+            self.fcm
+                .lock()
+                .unwrap()
+                .push((url.to_owned(), access_token.to_owned(), body.clone()));
             Ok(())
         }
-        fn deliver_webpush(&self, host: &str, path: &str, headers: &[(&'static str, String)], body: &[u8]) -> Result<(), ProviderError> {
-            self.webpush.lock().unwrap().push((format!("{host}{path}"), headers.to_vec(), body.to_vec()));
+        fn deliver_webpush(
+            &self,
+            host: &str,
+            path: &str,
+            headers: &[(&'static str, String)],
+            body: &[u8],
+        ) -> Result<(), ProviderError> {
+            self.webpush.lock().unwrap().push((
+                format!("{host}{path}"),
+                headers.to_vec(),
+                body.to_vec(),
+            ));
             Ok(())
         }
     }
@@ -1308,7 +1415,9 @@ mod provider_tests {
 
     fn apns_config() -> ProviderConfig {
         ProviderConfig {
-            apns: Some(ApnsConfig::new("DEF123GHIJ", "ABC123DEFG", "io.serein.chat", true).unwrap()),
+            apns: Some(
+                ApnsConfig::new("DEF123GHIJ", "ABC123DEFG", "io.serein.chat", true).unwrap(),
+            ),
             apns_key: Some(fake_ec_pem()),
             ..ProviderConfig::default()
         }
@@ -1320,9 +1429,7 @@ mod provider_tests {
         use p256::pkcs8::EncodePrivateKey;
         let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
         let secret = p256::SecretKey::from(&key);
-        let der = secret
-            .to_pkcs8_der()
-            .expect("p256 keys export as PKCS#8");
+        let der = secret.to_pkcs8_der().expect("p256 keys export as PKCS#8");
         let encoded = STANDARD.encode(der.as_bytes());
         let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
         for chunk in encoded.as_bytes().chunks(64) {
@@ -1352,16 +1459,27 @@ mod provider_tests {
         let transport = ProviderTransport::new(apns_config(), RecordingExchange::default(), tokens);
         assert_eq!(transport.provider(), "configured");
         transport
-            .deliver(device(), crate::call_hub::PushPlatform::Ios, &ring_envelope())
+            .deliver(
+                device(),
+                crate::call_hub::PushPlatform::Ios,
+                &ring_envelope(),
+            )
             .expect("a configured provider must deliver");
         let sent = transport.exchange.apns.lock().unwrap();
         assert_eq!(sent.len(), 1);
         let (host, token, device_token, headers, body) = &sent[0];
         assert_eq!(host, "api.sandbox.push.apple.com");
         assert_eq!(device_token, &"ab".repeat(32));
-        assert_eq!(token.split('.').count(), 3, "a signed provider token travels with the request");
         assert_eq!(
-            headers.iter().find(|(key, _)| *key == "apns-push-type").map(|(_, value)| value.as_str()),
+            token.split('.').count(),
+            3,
+            "a signed provider token travels with the request"
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(key, _)| *key == "apns-push-type")
+                .map(|(_, value)| value.as_str()),
             Some("background")
         );
         // The envelope is the only content: the provider learns that some device was woken.
@@ -1373,18 +1491,32 @@ mod provider_tests {
     fn an_android_phone_gets_a_high_priority_data_message() {
         let tokens = with_tokens(ProviderKind::Fcm, &"f".repeat(150));
         let config = ProviderConfig {
-            fcm: Some(FcmConfig::new("serein-dev", "push@serein-dev.iam.gserviceaccount.com", "kid").unwrap()),
+            fcm: Some(
+                FcmConfig::new(
+                    "serein-dev",
+                    "push@serein-dev.iam.gserviceaccount.com",
+                    "kid",
+                )
+                .unwrap(),
+            ),
             fcm_key: Some(rsa_pem_for_tests()),
             ..ProviderConfig::default()
         };
         let transport = ProviderTransport::new(config, RecordingExchange::default(), tokens);
         transport
-            .deliver(device(), crate::call_hub::PushPlatform::Android, &ring_envelope())
+            .deliver(
+                device(),
+                crate::call_hub::PushPlatform::Android,
+                &ring_envelope(),
+            )
             .expect("a configured provider must deliver");
         let sent = transport.exchange.fcm.lock().unwrap();
         assert_eq!(sent.len(), 1);
         let (url, access, body) = &sent[0];
-        assert_eq!(url, "https://fcm.googleapis.com/v1/projects/serein-dev/messages:send");
+        assert_eq!(
+            url,
+            "https://fcm.googleapis.com/v1/projects/serein-dev/messages:send"
+        );
         assert_eq!(access, "access-token");
         assert_eq!(body["message"]["android"]["priority"], "high");
         assert!(!body["message"]["data"]["ring"].as_str().unwrap().is_empty());
@@ -1395,16 +1527,21 @@ mod provider_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("k.pem");
-        assert!(
-            std::process::Command::new("openssl")
-                .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out"])
-                .arg(&path)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out"
+            ])
+            .arg(&path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
         let pem = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         pem
@@ -1417,18 +1554,30 @@ mod provider_tests {
             RecordingExchange::default(),
             std::sync::Arc::new(MapTokens::default()),
         );
-        let result = transport.deliver(device(), crate::call_hub::PushPlatform::Ios, &ring_envelope());
-        assert_eq!(result, Err(crate::push_delivery::PushDeliveryError::ProviderUnavailable));
+        let result = transport.deliver(
+            device(),
+            crate::call_hub::PushPlatform::Ios,
+            &ring_envelope(),
+        );
+        assert_eq!(
+            result,
+            Err(crate::push_delivery::PushDeliveryError::ProviderUnavailable)
+        );
         assert!(transport.exchange.apns.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn a_platform_without_a_credential_is_suppressed_by_the_hub_but_a_direct_call_still_fails_loudly() {
+    fn a_platform_without_a_credential_is_suppressed_by_the_hub_but_a_direct_call_still_fails_loudly(
+    ) {
         // APNs configured, FCM not: an Android device must not be "delivered" by falling back
         // to the other provider. There is no cross-platform fallback by design.
         let tokens = with_tokens(ProviderKind::Fcm, &"f".repeat(150));
         let transport = ProviderTransport::new(apns_config(), RecordingExchange::default(), tokens);
-        let result = transport.deliver(device(), crate::call_hub::PushPlatform::Android, &ring_envelope());
+        let result = transport.deliver(
+            device(),
+            crate::call_hub::PushPlatform::Android,
+            &ring_envelope(),
+        );
         assert!(result.is_err());
         assert!(transport.exchange.apns.lock().unwrap().is_empty());
         assert!(transport.exchange.fcm.lock().unwrap().is_empty());
@@ -1439,12 +1588,19 @@ mod provider_tests {
         for (status, should_forget) in [(410_u16, true), (404, true), (503, false), (429, false)] {
             let tokens = with_tokens(ProviderKind::Apns, &"ab".repeat(32));
             let exchange = RecordingExchange::default();
-            *exchange.result.lock().unwrap() = Some(ProviderError::Refused { status, reason: "refused" });
+            *exchange.result.lock().unwrap() = Some(ProviderError::Refused {
+                status,
+                reason: "refused",
+            });
             // The recording exchange ignores `result` for the happy path; emulate a refusal by
             // wrapping it in a failing transport instead.
             let failing = FailingExchange { status };
             let transport = ProviderTransport::new(apns_config(), failing, tokens.clone());
-            let _ = transport.deliver(device(), crate::call_hub::PushPlatform::Ios, &ring_envelope());
+            let _ = transport.deliver(
+                device(),
+                crate::call_hub::PushPlatform::Ios,
+                &ring_envelope(),
+            );
             let forgotten = tokens.forgotten.lock().unwrap();
             assert_eq!(
                 !forgotten.is_empty(),
@@ -1463,7 +1619,10 @@ mod provider_tests {
 
     impl TokenExchange for FailingExchange {
         fn exchange_fcm(&self, _assertion: &str) -> Result<(String, u64), ProviderError> {
-            Err(ProviderError::Refused { status: self.status, reason: "refused" })
+            Err(ProviderError::Refused {
+                status: self.status,
+                reason: "refused",
+            })
         }
         fn deliver_apns(
             &self,
@@ -1473,13 +1632,33 @@ mod provider_tests {
             _headers: &[(&'static str, String)],
             _body: &serde_json::Value,
         ) -> Result<(), ProviderError> {
-            Err(ProviderError::Refused { status: self.status, reason: "refused" })
+            Err(ProviderError::Refused {
+                status: self.status,
+                reason: "refused",
+            })
         }
-        fn deliver_fcm(&self, _url: &str, _access: &str, _body: &serde_json::Value) -> Result<(), ProviderError> {
-            Err(ProviderError::Refused { status: self.status, reason: "refused" })
+        fn deliver_fcm(
+            &self,
+            _url: &str,
+            _access: &str,
+            _body: &serde_json::Value,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Refused {
+                status: self.status,
+                reason: "refused",
+            })
         }
-        fn deliver_webpush(&self, _host: &str, _path: &str, _headers: &[(&'static str, String)], _body: &[u8]) -> Result<(), ProviderError> {
-            Err(ProviderError::Refused { status: self.status, reason: "refused" })
+        fn deliver_webpush(
+            &self,
+            _host: &str,
+            _path: &str,
+            _headers: &[(&'static str, String)],
+            _body: &[u8],
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Refused {
+                status: self.status,
+                reason: "refused",
+            })
         }
     }
 
@@ -1488,11 +1667,23 @@ mod provider_tests {
         let none = ProviderConfig::default();
         // Not "unavailable": with no credential at all a subscription is still encrypted and
         // POSTed unsigned, so a self-hosted distributor can receive a ring from this deployment.
-        assert_eq!(none.capability(), "unsigned_webpush_only_pending_first_delivery");
-        assert_eq!(none.unavailable_reason(ProviderKind::Apns), Some("apns_not_configured"));
+        assert_eq!(
+            none.capability(),
+            "unsigned_webpush_only_pending_first_delivery"
+        );
+        assert_eq!(
+            none.unavailable_reason(ProviderKind::Apns),
+            Some("apns_not_configured")
+        );
         let apns = apns_config();
-        assert_eq!(apns.capability(), "configured_apns_only_pending_first_delivery");
-        assert_eq!(apns.unavailable_reason(ProviderKind::Fcm), Some("fcm_not_configured"));
+        assert_eq!(
+            apns.capability(),
+            "configured_apns_only_pending_first_delivery"
+        );
+        assert_eq!(
+            apns.unavailable_reason(ProviderKind::Fcm),
+            Some("fcm_not_configured")
+        );
         // A configured provider whose key would not parse is not reported as available.
         let broken = ProviderConfig {
             apns: apns.apns.clone(),
@@ -1514,8 +1705,13 @@ mod provider_tests {
     fn device_tokens_are_checked_before_they_are_stored() {
         assert!(validate_apns_device_token(&"ab".repeat(32)).is_ok());
         assert!(validate_apns_device_token("short").is_err());
-        assert!(validate_apns_device_token(&"zz".repeat(32)).is_err(), "a token is hexadecimal");
-        assert!(validate_fcm_device_token(&format!("{}:{}", "a".repeat(100), "b".repeat(50))).is_ok());
+        assert!(
+            validate_apns_device_token(&"zz".repeat(32)).is_err(),
+            "a token is hexadecimal"
+        );
+        assert!(
+            validate_fcm_device_token(&format!("{}:{}", "a".repeat(100), "b".repeat(50))).is_ok()
+        );
         assert!(validate_fcm_device_token("short").is_err());
         assert!(validate_fcm_device_token(&"a ".repeat(60)).is_err());
     }
@@ -1525,7 +1721,18 @@ mod provider_tests {
         let tokens = with_tokens(ProviderKind::Apns, &"ab".repeat(32));
         let transport = ProviderTransport::new(apns_config(), RecordingExchange::default(), tokens);
         let report = RingingReport {
-            attempted: if transport.deliver(device(), crate::call_hub::PushPlatform::Ios, &ring_envelope()).is_ok() { 1 } else { 0 },
+            attempted: if transport
+                .deliver(
+                    device(),
+                    crate::call_hub::PushPlatform::Ios,
+                    &ring_envelope(),
+                )
+                .is_ok()
+            {
+                1
+            } else {
+                0
+            },
             ..RingingReport::default()
         };
         assert_eq!(report.attempted, 1);
@@ -1534,10 +1741,15 @@ mod provider_tests {
     /// The RFC 8291 Appendix A subscriber keys, and the base64url decoder they need.
     fn b64(text: &str) -> Vec<u8> {
         use base64::Engine as _;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).unwrap()
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .unwrap()
     }
 
-    fn subscriber() -> (serein_core::push_webpush::WebPushSubscription, p256::SecretKey) {
+    fn subscriber() -> (
+        serein_core::push_webpush::WebPushSubscription,
+        p256::SecretKey,
+    ) {
         (
             serein_core::push_webpush::WebPushSubscription {
                 endpoint: "https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV".to_owned(),
@@ -1562,23 +1774,41 @@ mod provider_tests {
         // no FCM config, no access token exchange, and the ring still leaves the process.
         let exchange = RecordingExchange::default();
         let vapid_only = vapid_config();
-        assert_eq!(vapid_only.capability(), "configured_webpush_only_pending_first_delivery");
+        assert_eq!(
+            vapid_only.capability(),
+            "configured_webpush_only_pending_first_delivery"
+        );
         let tokens = std::sync::Arc::new(MapTokens::default());
         let (subscription, _) = subscriber();
         tokens.tokens.lock().unwrap().insert(
             device(),
-            DeviceTokens { apns: None, fcm: None, webpush: Some(subscription.clone()) },
+            DeviceTokens {
+                apns: None,
+                fcm: None,
+                webpush: Some(subscription.clone()),
+            },
         );
         let transport = ProviderTransport::new(vapid_only, exchange.clone(), tokens);
         let envelope = serein_core::push_ringing::encode_ring_push(&[7_u8; 16]);
         // The hub hands an Android device to `ProviderKind::Fcm`; with no FCM token in the
         // directory, that now falls through to the subscription instead of failing.
-        transport.deliver(device(), crate::call_hub::PushPlatform::Android, &envelope).unwrap();
+        transport
+            .deliver(device(), crate::call_hub::PushPlatform::Android, &envelope)
+            .unwrap();
 
         let sent = exchange.webpush.lock().unwrap();
-        assert_eq!(sent.len(), 1, "exactly one push, not one per configured provider");
-        assert!(sent[0].0.ends_with("/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV"));
-        assert!(exchange.fcm.lock().unwrap().is_empty(), "nothing was sent to Google");
+        assert_eq!(
+            sent.len(),
+            1,
+            "exactly one push, not one per configured provider"
+        );
+        assert!(sent[0]
+            .0
+            .ends_with("/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV"));
+        assert!(
+            exchange.fcm.lock().unwrap().is_empty(),
+            "nothing was sent to Google"
+        );
         // The body is a Web Push record: 16-byte salt, RFC 8188 record size, then the key id.
         // It must be shorter than the envelope it carries, which is the encryption doing its job.
         assert_eq!(sent[0].2[16..20], 4096_u32.to_be_bytes());
@@ -1586,8 +1816,16 @@ mod provider_tests {
         let headers: Vec<&str> = sent[0].1.iter().map(|(name, _)| *name).collect();
         assert!(headers.contains(&"authorization"));
         assert!(headers.contains(&"content-encoding"));
-        let auth = &sent[0].1.iter().find(|(name, _)| *name == "authorization").unwrap().1;
-        assert!(auth.starts_with("vapid t="), "the VAPID JWT travels in the header");
+        let auth = &sent[0]
+            .1
+            .iter()
+            .find(|(name, _)| *name == "authorization")
+            .unwrap()
+            .1;
+        assert!(
+            auth.starts_with("vapid t="),
+            "the VAPID JWT travels in the header"
+        );
         assert!(auth.contains(", k="), "and the public key travels with it");
     }
 
@@ -1602,14 +1840,16 @@ mod provider_tests {
         let (mut subscription, _) = subscriber();
         subscription.endpoint = "https://ntfy.example.net/up/AbCdEf123456".to_owned();
         let tokens = std::sync::Arc::new(MapTokens::default());
-        tokens
-            .tokens
-            .lock()
-            .unwrap()
-            .insert(device(), DeviceTokens { apns: None, fcm: None, webpush: Some(subscription) });
+        tokens.tokens.lock().unwrap().insert(
+            device(),
+            DeviceTokens {
+                apns: None,
+                fcm: None,
+                webpush: Some(subscription),
+            },
+        );
         // No VAPID key, no APNs, no FCM: the hardest configuration there is.
-        let transport =
-            ProviderTransport::new(ProviderConfig::default(), exchange.clone(), tokens);
+        let transport = ProviderTransport::new(ProviderConfig::default(), exchange.clone(), tokens);
         let envelope = serein_core::push_ringing::encode_ring_push(&[4_u8; 16]);
         transport
             .deliver(device(), crate::call_hub::PushPlatform::Android, &envelope)
@@ -1622,9 +1862,15 @@ mod provider_tests {
         assert_eq!(sent[0].2[20] as usize, 65);
         // And no VAPID token is invented when there is no key to sign with.
         let headers: Vec<&str> = sent[0].1.iter().map(|(name, _)| *name).collect();
-        assert!(headers.contains(&"content-encoding"), "the body is still a Web Push record");
         assert!(
-            !sent[0].1.iter().any(|(name, value)| *name == "authorization" && value.starts_with("vapid")),
+            headers.contains(&"content-encoding"),
+            "the body is still a Web Push record"
+        );
+        assert!(
+            !sent[0]
+                .1
+                .iter()
+                .any(|(name, value)| *name == "authorization" && value.starts_with("vapid")),
             "without a VAPID key nothing is signed with one"
         );
     }
@@ -1642,11 +1888,14 @@ mod provider_tests {
         // distributor's relay. It must not be recognised by host.
         subscription.endpoint = "https://ntfy.example.net/up/AbCdEf123456".to_owned();
         let tokens = std::sync::Arc::new(MapTokens::default());
-        tokens
-            .tokens
-            .lock()
-            .unwrap()
-            .insert(device(), DeviceTokens { apns: None, fcm: None, webpush: Some(subscription) });
+        tokens.tokens.lock().unwrap().insert(
+            device(),
+            DeviceTokens {
+                apns: None,
+                fcm: None,
+                webpush: Some(subscription),
+            },
+        );
         let transport = ProviderTransport::new(vapid_config(), exchange.clone(), tokens);
         let envelope = serein_core::push_ringing::encode_ring_push(&[9_u8; 16]);
         transport
@@ -1670,7 +1919,11 @@ mod provider_tests {
         let tokens = std::sync::Arc::new(MapTokens::default());
         tokens.tokens.lock().unwrap().insert(
             device(),
-            DeviceTokens { apns: None, fcm: None, webpush: Some(subscription) },
+            DeviceTokens {
+                apns: None,
+                fcm: None,
+                webpush: Some(subscription),
+            },
         );
         let transport = ProviderTransport::new(vapid_config(), exchange.clone(), tokens);
         let envelope = serein_core::push_ringing::encode_ring_push(&[3_u8; 16]);
@@ -1679,7 +1932,9 @@ mod provider_tests {
             .expect("a browser with a subscription is reachable");
         let sent = exchange.webpush.lock().unwrap();
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].0.ends_with("/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV"));
+        assert!(sent[0]
+            .0
+            .ends_with("/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV"));
         // The user-visible constraint still holds: this is a wake-up while the worker is alive,
         // and the payload is the fixed envelope — nothing about the call travels through the
         // push service's own metadata fields.
@@ -1705,9 +1960,14 @@ mod provider_tests {
         config.vapid_subject = Some("mailto:ops@example.net".to_owned());
         let transport = ProviderTransport::new(config, exchange.clone(), tokens);
         let envelope = serein_core::push_ringing::encode_ring_push(&[7_u8; 16]);
-        transport.deliver(device(), crate::call_hub::PushPlatform::Ios, &envelope).unwrap();
+        transport
+            .deliver(device(), crate::call_hub::PushPlatform::Ios, &envelope)
+            .unwrap();
         assert_eq!(exchange.apns.lock().unwrap().len(), 1);
-        assert!(exchange.webpush.lock().unwrap().is_empty(), "APNs wins; one ring per call");
+        assert!(
+            exchange.webpush.lock().unwrap().is_empty(),
+            "APNs wins; one ring per call"
+        );
     }
 
     #[test]
@@ -1722,27 +1982,45 @@ mod provider_tests {
         subscription.p256dh = {
             use base64::Engine as _;
             use p256::elliptic_curve::sec1::ToEncodedPoint as _;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ua_public.to_encoded_point(false).as_bytes())
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(ua_public.to_encoded_point(false).as_bytes())
         };
         let envelope = serein_core::push_ringing::encode_ring_push(&[9_u8; 16]);
-        let body = ProviderTransport::<RecordingExchange>::webpush_body(&subscription, &envelope).unwrap();
-        assert!(body.len() > 86 + envelope.len(), "ciphertext plus a 16-byte tag");
-        assert_eq!(&body[16..20], &4096_u32.to_be_bytes(), "rs travels in the header");
+        let body =
+            ProviderTransport::<RecordingExchange>::webpush_body(&subscription, &envelope).unwrap();
+        assert!(
+            body.len() > 86 + envelope.len(),
+            "ciphertext plus a 16-byte tag"
+        );
+        assert_eq!(
+            &body[16..20],
+            &4096_u32.to_be_bytes(),
+            "rs travels in the header"
+        );
         let idlen = body[20] as usize;
         assert_eq!(idlen, 65, "an uncompressed P-256 point is 65 bytes");
         // header || envelope || 0x02 || tag: the last-record marker is one byte the browser strips.
         assert_eq!(body.len(), 21 + idlen + envelope.len() + 1 + 16);
-        assert_ne!(&body[21..21 + idlen], ua_public.to_encoded_point(false).as_bytes(), "the key id is the sender's ephemeral key");
+        assert_ne!(
+            &body[21..21 + idlen],
+            ua_public.to_encoded_point(false).as_bytes(),
+            "the key id is the sender's ephemeral key"
+        );
         assert!(
             p256::PublicKey::from_sec1_bytes(&body[21..21 + idlen]).is_ok(),
             "a browser must be able to parse the key id as a P-256 point"
         );
         // Two sends never share a salt or a key: reuse would let a push service correlate them.
-        let first = ProviderTransport::<RecordingExchange>::webpush_body(&subscription, &envelope).unwrap();
-        let second = ProviderTransport::<RecordingExchange>::webpush_body(&subscription, &envelope).unwrap();
-        assert_ne!(&first[..16], &second[..16], "every record gets a fresh salt");
+        let first =
+            ProviderTransport::<RecordingExchange>::webpush_body(&subscription, &envelope).unwrap();
+        let second =
+            ProviderTransport::<RecordingExchange>::webpush_body(&subscription, &envelope).unwrap();
+        assert_ne!(
+            &first[..16],
+            &second[..16],
+            "every record gets a fresh salt"
+        );
         assert_ne!(&first[21..86], &second[21..86], "and a fresh ephemeral key");
         assert_ne!(&first[86..], &second[86..], "so the ciphertexts differ too");
     }
-
 }

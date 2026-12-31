@@ -58,7 +58,15 @@
 
   function chooseVideoProfile(rosterWithPlatforms, mediaMode) {
     if (mediaMode !== 2) return 0;
-    // Web currently encodes/decodes VP8 (1) only; native clients implement H.264 AVCC (2) only.
+    const hasCaps = rosterWithPlatforms.every(entry => Number.isInteger(entry.videoCapabilities));
+    if (hasCaps) {
+      // Shared H.264 Constrained Baseline AVCC (2) enables mixed Web + Android + iOS rooms.
+      if (rosterWithPlatforms.every(entry => (entry.videoCapabilities & 2) !== 0)) return 2;
+      if (rosterWithPlatforms.every(entry => entry.platform === 1 && (entry.videoCapabilities & 1) !== 0)) return 1;
+      return 0;
+    }
+    // Without explicit probed capability masks, keep safe legacy defaults: never assume an
+    // unprobed browser supports H.264 AVCC.
     if (rosterWithPlatforms.every(entry => entry.platform === 1)) return 1;
     if (rosterWithPlatforms.every(entry => entry.platform === 2 || entry.platform === 3)) return 2;
     return 0;
@@ -99,6 +107,7 @@
     localDeviceId,
     localSigningKeyPair,
     localPlatform = 1,
+    cipherSuite = 2,
     resolvePinnedDevice,
     sendRoomControl,
     sendPairControl,
@@ -111,6 +120,8 @@
     if (!deviceCrypto || typeof resolvePinnedDevice !== 'function'
       || typeof sendRoomControl !== 'function' || typeof sendPairControl !== 'function')
       throw new TypeError('Room session dependencies are required.');
+    if (!Number.isInteger(cipherSuite) || (cipherSuite !== 1 && cipherSuite !== 2))
+      throw new RangeError('Room session cipher suite must be 1 or 2.');
     const callBytes = uuidBytes(callId, 'call ID');
     const localDeviceBytes = uuidBytes(localDeviceId, 'local device ID');
     const localId = localDeviceId.toLowerCase();
@@ -141,6 +152,7 @@
         localDeviceId: localDeviceBytes,
         epoch,
         commitment,
+        cipherSuite,
       });
       activeTip = { epoch, commitment: commitment.slice() };
       return runtime;
@@ -184,6 +196,7 @@
           relayNonce,
           mediaMode: 1,
           mediaProfile: mediaProfile || pairProfiles.audio,
+          cipherSuite,
           localVideoCapabilities: 0,
           localPlatform,
           peerPlatform: member.platform || 0,

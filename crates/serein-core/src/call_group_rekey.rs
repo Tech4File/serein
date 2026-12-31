@@ -73,7 +73,9 @@ impl core::fmt::Display for GroupRekeyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidInput => f.write_str("invalid group rekey input"),
-            Self::LayersNotIndependent => f.write_str("group epoch layer secrets must be independent"),
+            Self::LayersNotIndependent => {
+                f.write_str("group epoch layer secrets must be independent")
+            }
             Self::MalformedEnvelope => f.write_str("malformed group rekey envelope"),
             Self::OpenFailed => f.write_str("group rekey envelope could not be opened"),
             Self::EpochNotAdvancing => f.write_str("membership epoch must advance by exactly one"),
@@ -139,7 +141,10 @@ impl RosterDevice {
         if is_zero(&device_id[..]) || is_zero(&public_key[..]) {
             return Err(GroupRekeyError::InvalidInput);
         }
-        Ok(Self { device_id, public_key })
+        Ok(Self {
+            device_id,
+            public_key,
+        })
     }
 }
 
@@ -209,14 +214,25 @@ pub fn seal_epoch_secrets(
             // under a secret the peer cannot have.
             return Err(GroupRekeyError::InvalidInput);
         }
-        let key = derive_seal_key(&shared[..], index, call_id, epoch, recipient_public, &ephemeral_public)?;
+        let key = derive_seal_key(
+            &shared[..],
+            index,
+            call_id,
+            epoch,
+            recipient_public,
+            &ephemeral_public,
+        )?;
         let nonce = derive_seal_nonce(&shared[..], index, epoch);
-        let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| GroupRekeyError::InvalidInput)?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&key[..]).map_err(|_| GroupRekeyError::InvalidInput)?;
         let aad = seal_aad(index, call_id, epoch, recipient_public, &ephemeral_public);
         let ciphertext = cipher
             .encrypt(
                 (&nonce).into(),
-                Payload { msg: &secret[..], aad: &aad },
+                Payload {
+                    msg: &secret[..],
+                    aad: &aad,
+                },
             )
             .map_err(|_| GroupRekeyError::InvalidInput)?;
         if ciphertext.len() != EPOCH_SECRET_BYTES + EPOCH_TAG_BYTES {
@@ -246,7 +262,9 @@ pub fn open_epoch_secrets(
         return Err(GroupRekeyError::MalformedEnvelope);
     }
     let sealed_epoch = u64::from_be_bytes(
-        envelope[1..9].try_into().map_err(|_| GroupRekeyError::MalformedEnvelope)?,
+        envelope[1..9]
+            .try_into()
+            .map_err(|_| GroupRekeyError::MalformedEnvelope)?,
     );
     if sealed_epoch != epoch {
         return Err(GroupRekeyError::OpenFailed);
@@ -260,14 +278,17 @@ pub fn open_epoch_secrets(
         return Err(GroupRekeyError::InvalidInput);
     }
 
-    let mut layers: [Zeroizing<[u8; EPOCH_SECRET_BYTES]>; 2] =
-        [Zeroizing::new([0_u8; EPOCH_SECRET_BYTES]), Zeroizing::new([0_u8; EPOCH_SECRET_BYTES])];
+    let mut layers: [Zeroizing<[u8; EPOCH_SECRET_BYTES]>; 2] = [
+        Zeroizing::new([0_u8; EPOCH_SECRET_BYTES]),
+        Zeroizing::new([0_u8; EPOCH_SECRET_BYTES]),
+    ];
     for index in 1_u8..=2_u8 {
         let offset = 9 + (index as usize - 1) * SEALED_LAYER_BYTES;
         let ephemeral_public: [u8; 32] = envelope[offset..offset + 32]
             .try_into()
             .map_err(|_| GroupRekeyError::MalformedEnvelope)?;
-        let nonce_bytes: [u8; EPOCH_NONCE_BYTES] = envelope[offset + 32..offset + 32 + EPOCH_NONCE_BYTES]
+        let nonce_bytes: [u8; EPOCH_NONCE_BYTES] = envelope
+            [offset + 32..offset + 32 + EPOCH_NONCE_BYTES]
             .try_into()
             .map_err(|_| GroupRekeyError::MalformedEnvelope)?;
         let ciphertext = &envelope[offset + 32 + EPOCH_NONCE_BYTES..offset + SEALED_LAYER_BYTES];
@@ -275,13 +296,24 @@ pub fn open_epoch_secrets(
         if is_zero(&shared[..]) {
             return Err(GroupRekeyError::OpenFailed);
         }
-        let key = derive_seal_key(&shared[..], index, call_id, epoch, &recipient_public, &ephemeral_public)?;
-        let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| GroupRekeyError::OpenFailed)?;
+        let key = derive_seal_key(
+            &shared[..],
+            index,
+            call_id,
+            epoch,
+            &recipient_public,
+            &ephemeral_public,
+        )?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&key[..]).map_err(|_| GroupRekeyError::OpenFailed)?;
         let aad = seal_aad(index, call_id, epoch, &recipient_public, &ephemeral_public);
         let plaintext = cipher
             .decrypt(
                 (&nonce_bytes).into(),
-                Payload { msg: ciphertext, aad: &aad },
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
             )
             .map_err(|_| GroupRekeyError::OpenFailed)?;
         if plaintext.len() != EPOCH_SECRET_BYTES {
@@ -410,8 +442,9 @@ mod tests {
     fn a_member_recovers_the_epoch_secrets_sealed_for_them() {
         let (private, public) = device_pair(0x31);
         let secrets = epoch_secrets();
-        let envelope = seal_epoch_secrets(&secrets, &call_id(), 4, &public, secret(0x41), secret(0x42))
-            .expect("seal");
+        let envelope =
+            seal_epoch_secrets(&secrets, &call_id(), 4, &public, secret(0x41), secret(0x42))
+                .expect("seal");
         assert_eq!(envelope.len(), SEALED_ENVELOPE_BYTES);
         let opened = open_epoch_secrets(&envelope, &call_id(), 4, private).expect("open");
         assert_eq!(opened.layer1(), secrets.layer1());
@@ -423,8 +456,15 @@ mod tests {
     fn another_device_cannot_open_it() {
         let (_private_a, public_a) = device_pair(0x31);
         let (private_b, _public_b) = device_pair(0x32);
-        let envelope = seal_epoch_secrets(&epoch_secrets(), &call_id(), 4, &public_a, secret(0x41), secret(0x42))
-            .expect("seal");
+        let envelope = seal_epoch_secrets(
+            &epoch_secrets(),
+            &call_id(),
+            4,
+            &public_a,
+            secret(0x41),
+            secret(0x42),
+        )
+        .expect("seal");
         assert_eq!(
             open_epoch_secrets(&envelope, &call_id(), 4, private_b).err(),
             Some(GroupRekeyError::OpenFailed)
@@ -434,8 +474,15 @@ mod tests {
     #[test]
     fn an_envelope_cannot_be_replayed_into_another_call_or_epoch() {
         let (private, public) = device_pair(0x31);
-        let envelope = seal_epoch_secrets(&epoch_secrets(), &call_id(), 4, &public, secret(0x41), secret(0x42))
-            .expect("seal");
+        let envelope = seal_epoch_secrets(
+            &epoch_secrets(),
+            &call_id(),
+            4,
+            &public,
+            secret(0x41),
+            secret(0x42),
+        )
+        .expect("seal");
         assert_eq!(
             open_epoch_secrets(&envelope, &[8_u8; 16], 4, private).err(),
             Some(GroupRekeyError::OpenFailed),
@@ -451,8 +498,15 @@ mod tests {
     #[test]
     fn tampering_with_any_byte_is_detected() {
         let (private, public) = device_pair(0x31);
-        let envelope = seal_epoch_secrets(&epoch_secrets(), &call_id(), 4, &public, secret(0x41), secret(0x42))
-            .expect("seal");
+        let envelope = seal_epoch_secrets(
+            &epoch_secrets(),
+            &call_id(),
+            4,
+            &public,
+            secret(0x41),
+            secret(0x42),
+        )
+        .expect("seal");
         for index in [0_usize, 9, 20, 40, SEALED_ENVELOPE_BYTES - 1] {
             let mut damaged = envelope.clone();
             damaged[index] ^= 0x01;
@@ -467,9 +521,16 @@ mod tests {
     fn sealing_the_same_secrets_twice_produces_different_envelopes() {
         let (_private, public) = device_pair(0x31);
         let secrets = epoch_secrets();
-        let first = seal_epoch_secrets(&secrets, &call_id(), 4, &public, secret(0x41), secret(0x42)).expect("seal");
-        let second = seal_epoch_secrets(&secrets, &call_id(), 4, &public, secret(0x51), secret(0x52)).expect("seal");
-        assert_ne!(first, second, "fresh ephemeral keys must change the envelope");
+        let first =
+            seal_epoch_secrets(&secrets, &call_id(), 4, &public, secret(0x41), secret(0x42))
+                .expect("seal");
+        let second =
+            seal_epoch_secrets(&secrets, &call_id(), 4, &public, secret(0x51), secret(0x52))
+                .expect("seal");
+        assert_ne!(
+            first, second,
+            "fresh ephemeral keys must change the envelope"
+        );
     }
 
     #[test]
@@ -485,16 +546,40 @@ mod tests {
             "two identical layers would collapse the two-layer design into one"
         );
         assert_eq!(
-            seal_epoch_secrets(&epoch_secrets(), &call_id(), 0, &public, secret(0x41), secret(0x42)).err(),
+            seal_epoch_secrets(
+                &epoch_secrets(),
+                &call_id(),
+                0,
+                &public,
+                secret(0x41),
+                secret(0x42)
+            )
+            .err(),
             Some(GroupRekeyError::InvalidInput),
             "epoch 0 is not a membership epoch"
         );
         assert_eq!(
-            seal_epoch_secrets(&epoch_secrets(), &[0_u8; 16], 1, &public, secret(0x41), secret(0x42)).err(),
+            seal_epoch_secrets(
+                &epoch_secrets(),
+                &[0_u8; 16],
+                1,
+                &public,
+                secret(0x41),
+                secret(0x42)
+            )
+            .err(),
             Some(GroupRekeyError::InvalidInput)
         );
         assert_eq!(
-            seal_epoch_secrets(&epoch_secrets(), &call_id(), 1, &public, secret(0x41), secret(0x41)).err(),
+            seal_epoch_secrets(
+                &epoch_secrets(),
+                &call_id(),
+                1,
+                &public,
+                secret(0x41),
+                secret(0x41)
+            )
+            .err(),
             Some(GroupRekeyError::InvalidInput),
             "the two layers need independent ephemeral keys"
         );
@@ -513,10 +598,18 @@ mod tests {
         // Two epochs of the same room: the second is generated after someone was added.
         let (private, public) = device_pair(0x31);
         let epoch_one = epoch_secrets();
-        let epoch_two = EpochSecrets::from_bytes(secret(0x71), secret(0x72)).expect("fresh secrets");
+        let epoch_two =
+            EpochSecrets::from_bytes(secret(0x71), secret(0x72)).expect("fresh secrets");
         assert!(!epoch_one.same_as(&epoch_two));
-        let envelope = seal_epoch_secrets(&epoch_two, &call_id(), 2, &public, secret(0x41), secret(0x42))
-            .expect("seal");
+        let envelope = seal_epoch_secrets(
+            &epoch_two,
+            &call_id(),
+            2,
+            &public,
+            secret(0x41),
+            secret(0x42),
+        )
+        .expect("seal");
         let opened = open_epoch_secrets(&envelope, &call_id(), 2, private).expect("open");
         assert!(opened.same_as(&epoch_two));
         assert_ne!(opened.layer1(), epoch_one.layer1());
@@ -542,12 +635,30 @@ mod tests {
         let mut epoch = RoomEpoch::new(call_id(), 3).expect("room epoch");
         assert_eq!(epoch.epoch(), 3);
         assert_eq!(epoch.call_id(), &call_id());
-        assert_eq!(epoch.advance(5), Err(GroupRekeyError::EpochNotAdvancing), "no skipping epochs");
-        assert_eq!(epoch.advance(3), Err(GroupRekeyError::EpochNotAdvancing), "no stale rekey");
-        assert_eq!(epoch.advance(2), Err(GroupRekeyError::EpochNotAdvancing), "no rollback");
+        assert_eq!(
+            epoch.advance(5),
+            Err(GroupRekeyError::EpochNotAdvancing),
+            "no skipping epochs"
+        );
+        assert_eq!(
+            epoch.advance(3),
+            Err(GroupRekeyError::EpochNotAdvancing),
+            "no stale rekey"
+        );
+        assert_eq!(
+            epoch.advance(2),
+            Err(GroupRekeyError::EpochNotAdvancing),
+            "no rollback"
+        );
         assert_eq!(epoch.advance(4), Ok(4));
         assert_eq!(epoch.epoch(), 4);
-        assert_eq!(RoomEpoch::new(call_id(), 0).err(), Some(GroupRekeyError::InvalidInput));
-        assert_eq!(RoomEpoch::new([0_u8; 16], 1).err(), Some(GroupRekeyError::InvalidInput));
+        assert_eq!(
+            RoomEpoch::new(call_id(), 0).err(),
+            Some(GroupRekeyError::InvalidInput)
+        );
+        assert_eq!(
+            RoomEpoch::new([0_u8; 16], 1).err(),
+            Some(GroupRekeyError::InvalidInput)
+        );
     }
 }

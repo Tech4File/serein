@@ -25,13 +25,18 @@ use sha2::{Digest, Sha256};
 use x25519_dalek::x25519;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::call_key_schedule::{derive_call_layer_secrets, CallKeyScheduleError, CallLayerSecrets};
+use crate::call_key_schedule::{
+    derive_call_layer_secrets_for_suite, CallKeyScheduleError, CallLayerSecrets,
+};
+use crate::call_suite::{require_implemented, CALL_SUITE_LEGACY_V1_AES256GCM_DUAL};
 
 type HmacSha256 = Hmac<Sha256>;
 
 const TRANSCRIPT_DOMAIN: &[u8] = b"Serein/call-handshake/two-party/v1\0";
 const VIDEO_TRANSCRIPT_DOMAIN: &[u8] = b"Serein/call-handshake/two-party/v2\0";
+const SUITE_TRANSCRIPT_DOMAIN: &[u8] = b"Serein/call-handshake/two-party/v3\0";
 const ROOM_TRANSCRIPT_DOMAIN: &[u8] = b"Serein/call-handshake/room-pair/v1\0";
+const SUITE_ROOM_TRANSCRIPT_DOMAIN: &[u8] = b"Serein/call-handshake/room-pair/v2\0";
 const CONFIRM_DOMAIN: &[u8] = b"Serein/call-handshake/key-confirmation/v1\0";
 const CONFIRM_INITIATOR: &[u8] = b"Serein/call-handshake/confirm/initiator/v1\0";
 const CONFIRM_RESPONDER: &[u8] = b"Serein/call-handshake/confirm/responder/v1\0";
@@ -43,6 +48,7 @@ const SIGNATURE_MAX_BYTES: usize = 72;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CallHandshakeError {
     InvalidInput,
+    UnsupportedSuite,
     InvalidSignature,
     IdentityMismatch,
     KeyAgreementFailed,
@@ -56,6 +62,7 @@ impl core::fmt::Display for CallHandshakeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidInput => f.write_str("invalid call handshake input"),
+            Self::UnsupportedSuite => f.write_str("unsupported or unimplemented call cipher suite"),
             Self::InvalidSignature => f.write_str("call handshake signature is invalid"),
             Self::IdentityMismatch => {
                 f.write_str("call handshake identity does not match transcript")
@@ -78,8 +85,11 @@ impl core::fmt::Display for CallHandshakeError {
 impl std::error::Error for CallHandshakeError {}
 
 impl From<CallKeyScheduleError> for CallHandshakeError {
-    fn from(_: CallKeyScheduleError) -> Self {
-        Self::KeyScheduleFailed
+    fn from(error: CallKeyScheduleError) -> Self {
+        match error {
+            CallKeyScheduleError::UnsupportedSuite => Self::UnsupportedSuite,
+            _ => Self::KeyScheduleFailed,
+        }
     }
 }
 
@@ -113,6 +123,7 @@ pub struct CallHandshakeTranscript {
     membership_epoch: u64,
     relay_nonce: [u8; 32],
     media_profile: u16,
+    cipher_suite: u16,
     initiator_device_id: [u8; 16],
     responder_device_id: [u8; 16],
     initiator_layer1_public: [u8; 32],
@@ -140,6 +151,46 @@ impl CallHandshakeTranscript {
         responder_layer2_public: [u8; 32],
         responder_signing_public_sec1: &[u8],
     ) -> Result<Self, CallHandshakeError> {
+        Self::new_with_suite(
+            call_id,
+            membership_epoch,
+            relay_nonce,
+            media_profile,
+            CALL_SUITE_LEGACY_V1_AES256GCM_DUAL,
+            initiator_device_id,
+            initiator_layer1_public,
+            initiator_layer2_public,
+            initiator_signing_public_sec1,
+            responder_device_id,
+            responder_layer1_public,
+            responder_layer2_public,
+            responder_signing_public_sec1,
+        )
+    }
+
+    /// Construct a transcript bound to an explicit, implemented call cipher suite.
+    ///
+    /// Legacy suite `1` keeps the exact v1/v2 two-party and v1 room wire bytes
+    /// for backward compatibility. Any non-legacy suite binds `cipher_suite` into
+    /// a dedicated domain-separated signing format; reserved or unknown suites
+    /// fail closed with [`CallHandshakeError::UnsupportedSuite`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_suite(
+        call_id: [u8; 16],
+        membership_epoch: u64,
+        relay_nonce: [u8; 32],
+        media_profile: u16,
+        cipher_suite: u16,
+        initiator_device_id: [u8; 16],
+        initiator_layer1_public: [u8; 32],
+        initiator_layer2_public: [u8; 32],
+        initiator_signing_public_sec1: &[u8],
+        responder_device_id: [u8; 16],
+        responder_layer1_public: [u8; 32],
+        responder_layer2_public: [u8; 32],
+        responder_signing_public_sec1: &[u8],
+    ) -> Result<Self, CallHandshakeError> {
+        require_implemented(cipher_suite).map_err(|_| CallHandshakeError::UnsupportedSuite)?;
         validate_signing_key(initiator_signing_public_sec1)?;
         validate_signing_key(responder_signing_public_sec1)?;
         let transcript = Self {
@@ -147,6 +198,7 @@ impl CallHandshakeTranscript {
             membership_epoch,
             relay_nonce,
             media_profile,
+            cipher_suite,
             initiator_device_id,
             responder_device_id,
             initiator_layer1_public,
@@ -171,6 +223,7 @@ impl CallHandshakeTranscript {
     }
 
     fn validate(&self) -> Result<(), CallHandshakeError> {
+        require_implemented(self.cipher_suite).map_err(|_| CallHandshakeError::UnsupportedSuite)?;
         if is_zero(&self.call_id)
             || self.membership_epoch == 0
             || is_zero(&self.relay_nonce)
@@ -202,18 +255,28 @@ impl CallHandshakeTranscript {
     /// Fixed, unambiguous binary encoding. No JSON/map ordering participates in
     /// signatures or key derivation.
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        // Keep legacy audio-only transcripts byte-compatible. Separate video-bound
-        // transcripts by both their signing domain and embedded version.
+        // Keep legacy suite-1 transcripts byte-compatible. Non-legacy suites
+        // use dedicated domain tags and explicitly embed the negotiated suite ID.
+        let suite_bound = self.cipher_suite != CALL_SUITE_LEGACY_V1_AES256GCM_DUAL;
         let (domain, version): (&[u8], u16) = if self.room_commitment.is_some() {
-            (ROOM_TRANSCRIPT_DOMAIN, 1)
+            if suite_bound {
+                (SUITE_ROOM_TRANSCRIPT_DOMAIN, 2)
+            } else {
+                (ROOM_TRANSCRIPT_DOMAIN, 1)
+            }
+        } else if suite_bound {
+            (SUITE_TRANSCRIPT_DOMAIN, 3)
         } else if self.video_profile() == 0 {
             (TRANSCRIPT_DOMAIN, 1)
         } else {
             (VIDEO_TRANSCRIPT_DOMAIN, 2)
         };
-        let mut bytes = Vec::with_capacity(domain.len() + 2 + 16 + 8 + 32 + 2 + 16 * 2 + 32 * 6);
+        let mut bytes = Vec::with_capacity(domain.len() + 4 + 16 + 8 + 32 + 2 + 16 * 2 + 32 * 6);
         bytes.extend_from_slice(domain);
         bytes.extend_from_slice(&version.to_be_bytes());
+        if suite_bound {
+            bytes.extend_from_slice(&self.cipher_suite.to_be_bytes());
+        }
         bytes.extend_from_slice(&self.call_id);
         bytes.extend_from_slice(&self.membership_epoch.to_be_bytes());
         bytes.extend_from_slice(&self.relay_nonce);
@@ -251,6 +314,11 @@ impl CallHandshakeTranscript {
     /// The packed transcript profile: low byte audio, high byte video (0 = audio only).
     pub fn media_profile(&self) -> u16 {
         self.media_profile
+    }
+
+    /// The negotiated call cipher suite ID bound to this transcript.
+    pub fn cipher_suite(&self) -> u16 {
+        self.cipher_suite
     }
 
     /// The audio profile this pair actually derives media keys for.
@@ -401,7 +469,8 @@ impl CallEphemeralKeys {
             return Err(CallHandshakeError::KeyAgreementFailed);
         }
         let transcript_hash = transcript.hash();
-        let media_keys = derive_call_layer_secrets(
+        let media_keys = derive_call_layer_secrets_for_suite(
+            transcript.cipher_suite,
             &shared_layer1,
             &shared_layer2,
             &transcript.call_id,
@@ -425,8 +494,12 @@ impl CallEphemeralKeys {
             room_commitment: transcript.room_commitment,
             initiator_device_id: transcript.initiator_device_id,
             responder_device_id: transcript.responder_device_id,
-            signing_fingerprints: [transcript.initiator_signing_fingerprint, transcript.responder_signing_fingerprint],
+            signing_fingerprints: [
+                transcript.initiator_signing_fingerprint,
+                transcript.responder_signing_fingerprint,
+            ],
             media_profile: transcript.media_profile,
+            cipher_suite: transcript.cipher_suite,
             local_role: role,
             peer_confirmed: false,
             media_claims: std::sync::Mutex::new(0),
@@ -450,6 +523,7 @@ pub struct EstablishedCallHandshake {
     responder_device_id: [u8; 16],
     signing_fingerprints: [[u8; 32]; 2],
     media_profile: u16,
+    cipher_suite: u16,
     local_role: CallHandshakeRole,
     peer_confirmed: bool,
     media_claims: std::sync::Mutex<u8>,
@@ -457,7 +531,15 @@ pub struct EstablishedCallHandshake {
 }
 
 impl EstablishedCallHandshake {
-    fn room_pair(&self, epoch: u64, commitment: &[u8; 32]) -> Result<([u8; 16], [u8; 16]), CallHandshakeError> {
+    /// The negotiated call cipher suite ID confirmed by this handshake.
+    pub fn cipher_suite(&self) -> u16 {
+        self.cipher_suite
+    }
+    fn room_pair(
+        &self,
+        epoch: u64,
+        commitment: &[u8; 32],
+    ) -> Result<([u8; 16], [u8; 16]), CallHandshakeError> {
         if !self.peer_confirmed {
             return Err(CallHandshakeError::KeyConfirmationRequired);
         }
@@ -500,14 +582,27 @@ impl EstablishedCallHandshake {
         nonce2: [u8; 12],
     ) -> Result<Vec<u8>, CallHandshakeError> {
         let (local, peer) = self.room_pair(epoch, roster_digest)?;
-        let mut claims = self.room_key_claims.lock().map_err(|_| CallHandshakeError::MediaSessionFailed)?;
+        let mut claims = self
+            .room_key_claims
+            .lock()
+            .map_err(|_| CallHandshakeError::MediaSessionFailed)?;
         if *claims & 1 != 0 {
             return Err(CallHandshakeError::MediaSessionAlreadyCreated);
         }
-        let envelope = crate::call_room_keys::seal_sender_keys(
-            keys, &self.call_id, epoch, roster_digest, &local, &peer,
-            self.media_keys.layer1(), self.media_keys.layer2(), nonce1, nonce2,
-        ).map_err(|_| CallHandshakeError::MediaSessionFailed)?;
+        let envelope = crate::call_room_keys::seal_sender_keys_for_suite(
+            self.cipher_suite,
+            keys,
+            &self.call_id,
+            epoch,
+            roster_digest,
+            &local,
+            &peer,
+            self.media_keys.layer1(),
+            self.media_keys.layer2(),
+            nonce1,
+            nonce2,
+        )
+        .map_err(|_| CallHandshakeError::MediaSessionFailed)?;
         *claims |= 1;
         Ok(envelope)
     }
@@ -521,14 +616,25 @@ impl EstablishedCallHandshake {
         roster_digest: &[u8; 32],
     ) -> Result<crate::call_room_keys::RoomSenderKeys, CallHandshakeError> {
         let (local, peer) = self.room_pair(epoch, roster_digest)?;
-        let mut claims = self.room_key_claims.lock().map_err(|_| CallHandshakeError::MediaSessionFailed)?;
+        let mut claims = self
+            .room_key_claims
+            .lock()
+            .map_err(|_| CallHandshakeError::MediaSessionFailed)?;
         if *claims & 2 != 0 {
             return Err(CallHandshakeError::MediaSessionAlreadyCreated);
         }
-        let keys = crate::call_room_keys::open_sender_keys(
-            envelope, &self.call_id, epoch, roster_digest, &peer, &local,
-            self.media_keys.layer1(), self.media_keys.layer2(),
-        ).map_err(|_| CallHandshakeError::MediaSessionFailed)?;
+        let keys = crate::call_room_keys::open_sender_keys_for_suite(
+            self.cipher_suite,
+            envelope,
+            &self.call_id,
+            epoch,
+            roster_digest,
+            &peer,
+            &local,
+            self.media_keys.layer1(),
+            self.media_keys.layer2(),
+        )
+        .map_err(|_| CallHandshakeError::MediaSessionFailed)?;
         *claims |= 2;
         Ok(keys)
     }
@@ -569,13 +675,18 @@ impl EstablishedCallHandshake {
         // A pair with no negotiated video profile refuses to create a video session rather
         // than deriving one under an audio codec label.
         let codec_profile = match media_kind {
-            crate::call_media::MediaKind::Audio => crate::call_profile::call_audio_profile_from_transcript(self.media_profile),
-            crate::call_media::MediaKind::Video => crate::call_profile::call_video_profile_from_transcript(self.media_profile),
+            crate::call_media::MediaKind::Audio => {
+                crate::call_profile::call_audio_profile_from_transcript(self.media_profile)
+            }
+            crate::call_media::MediaKind::Video => {
+                crate::call_profile::call_video_profile_from_transcript(self.media_profile)
+            }
         };
         if codec_profile == 0 {
             return Err(CallHandshakeError::InvalidInput);
         }
-        let session = crate::call_media::CallMediaSession::new(
+        let session = crate::call_media::CallMediaSession::new_for_suite(
+            self.cipher_suite,
             self.media_keys.layer1(),
             self.media_keys.layer2(),
             crate::call_media::CallMediaContext {
@@ -880,6 +991,169 @@ pub unsafe extern "C" fn serein_core_call_handshake_transcript_for_room(
         Ok(transcript) => Box::into_raw(Box::new(transcript)),
         Err(_) => core::ptr::null_mut(),
     }
+}
+
+/// Construct a canonical two-party transcript bound to an explicit, implemented
+/// call cipher suite. Return null for reserved or unknown suites.
+/// # Safety
+/// All input pointers must be readable for their documented fixed byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_handshake_transcript_new_with_suite(
+    call_id: *const u8,
+    membership_epoch: u64,
+    relay_nonce: *const u8,
+    media_profile: u16,
+    cipher_suite: u16,
+    initiator_device_id: *const u8,
+    initiator_layer1_public: *const u8,
+    initiator_layer2_public: *const u8,
+    initiator_signing_public_sec1: *const u8,
+    responder_device_id: *const u8,
+    responder_layer1_public: *const u8,
+    responder_layer2_public: *const u8,
+    responder_signing_public_sec1: *const u8,
+) -> *mut CallHandshakeTranscript {
+    let (
+        Some(call_id),
+        Some(relay_nonce),
+        Some(initiator_device_id),
+        Some(initiator_layer1_public),
+        Some(initiator_layer2_public),
+        Some(initiator_signing_public_sec1),
+        Some(responder_device_id),
+        Some(responder_layer1_public),
+        Some(responder_layer2_public),
+        Some(responder_signing_public_sec1),
+    ) = (
+        unsafe { ffi_read_array::<16>(call_id) },
+        unsafe { ffi_read_array::<32>(relay_nonce) },
+        unsafe { ffi_read_array::<16>(initiator_device_id) },
+        unsafe { ffi_read_array::<32>(initiator_layer1_public) },
+        unsafe { ffi_read_array::<32>(initiator_layer2_public) },
+        unsafe { ffi_read_array::<65>(initiator_signing_public_sec1) },
+        unsafe { ffi_read_array::<16>(responder_device_id) },
+        unsafe { ffi_read_array::<32>(responder_layer1_public) },
+        unsafe { ffi_read_array::<32>(responder_layer2_public) },
+        unsafe { ffi_read_array::<65>(responder_signing_public_sec1) },
+    )
+    else {
+        return core::ptr::null_mut();
+    };
+    match CallHandshakeTranscript::new_with_suite(
+        call_id,
+        membership_epoch,
+        relay_nonce,
+        media_profile,
+        cipher_suite,
+        initiator_device_id,
+        initiator_layer1_public,
+        initiator_layer2_public,
+        &initiator_signing_public_sec1,
+        responder_device_id,
+        responder_layer1_public,
+        responder_layer2_public,
+        &responder_signing_public_sec1,
+    ) {
+        Ok(transcript) => Box::into_raw(Box::new(transcript)),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Construct a canonical room-scoped pairwise transcript bound to an explicit,
+/// implemented call cipher suite and staged candidate epoch commitment.
+/// # Safety
+/// All input pointers must be readable for their documented fixed byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_handshake_transcript_for_room_with_suite(
+    call_id: *const u8,
+    membership_epoch: u64,
+    relay_nonce: *const u8,
+    media_profile: u16,
+    cipher_suite: u16,
+    room_commitment: *const u8,
+    initiator_device_id: *const u8,
+    initiator_layer1_public: *const u8,
+    initiator_layer2_public: *const u8,
+    initiator_signing_public_sec1: *const u8,
+    responder_device_id: *const u8,
+    responder_layer1_public: *const u8,
+    responder_layer2_public: *const u8,
+    responder_signing_public_sec1: *const u8,
+) -> *mut CallHandshakeTranscript {
+    let (
+        Some(call_id),
+        Some(relay_nonce),
+        Some(room_commitment),
+        Some(initiator_device_id),
+        Some(initiator_layer1_public),
+        Some(initiator_layer2_public),
+        Some(initiator_signing_public_sec1),
+        Some(responder_device_id),
+        Some(responder_layer1_public),
+        Some(responder_layer2_public),
+        Some(responder_signing_public_sec1),
+    ) = (
+        unsafe { ffi_read_array::<16>(call_id) },
+        unsafe { ffi_read_array::<32>(relay_nonce) },
+        unsafe { ffi_read_array::<32>(room_commitment) },
+        unsafe { ffi_read_array::<16>(initiator_device_id) },
+        unsafe { ffi_read_array::<32>(initiator_layer1_public) },
+        unsafe { ffi_read_array::<32>(initiator_layer2_public) },
+        unsafe { ffi_read_array::<65>(initiator_signing_public_sec1) },
+        unsafe { ffi_read_array::<16>(responder_device_id) },
+        unsafe { ffi_read_array::<32>(responder_layer1_public) },
+        unsafe { ffi_read_array::<32>(responder_layer2_public) },
+        unsafe { ffi_read_array::<65>(responder_signing_public_sec1) },
+    )
+    else {
+        return core::ptr::null_mut();
+    };
+    match CallHandshakeTranscript::new_with_suite(
+        call_id,
+        membership_epoch,
+        relay_nonce,
+        media_profile,
+        cipher_suite,
+        initiator_device_id,
+        initiator_layer1_public,
+        initiator_layer2_public,
+        &initiator_signing_public_sec1,
+        responder_device_id,
+        responder_layer1_public,
+        responder_layer2_public,
+        &responder_signing_public_sec1,
+    )
+    .and_then(|transcript| transcript.for_room(room_commitment))
+    {
+        Ok(transcript) => Box::into_raw(Box::new(transcript)),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Return the cipher suite ID bound to a transcript handle, or zero if null.
+/// # Safety
+/// A non-null pointer must be a live transcript handle returned by this library.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_handshake_transcript_suite(
+    handle: *const CallHandshakeTranscript,
+) -> u16 {
+    if handle.is_null() {
+        return 0;
+    }
+    unsafe { &*handle }.cipher_suite()
+}
+
+/// Return the cipher suite ID confirmed by an established handshake, or zero if null.
+/// # Safety
+/// A non-null pointer must be a live handshake handle returned by this library.
+#[no_mangle]
+pub unsafe extern "C" fn serein_core_call_handshake_suite(
+    handle: *const EstablishedCallHandshake,
+) -> u16 {
+    if handle.is_null() {
+        return 0;
+    }
+    unsafe { &*handle }.cipher_suite()
 }
 
 /// Return the canonical transcript byte length, or zero for a null handle.
@@ -1313,8 +1587,12 @@ mod tests {
         let keys = RoomSenderKeys::from_bytes([0x81; 32], [0x82; 32]).unwrap();
         let commitment = [0x91; 32];
         let (_, legacy, _) = confirmed(1);
-        assert_eq!(legacy.seal_room_sender_keys(&keys, 1, &commitment, [1; 12], [2; 12]).err(),
-            Some(CallHandshakeError::InvalidInput));
+        assert_eq!(
+            legacy
+                .seal_room_sender_keys(&keys, 1, &commitment, [1; 12], [2; 12])
+                .err(),
+            Some(CallHandshakeError::InvalidInput)
+        );
         let mut f = fixture();
         f.transcript = f.transcript.for_room(commitment).unwrap();
         let canonical = f.transcript.canonical_bytes();
@@ -1328,23 +1606,48 @@ mod tests {
         let seal = |handshake: &EstablishedCallHandshake, epoch, digest: &[u8; 32]| {
             handshake.seal_room_sender_keys(&keys, epoch, digest, [1; 12], [2; 12])
         };
-        assert_eq!(seal(&initiator, 1, &commitment).err(), Some(CallHandshakeError::KeyConfirmationRequired));
+        assert_eq!(
+            seal(&initiator, 1, &commitment).err(),
+            Some(CallHandshakeError::KeyConfirmationRequired)
+        );
         let first = initiator.make_key_confirmation();
         let second = responder.make_key_confirmation();
         assert!(initiator.verify_peer_key_confirmation(&second));
         let envelope = seal(&initiator, 1, &commitment).unwrap();
-        assert_eq!(responder.open_room_sender_keys(&envelope, 1, &commitment).err(),
-            Some(CallHandshakeError::KeyConfirmationRequired));
+        assert_eq!(
+            responder
+                .open_room_sender_keys(&envelope, 1, &commitment)
+                .err(),
+            Some(CallHandshakeError::KeyConfirmationRequired)
+        );
         assert!(responder.verify_peer_key_confirmation(&first));
-        assert!(responder.open_room_sender_keys(&envelope, 1, &commitment).unwrap().same_as(&keys));
-        assert!(initiator.open_room_sender_keys(&envelope, 1, &commitment).is_err());
-        assert!(responder.open_room_sender_keys(&envelope, 2, &commitment).is_err());
-        assert!(responder.open_room_sender_keys(&envelope, 1, &[0x92; 32]).is_err());
-        assert_eq!(seal(&initiator, 1, &commitment).err(), Some(CallHandshakeError::MediaSessionAlreadyCreated));
-        assert_eq!(responder.open_room_sender_keys(&envelope, 1, &commitment).err(),
-            Some(CallHandshakeError::MediaSessionAlreadyCreated));
+        assert!(responder
+            .open_room_sender_keys(&envelope, 1, &commitment)
+            .unwrap()
+            .same_as(&keys));
+        assert!(initiator
+            .open_room_sender_keys(&envelope, 1, &commitment)
+            .is_err());
+        assert!(responder
+            .open_room_sender_keys(&envelope, 2, &commitment)
+            .is_err());
+        assert!(responder
+            .open_room_sender_keys(&envelope, 1, &[0x92; 32])
+            .is_err());
+        assert_eq!(
+            seal(&initiator, 1, &commitment).err(),
+            Some(CallHandshakeError::MediaSessionAlreadyCreated)
+        );
+        assert_eq!(
+            responder
+                .open_room_sender_keys(&envelope, 1, &commitment)
+                .err(),
+            Some(CallHandshakeError::MediaSessionAlreadyCreated)
+        );
         assert!(seal(&initiator, 2, &commitment).is_err());
-        assert!(initiator.create_media_session([0x03; 16], [0x04; 16], 0, 1).is_err());
+        assert!(initiator
+            .create_media_session([0x03; 16], [0x04; 16], 0, 1)
+            .is_err());
     }
 
     fn confirmed(profile: u16) -> (Fixture, EstablishedCallHandshake, EstablishedCallHandshake) {
@@ -1361,10 +1664,15 @@ mod tests {
     fn packed_video_profile_versions_the_transcript_and_gates_video_sessions() {
         let version_at = TRANSCRIPT_DOMAIN.len();
         let (audio_only, initiator, _) = confirmed(1);
-        assert_eq!(&audio_only.transcript.canonical_bytes()[version_at..version_at + 2], &[0, 1]);
+        assert_eq!(
+            &audio_only.transcript.canonical_bytes()[version_at..version_at + 2],
+            &[0, 1]
+        );
         assert_eq!(audio_only.transcript.video_profile(), 0);
         assert_eq!(
-            initiator.create_media_session([0x03; 16], [0x04; 16], 0, 2).err(),
+            initiator
+                .create_media_session([0x03; 16], [0x04; 16], 0, 2)
+                .err(),
             Some(CallHandshakeError::InvalidInput)
         );
 
@@ -1373,10 +1681,23 @@ mod tests {
         let canonical = video.transcript.canonical_bytes();
         assert!(canonical.starts_with(VIDEO_TRANSCRIPT_DOMAIN));
         assert_eq!(&canonical[VIDEO_TRANSCRIPT_DOMAIN.len()..][..2], &[0, 2]);
-        assert_eq!((video.transcript.audio_profile(), video.transcript.video_profile()), (2, 2));
-        assert_ne!(video.transcript.hash(), fixture_with_profile(2).transcript.hash());
-        let mut sender = initiator.create_media_session([0x03; 16], [0x04; 16], 0, 2).unwrap();
-        let mut receiver = responder.create_media_session([0x03; 16], [0x04; 16], 0, 2).unwrap();
+        assert_eq!(
+            (
+                video.transcript.audio_profile(),
+                video.transcript.video_profile()
+            ),
+            (2, 2)
+        );
+        assert_ne!(
+            video.transcript.hash(),
+            fixture_with_profile(2).transcript.hash()
+        );
+        let mut sender = initiator
+            .create_media_session([0x03; 16], [0x04; 16], 0, 2)
+            .unwrap();
+        let mut receiver = responder
+            .create_media_session([0x03; 16], [0x04; 16], 0, 2)
+            .unwrap();
         assert_eq!(sender.context().codec_profile, 2);
         assert_eq!(receiver.context().codec_profile, 2);
         let wire = sender.encrypt(b"opaque video payload").unwrap();
@@ -1384,25 +1705,47 @@ mod tests {
 
         let vp8_pcm = crate::call_profile::pack_call_media_profiles(2, 1).unwrap();
         let (vp8, initiator, _) = confirmed(vp8_pcm);
-        let audio = initiator.create_media_session([0x03; 16], [0x04; 16], 0, 1).unwrap();
-        let video_session = initiator.create_media_session([0x03; 16], [0x04; 16], 0, 2).unwrap();
+        let audio = initiator
+            .create_media_session([0x03; 16], [0x04; 16], 0, 1)
+            .unwrap();
+        let video_session = initiator
+            .create_media_session([0x03; 16], [0x04; 16], 0, 2)
+            .unwrap();
         assert_eq!(audio.context().codec_profile, 2);
         assert_eq!(video_session.context().codec_profile, 1);
         assert_ne!(vp8.transcript.hash(), video.transcript.hash());
-        assert_eq!(vp8.transcript.verify_signatures(
-            &video.initiator_public, &video.initiator_signature,
-            &video.responder_public, &video.responder_signature,
-        ), Err(CallHandshakeError::InvalidSignature));
+        assert_eq!(
+            vp8.transcript.verify_signatures(
+                &video.initiator_public,
+                &video.initiator_signature,
+                &video.responder_public,
+                &video.responder_signature,
+            ),
+            Err(CallHandshakeError::InvalidSignature)
+        );
 
         // Non-canonical packed values are rejected before any signature is made.
         let k = CallEphemeralKeys::from_private_bytes([0x11; 32], [0x22; 32]).unwrap();
         let r = CallEphemeralKeys::from_private_bytes([0x33; 32], [0x44; 32]).unwrap();
         for bad in [0, 3, 0x0300, 0x0301, 0x0100] {
-            assert!(CallHandshakeTranscript::new(
-                [0x01; 16], 1, [0x02; 32], bad, [0x03; 16], *k.public_keys().0, *k.public_keys().1,
-                &video.initiator_public, [0x04; 16], *r.public_keys().0, *r.public_keys().1,
-                &video.responder_public,
-            ).is_err(), "profile {bad:#06x}");
+            assert!(
+                CallHandshakeTranscript::new(
+                    [0x01; 16],
+                    1,
+                    [0x02; 32],
+                    bad,
+                    [0x03; 16],
+                    *k.public_keys().0,
+                    *k.public_keys().1,
+                    &video.initiator_public,
+                    [0x04; 16],
+                    *r.public_keys().0,
+                    *r.public_keys().1,
+                    &video.responder_public,
+                )
+                .is_err(),
+                "profile {bad:#06x}"
+            );
         }
     }
 
@@ -1739,5 +2082,193 @@ mod tests {
             .err(),
             Some(CallHandshakeError::InvalidInput)
         );
+    }
+
+    #[test]
+    fn transcript_suite_binding_separates_v1_and_v2_and_rejects_unknown_suites() {
+        let f = fixture();
+        let (i1, i2) = f.initiator_keys.public_keys();
+        let (r1, r2) = f.responder_keys.public_keys();
+        let legacy = CallHandshakeTranscript::new(
+            [0x01; 16],
+            1,
+            [0x02; 32],
+            1,
+            [0x03; 16],
+            *i1,
+            *i2,
+            &f.initiator_public,
+            [0x04; 16],
+            *r1,
+            *r2,
+            &f.responder_public,
+        )
+        .unwrap();
+        let explicit_v1 = CallHandshakeTranscript::new_with_suite(
+            [0x01; 16],
+            1,
+            [0x02; 32],
+            1,
+            CALL_SUITE_LEGACY_V1_AES256GCM_DUAL,
+            [0x03; 16],
+            *i1,
+            *i2,
+            &f.initiator_public,
+            [0x04; 16],
+            *r1,
+            *r2,
+            &f.responder_public,
+        )
+        .unwrap();
+        let suite_v2 = CallHandshakeTranscript::new_with_suite(
+            [0x01; 16],
+            1,
+            [0x02; 32],
+            1,
+            crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305,
+            [0x03; 16],
+            *i1,
+            *i2,
+            &f.initiator_public,
+            [0x04; 16],
+            *r1,
+            *r2,
+            &f.responder_public,
+        )
+        .unwrap();
+        assert_eq!(legacy.cipher_suite(), CALL_SUITE_LEGACY_V1_AES256GCM_DUAL);
+        assert_eq!(explicit_v1.canonical_bytes(), legacy.canonical_bytes());
+        assert!(legacy.canonical_bytes().starts_with(TRANSCRIPT_DOMAIN));
+        assert_eq!(
+            suite_v2.cipher_suite(),
+            crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305
+        );
+        assert!(suite_v2.canonical_bytes().starts_with(SUITE_TRANSCRIPT_DOMAIN));
+        assert_ne!(suite_v2.canonical_bytes(), legacy.canonical_bytes());
+
+        // Unknown suite IDs must fail closed.
+        assert_eq!(
+            CallHandshakeTranscript::new_with_suite(
+                [0x01; 16],
+                1,
+                [0x02; 32],
+                1,
+                99,
+                [0x03; 16],
+                *i1,
+                *i2,
+                &f.initiator_public,
+                [0x04; 16],
+                *r1,
+                *r2,
+                &f.responder_public,
+            )
+            .err(),
+            Some(CallHandshakeError::UnsupportedSuite)
+        );
+    }
+
+    #[test]
+    fn ffi_suite_constructors_accept_v1_and_v2_and_reject_unknown_suites() {
+        let f = fixture();
+        let (i1, i2) = f.initiator_keys.public_keys();
+        let (r1, r2) = f.responder_keys.public_keys();
+        let call = [0x01_u8; 16];
+        let nonce = [0x02_u8; 32];
+        let init_id = [0x03_u8; 16];
+        let resp_id = [0x04_u8; 16];
+        let room = [0x09_u8; 32];
+
+        for accepted in [
+            CALL_SUITE_LEGACY_V1_AES256GCM_DUAL,
+            crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305,
+        ] {
+            let ok = unsafe {
+                serein_core_call_handshake_transcript_new_with_suite(
+                    call.as_ptr(),
+                    1,
+                    nonce.as_ptr(),
+                    1,
+                    accepted,
+                    init_id.as_ptr(),
+                    i1.as_ptr(),
+                    i2.as_ptr(),
+                    f.initiator_public.as_ptr(),
+                    resp_id.as_ptr(),
+                    r1.as_ptr(),
+                    r2.as_ptr(),
+                    f.responder_public.as_ptr(),
+                )
+            };
+            assert!(!ok.is_null());
+            assert_eq!(
+                unsafe { serein_core_call_handshake_transcript_suite(ok) },
+                accepted
+            );
+            unsafe { serein_core_call_handshake_transcript_free(ok) };
+
+            let room_ok = unsafe {
+                serein_core_call_handshake_transcript_for_room_with_suite(
+                    call.as_ptr(),
+                    1,
+                    nonce.as_ptr(),
+                    1,
+                    accepted,
+                    room.as_ptr(),
+                    init_id.as_ptr(),
+                    i1.as_ptr(),
+                    i2.as_ptr(),
+                    f.initiator_public.as_ptr(),
+                    resp_id.as_ptr(),
+                    r1.as_ptr(),
+                    r2.as_ptr(),
+                    f.responder_public.as_ptr(),
+                )
+            };
+            assert!(!room_ok.is_null());
+            assert_eq!(
+                unsafe { serein_core_call_handshake_transcript_suite(room_ok) },
+                accepted
+            );
+            unsafe { serein_core_call_handshake_transcript_free(room_ok) };
+        }
+
+        let two_party = unsafe {
+            serein_core_call_handshake_transcript_new_with_suite(
+                call.as_ptr(),
+                1,
+                nonce.as_ptr(),
+                1,
+                99,
+                init_id.as_ptr(),
+                i1.as_ptr(),
+                i2.as_ptr(),
+                f.initiator_public.as_ptr(),
+                resp_id.as_ptr(),
+                r1.as_ptr(),
+                r2.as_ptr(),
+                f.responder_public.as_ptr(),
+            )
+        };
+        assert!(two_party.is_null());
+        let room_handle = unsafe {
+            serein_core_call_handshake_transcript_for_room_with_suite(
+                call.as_ptr(),
+                1,
+                nonce.as_ptr(),
+                1,
+                99,
+                room.as_ptr(),
+                init_id.as_ptr(),
+                i1.as_ptr(),
+                i2.as_ptr(),
+                f.initiator_public.as_ptr(),
+                resp_id.as_ptr(),
+                r1.as_ptr(),
+                r2.as_ptr(),
+                f.responder_public.as_ptr(),
+            )
+        };
+        assert!(room_handle.is_null());
     }
 }

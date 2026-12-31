@@ -81,13 +81,15 @@ test('the video capability is declared unavailable in every place that declares 
   }
 });
 
-test('the "add person" path cannot claim a group call works', () => {
+test('the add person path requires an active authenticated call and room support', () => {
   const addPerson = readWeb('call-add-person.js');
-  assert.match(addPerson, /available: false/);
-  assert.match(addPerson, /GROUP EPOCH CUTOVER NOT WIRED/);
+  assert.match(addPerson, /EXPERIMENTAL — STAGED ROOM WIRING UNVERIFIED LIVE/);
   assert.match(addPerson, /Nobody has been invited/);
   const app = readWeb('app.js');
-  assert.match(app, /groupCallsAvailable:\s*false/, 'the page must not hand the picker an enabled flow');
+  assert.match(app, /callLifecycle\?\.phase === 'connected' && !activeCallState\.ending[\s\S]*?SereinCore\?\.roomCallAvailable/);
+  assert.match(app, /if \(!who \|\| who\.deleted \|\| who\.blocked \|\| who\.historyOnly\)/);
+  assert.match(app, /if \(!devices\.length\)/);
+  assert.match(app, /GROUP KEYS COMMITTED · MEDIA UNCONFIRMED/);
 });
 
 test('peer-supplied buffers stay bounded', () => {

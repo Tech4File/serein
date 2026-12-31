@@ -180,11 +180,16 @@ impl BidiFlow {
     }
     pub fn reset_received(&mut self, id: u64, final_size: u64) -> Result<(), BidiError> {
         self.received(id, final_size, 0, true)?;
-        self.streams.get_mut(&id).ok_or(BidiError::InvalidStream)?.received_reset = true;
+        self.streams
+            .get_mut(&id)
+            .ok_or(BidiError::InvalidStream)?
+            .received_reset = true;
         Ok(())
     }
     pub fn was_reset(&self, id: u64) -> bool {
-        self.streams.get(&id).is_some_and(|stream| stream.received_reset)
+        self.streams
+            .get(&id)
+            .is_some_and(|stream| stream.received_reset)
     }
     pub fn send(&mut self, id: u64, offset: u64, length: u64, fin: bool) -> Result<(), BidiError> {
         let end = Self::end(offset, length)?;

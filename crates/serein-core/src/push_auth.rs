@@ -354,7 +354,10 @@ mod tests {
         // If the hard limit were ever configured below the refresh floor, the two rules would
         // contradict each other. Fail loudly rather than emit a token APNs will refuse.
         let age = APNS_TOKEN_MIN_REFRESH_INTERVAL_MS - 1;
-        assert_eq!(apns_token_release(Some(age + APNS_TOKEN_MAX_AGE_MS)), Ok(TokenRelease::MintExpired));
+        assert_eq!(
+            apns_token_release(Some(age + APNS_TOKEN_MAX_AGE_MS)),
+            Ok(TokenRelease::MintExpired)
+        );
         // The contradictory case only exists if the constants are misordered.
         if APNS_TOKEN_MIN_REFRESH_INTERVAL_MS > APNS_TOKEN_MAX_AGE_MS {
             assert_eq!(
@@ -450,7 +453,8 @@ mod tests {
         }
         // The VoIP suffix is accepted on the topic itself, but asking for the VoIP topic of a
         // VoIP topic is a mistake: the caller has mixed up which one it wants.
-        let voip = ApnsConfig::new("DEF123GHIJ", "ABC123DEFG", "io.serein.chat.voip", true).unwrap();
+        let voip =
+            ApnsConfig::new("DEF123GHIJ", "ABC123DEFG", "io.serein.chat.voip", true).unwrap();
         assert_eq!(voip.voip_topic(), Err(TokenError::Malformed("apns_topic")));
     }
 
@@ -459,10 +463,7 @@ mod tests {
         // The strings are what a log line or a status document shows. They must say what went
         // wrong, because "push failed" with no reason is how a silent phone goes unexplained.
         assert_eq!(TokenError::Missing("apns_key_id").as_str(), "apns_key_id");
-        assert_eq!(
-            TokenError::Malformed("apns_topic").as_str(),
-            "apns_topic"
-        );
+        assert_eq!(TokenError::Malformed("apns_topic").as_str(), "apns_topic");
         assert_eq!(
             TokenError::ImplausibleLifetime.message(),
             "push provider stated an unusable token lifetime"

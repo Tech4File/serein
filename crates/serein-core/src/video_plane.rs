@@ -55,7 +55,9 @@ impl VideoProfile {
     pub fn from_wire(value: u8) -> Option<Self> {
         match value {
             x if x == Self::Vp8_640x480_15 as u8 => Some(Self::Vp8_640x480_15),
-            x if x == Self::H264ConstrainedBaselineAvcc as u8 => Some(Self::H264ConstrainedBaselineAvcc),
+            x if x == Self::H264ConstrainedBaselineAvcc as u8 => {
+                Some(Self::H264ConstrainedBaselineAvcc)
+            }
             _ => None,
         }
     }
@@ -188,7 +190,11 @@ impl RbspBits {
             }
             bytes[len] = byte;
             len += 1;
-            zeros = if byte == 0 { zeros.saturating_add(1) } else { 0 };
+            zeros = if byte == 0 {
+                zeros.saturating_add(1)
+            } else {
+                0
+            };
         }
         (len > 0).then_some(Self { bytes, len, bit: 0 })
     }
@@ -233,7 +239,9 @@ fn h264_sps_matches_profile(profile: VideoProfile, sps: &[u8]) -> bool {
     if sps.len() < 5 || sps[1] != 66 || (sps[2] & 0x43) != 0x40 {
         return false;
     }
-    let Some(mut bits) = RbspBits::new(&sps[4..]) else { return false };
+    let Some(mut bits) = RbspBits::new(&sps[4..]) else {
+        return false;
+    };
     let mut parse = || -> Option<bool> {
         if bits.read_ue()? > 31 || bits.read_ue()? > 12 {
             return Some(false);
@@ -264,8 +272,7 @@ fn h264_sps_matches_profile(profile: VideoProfile, sps: &[u8]) -> bool {
                 }
             }
         }
-        Some(width == u32::from(profile.width())
-            && height == u32::from(profile.height()))
+        Some(width == u32::from(profile.width()) && height == u32::from(profile.height()))
     };
     parse().unwrap_or(false)
 }
@@ -295,14 +302,18 @@ pub fn validate_h264_avcc_access_unit(
         }
         let size = u32::from_be_bytes(access_unit[offset..offset + 4].try_into().unwrap()) as usize;
         offset += 4;
-        let end = offset.checked_add(size).ok_or(VideoPlaneError::InvalidLength)?;
+        let end = offset
+            .checked_add(size)
+            .ok_or(VideoPlaneError::InvalidLength)?;
         if size == 0 || end > access_unit.len() {
             return Err(VideoPlaneError::InvalidLength);
         }
         let nal = &access_unit[offset..end];
         let header = nal[0];
         let nal_type = header & 0x1f;
-        if nal.len() < 2 || header & 0x80 != 0 || !(1..=12).contains(&nal_type)
+        if nal.len() < 2
+            || header & 0x80 != 0
+            || !(1..=12).contains(&nal_type)
             || (matches!(nal_type, 5 | 7 | 8) && header & 0x60 == 0)
             || (matches!(nal_type, 6 | 9 | 12) && header & 0x60 != 0)
         {
@@ -313,23 +324,33 @@ pub fn validate_h264_avcc_access_unit(
                 // Constrained baseline permits I and P slices only; IDR slices must be I.
                 let (first_mb, slice_type) =
                     parse_h264_slice_start(&nal[1..]).ok_or(VideoPlaneError::InvalidHeader)?;
-                let allowed_slice = if nal_type == 5 { slice_type == 2 } else { matches!(slice_type, 0 | 2) };
-                if !allowed_slice || first_mb >= max_macroblocks
+                let allowed_slice = if nal_type == 5 {
+                    slice_type == 2
+                } else {
+                    matches!(slice_type, 0 | 2)
+                };
+                if !allowed_slice
+                    || first_mb >= max_macroblocks
                     || previous_first_mb.map_or(first_mb != 0, |previous| first_mb <= previous)
                 {
                     return Err(VideoPlaneError::InvalidHeader);
                 }
                 previous_first_mb = Some(first_mb);
                 if nal_type == 1 {
-                    if keyframe { return Err(VideoPlaneError::InvalidHeader); }
+                    if keyframe {
+                        return Err(VideoPlaneError::InvalidHeader);
+                    }
                     saw_delta = true;
                 } else {
-                    if !keyframe || !saw_sps || !saw_pps { return Err(VideoPlaneError::InvalidHeader); }
+                    if !keyframe || !saw_sps || !saw_pps {
+                        return Err(VideoPlaneError::InvalidHeader);
+                    }
                     saw_idr = true;
                 }
             }
             7 => {
-                if !keyframe || saw_sps
+                if !keyframe
+                    || saw_sps
                     || !h264_sps_matches_profile(VideoProfile::H264ConstrainedBaselineAvcc, nal)
                 {
                     return Err(VideoPlaneError::InvalidHeader);
@@ -337,7 +358,9 @@ pub fn validate_h264_avcc_access_unit(
                 saw_sps = true;
             }
             8 => {
-                if !keyframe || !saw_sps || saw_pps { return Err(VideoPlaneError::InvalidHeader); }
+                if !keyframe || !saw_sps || saw_pps {
+                    return Err(VideoPlaneError::InvalidHeader);
+                }
                 saw_pps = true;
             }
             // AUD must lead the access unit; SEI and filler may precede the primary slice.
@@ -348,7 +371,8 @@ pub fn validate_h264_avcc_access_unit(
         count += 1;
         offset = end;
     }
-    if count == 0 || (keyframe && (!saw_sps || !saw_pps || !saw_idr || saw_delta))
+    if count == 0
+        || (keyframe && (!saw_sps || !saw_pps || !saw_idr || saw_delta))
         || (!keyframe && (saw_idr || saw_sps || saw_pps || !saw_delta))
     {
         return Err(VideoPlaneError::InvalidHeader);
@@ -524,7 +548,9 @@ fn plane_status(result: Result<bool, VideoPlaneError>) -> i32 {
 #[no_mangle]
 pub extern "C" fn serein_core_video_receive_new(profile: u8) -> *mut SereinVideoReceive {
     match VideoProfile::from_wire(profile) {
-        Some(profile) => Box::into_raw(Box::new(SereinVideoReceive(VideoReceiveState::new(profile)))),
+        Some(profile) => Box::into_raw(Box::new(SereinVideoReceive(VideoReceiveState::new(
+            profile,
+        )))),
         None => core::ptr::null_mut(),
     }
 }
@@ -606,7 +632,9 @@ pub unsafe extern "C" fn serein_core_video_receive_accept(
             core::ptr::copy_nonoverlapping(decoded.payload.as_ptr(), output, decoded.payload.len());
         }
     } else {
-        unsafe { *payload_len_out = 0; }
+        unsafe {
+            *payload_len_out = 0;
+        }
     }
     status
 }
@@ -615,7 +643,9 @@ pub unsafe extern "C" fn serein_core_video_receive_accept(
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
-pub unsafe extern "C" fn serein_core_video_receive_note_failure(handle: *mut SereinVideoReceive) -> i32 {
+pub unsafe extern "C" fn serein_core_video_receive_note_failure(
+    handle: *mut SereinVideoReceive,
+) -> i32 {
     if handle.is_null() {
         return -1;
     }
@@ -627,7 +657,9 @@ pub unsafe extern "C" fn serein_core_video_receive_note_failure(handle: *mut Ser
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
-pub unsafe extern "C" fn serein_core_video_receive_status(handle: *const SereinVideoReceive) -> i32 {
+pub unsafe extern "C" fn serein_core_video_receive_status(
+    handle: *const SereinVideoReceive,
+) -> i32 {
     if handle.is_null() {
         return -1;
     }
@@ -651,7 +683,9 @@ pub unsafe extern "C" fn serein_core_video_receive_status(handle: *const SereinV
 /// # Safety
 /// `handle` must be live or null.
 #[no_mangle]
-pub unsafe extern "C" fn serein_core_video_receive_demand(handle: *const SereinVideoReceive) -> i32 {
+pub unsafe extern "C" fn serein_core_video_receive_demand(
+    handle: *const SereinVideoReceive,
+) -> i32 {
     if handle.is_null() {
         return -1;
     }
@@ -703,7 +737,10 @@ mod tests {
         assert_eq!(decoded.payload.len(), 32);
         assert_eq!(decoded.payload, vec![7u8; 32]);
         assert_eq!(decoded.profile.frames_per_second(), 15);
-        assert_eq!((decoded.profile.width(), decoded.profile.height()), (640, 480));
+        assert_eq!(
+            (decoded.profile.width(), decoded.profile.height()),
+            (640, 480)
+        );
     }
 
     #[test]
@@ -747,8 +784,13 @@ mod tests {
             let mut out = vec![0_u8; 16];
             assert_eq!(
                 serein_core_video_receive_accept(
-                    ptr, key.as_ptr(), key.len(), &mut payload_len, &mut keyframe,
-                    out.as_mut_ptr(), out.len()
+                    ptr,
+                    key.as_ptr(),
+                    key.len(),
+                    &mut payload_len,
+                    &mut keyframe,
+                    out.as_mut_ptr(),
+                    out.len()
                 ),
                 1
             );
@@ -756,14 +798,32 @@ mod tests {
             assert_eq!(serein_core_video_receive_note_failure(ptr), 1);
             assert_eq!(serein_core_video_receive_demand(ptr), 2);
             // A keyframe clears the failure demand and re-synchronises.
-            assert_eq!(serein_core_video_receive_accept(
-                ptr, key.as_ptr(), key.len(), &mut payload_len, &mut keyframe,
-                out.as_mut_ptr(), out.len()), 1);
+            assert_eq!(
+                serein_core_video_receive_accept(
+                    ptr,
+                    key.as_ptr(),
+                    key.len(),
+                    &mut payload_len,
+                    &mut keyframe,
+                    out.as_mut_ptr(),
+                    out.len()
+                ),
+                1
+            );
             // A long delta run asks for a periodic refresh.
             for _ in 0..MAX_DELTA_RUN {
-                assert_eq!(serein_core_video_receive_accept(
-                    ptr, delta.as_ptr(), delta.len(), &mut payload_len, &mut keyframe,
-                    out.as_mut_ptr(), out.len()), 1);
+                assert_eq!(
+                    serein_core_video_receive_accept(
+                        ptr,
+                        delta.as_ptr(),
+                        delta.len(),
+                        &mut payload_len,
+                        &mut keyframe,
+                        out.as_mut_ptr(),
+                        out.len()
+                    ),
+                    1
+                );
             }
             assert_eq!(serein_core_video_receive_demand(ptr), 3);
             assert_eq!(serein_core_video_receive_demand(std::ptr::null()), -1);
@@ -778,7 +838,11 @@ mod tests {
             Err(VideoPlaneError::InvalidLength)
         );
         assert_eq!(
-            encode_video_frame(VideoProfile::Vp8_640x480_15, false, &vec![0; MAX_VIDEO_FRAME_BYTES + 1]),
+            encode_video_frame(
+                VideoProfile::Vp8_640x480_15,
+                false,
+                &vec![0; MAX_VIDEO_FRAME_BYTES + 1]
+            ),
             Err(VideoPlaneError::InvalidLength)
         );
         // A keyframe above the profile's peak is a bug, not a frame to relay.
@@ -851,7 +915,10 @@ mod tests {
         // A well-formed frame of a profile this build does not run.
         let mut other = frame(true, 64);
         other[1] = 7;
-        assert_eq!(receive(&mut state, &other), Err(VideoPlaneError::UnknownProfile));
+        assert_eq!(
+            receive(&mut state, &other),
+            Err(VideoPlaneError::UnknownProfile)
+        );
     }
 
     #[test]
@@ -876,8 +943,12 @@ mod tests {
     fn sps(width_mbs: u32, references: u32) -> Vec<u8> {
         fn ue(bits: &mut Vec<bool>, value: u32) {
             let count = 32 - (value + 1).leading_zeros();
-            for _ in 1..count { bits.push(false); }
-            for index in (0..count).rev() { bits.push((value + 1) & (1 << index) != 0); }
+            for _ in 1..count {
+                bits.push(false);
+            }
+            for index in (0..count).rev() {
+                bits.push((value + 1) & (1 << index) != 0);
+            }
         }
         let mut bits = Vec::new();
         ue(&mut bits, 0); // seq_parameter_set_id
@@ -888,10 +959,15 @@ mod tests {
         ue(&mut bits, width_mbs - 1);
         ue(&mut bits, 30 - 1);
         bits.extend([true, false, false, false, true]); // progressive, no crop/VUI, stop bit
-        while bits.len() % 8 != 0 { bits.push(false); }
+        while bits.len() % 8 != 0 {
+            bits.push(false);
+        }
         let mut payload = vec![0x67, 66, 0xC0, 30];
         for byte in bits.chunks(8) {
-            payload.push(byte.iter().fold(0, |value, &bit| (value << 1) | u8::from(bit)));
+            payload.push(
+                byte.iter()
+                    .fold(0, |value, &bit| (value << 1) | u8::from(bit)),
+            );
         }
         payload
     }
@@ -905,9 +981,15 @@ mod tests {
         let h264 = VideoProfile::H264ConstrainedBaselineAvcc;
         assert_eq!(h264 as u8, 2);
         assert_eq!(VideoProfile::from_wire(2), Some(h264));
-        assert_eq!((h264.width(), h264.height(), h264.frames_per_second()), (640, 480, 15));
+        assert_eq!(
+            (h264.width(), h264.height(), h264.frames_per_second()),
+            (640, 480, 15)
+        );
         let valid_sps = sps(40, 1);
-        assert_eq!(valid_sps, &[0x67, 66, 0xC0, 30, 0xDA, 0x02, 0x80, 0xF4, 0x40]);
+        assert_eq!(
+            valid_sps,
+            &[0x67, 66, 0xC0, 30, 0xDA, 0x02, 0x80, 0xF4, 0x40]
+        );
         let key = encode_video_frame(h264, true, &avcc(&[valid_sps.as_slice(), PPS, IDR])).unwrap();
         let delta = encode_video_frame(h264, false, &avcc(&[DELTA])).unwrap();
         let mut state = VideoReceiveState::new(h264);
@@ -919,7 +1001,11 @@ mod tests {
         assert_eq!(receive(&mut state, &delta), Ok(false));
         assert_eq!(receive(&mut state, &key), Ok(true));
         // AUD first and SEI before the primary slice are allowed.
-        assert!(validate_h264_avcc_access_unit(&avcc(&[&[0x09, 0xF0], &[0x06, 0x05], DELTA]), false).is_ok());
+        assert!(validate_h264_avcc_access_unit(
+            &avcc(&[&[0x09, 0xF0], &[0x06, 0x05], DELTA]),
+            false
+        )
+        .is_ok());
     }
 
     #[test]
@@ -938,12 +1024,29 @@ mod tests {
         let valid_sps = sps(40, 1);
         assert!(bad(avcc(&[PPS, valid_sps.as_slice(), IDR]), true));
         assert!(bad(avcc(&[valid_sps.as_slice(), IDR]), true));
-        assert!(bad(avcc(&[valid_sps.as_slice(), valid_sps.as_slice(), PPS, IDR]), true));
+        assert!(bad(
+            avcc(&[valid_sps.as_slice(), valid_sps.as_slice(), PPS, IDR]),
+            true
+        ));
         assert!(bad(avcc(&[valid_sps.as_slice(), PPS, PPS, IDR]), true));
         assert!(bad(avcc(&[valid_sps.as_slice(), PPS, IDR, DELTA]), true));
         // Non-baseline profile_idc, unconstrained flags, wrong dimensions, and too many references.
-        assert!(bad(avcc(&[&[0x67, 77, 0x40, 30, 0xDA, 0x02, 0x80, 0xF4, 0x40], PPS, IDR]), true));
-        assert!(bad(avcc(&[&[0x67, 66, 0x00, 30, 0xDA, 0x02, 0x80, 0xF4, 0x40], PPS, IDR]), true));
+        assert!(bad(
+            avcc(&[
+                &[0x67, 77, 0x40, 30, 0xDA, 0x02, 0x80, 0xF4, 0x40],
+                PPS,
+                IDR
+            ]),
+            true
+        ));
+        assert!(bad(
+            avcc(&[
+                &[0x67, 66, 0x00, 30, 0xDA, 0x02, 0x80, 0xF4, 0x40],
+                PPS,
+                IDR
+            ]),
+            true
+        ));
         assert!(bad(avcc(&[&sps(20, 1), PPS, IDR]), true));
         assert!(bad(avcc(&[&sps(40, 2), PPS, IDR]), true));
         // A B slice and an IDR labelled as P are rejected.
@@ -966,7 +1069,10 @@ mod tests {
         // A relayed frame with a valid header but a bad AU is refused on decode too.
         let mut wire = vec![VIDEO_FRAME_VERSION, 2, 0];
         wire.extend_from_slice(&avcc(&[IDR]));
-        assert_eq!(decode_video_frame(&wire), Err(VideoPlaneError::InvalidHeader));
+        assert_eq!(
+            decode_video_frame(&wire),
+            Err(VideoPlaneError::InvalidHeader)
+        );
     }
 
     #[test]

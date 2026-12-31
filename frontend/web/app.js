@@ -1041,6 +1041,7 @@
   function callStagePhase() {
     if (!activeCallState) return callPreviewState ? 'ready' : 'idle';
     if (callLifecycle?.phase === 'reconnecting') return 'reconnecting';
+    if (callRoomSession?.committed) return 'connecting'; // Room-wide media readiness is not yet proven.
     if (callLifecycle?.phase === 'connected') return 'connected';
     const status = String(activeCallState.status || '');
     if (/DECLINED/.test(status)) return 'declined';
@@ -1087,7 +1088,7 @@
     $('callPreviewMode').hidden = true;
     $('callPreviewMinimize').hidden = !live;
     const roomReady = !!(window.SereinCore?.roomCallAvailable && window.SereinCallRoomSession?.create);
-    const canAdd = !!(live && callLifecycle?.phase === 'connected' && !activeCallState.ending && roomReady);
+    const canAdd = !!(live && callStagePhase() === 'connected' && !activeCallState.ending && roomReady);
     $('callHeaderAddPerson').disabled = !canAdd;
     $('callHeaderAddPerson').title = canAdd
       ? 'Add an accepted contact to this call'
@@ -1128,6 +1129,7 @@
   let pendingCallRejoinProof = null;
   let callMuted = false;
   let incomingCallState = null;
+  let pendingMicrophonePrompt = null;
   let callSessionTransport = null;
   let callSessionControl = null;
   let callControlConsumer = null;
@@ -1315,9 +1317,9 @@
     if (!active) return;
     bar.setAttribute('aria-label', 'Minimized active call');
     const elapsed = callLifecycle?.connectedElapsedMs;
-    $('callPreviewMiniBadge').textContent = callLifecycle?.phase === 'connected' ? 'Tap to return to call' : 'Call in progress';
+    $('callPreviewMiniBadge').textContent = callStagePhase() === 'connected' ? 'Tap to return to call' : 'Call in progress';
     $('callPreviewMiniTitle').textContent = `${callPreviewState.mediaKind === 2 ? 'Video call' : 'Audio call'} · ${callPreviewState.name}`;
-    $('callPreviewMiniDetail').textContent = `${activeCallState.status}${callLifecycle?.phase === 'connected' && typeof elapsed === 'number' ? ` · ${formatCallDuration(elapsed)}` : ''}`;
+    $('callPreviewMiniDetail').textContent = `${activeCallState.status}${callStagePhase() === 'connected' && typeof elapsed === 'number' ? ` · ${formatCallDuration(elapsed)}` : ''}`;
     $('callPreviewResume').textContent = 'Return to call';
     $('callPreviewDismiss').textContent = 'End';
     $('callPreviewDismiss').setAttribute('aria-label', 'End active call');
@@ -1531,7 +1533,7 @@
     const dialog = $('addPersonDialog');
     const root = $('addPersonPicker');
     if (!window.SereinAddPerson || !dialog || !root) { toast('Adding people to a call is not available in this build.'); return; }
-    const groupCallsAvailable = !!(activeCallState && callLifecycle?.phase === 'connected' && !activeCallState.ending
+    const groupCallsAvailable = !!(activeCallState && callStagePhase() === 'connected' && !activeCallState.ending
       && window.SereinCore?.roomCallAvailable && window.SereinCallRoomSession?.create);
     if (!addPersonPicker) addPersonPicker = window.SereinAddPerson.createPicker({
       document, root,
@@ -1805,7 +1807,8 @@
   }
   async function startRoomMediaPlane(call, snapshot) {
     const transport = callSessionTransport, session = callRoomSession;
-    if (!transport || !session || activeCallState !== call || call.ending) return;
+    if (!transport || !session?.committed || session.epoch !== snapshot.epoch
+        || activeCallState !== call || call.ending) return;
     stopRoomMediaPlane();
     const audioProfile = snapshot.audioProfile === 2 ? 2 : 1;
     const videoProfile = snapshot.videoProfile === 1 ? 1 : 0;
@@ -2027,6 +2030,7 @@
         };
       }
       media.started = true;
+      refreshWebCallControls();
       paintCallDock();
       renderCallVideoStage();
       if (call.mediaMode === 2 && videoProfile === 1) {
@@ -2156,20 +2160,12 @@
     stopCallVideoPlane();
     stopCallMediaReadiness();
     try { callSessionTransport?.clearCallTracks?.(call.callId); } catch { }
-    if (call.isGroupInvitee && callLifecycle && callLifecycle.phase !== 'connected') {
-      callLifecycleGate(lifecycle => {
-        lifecycle.peerIdentityVerified();
-        lifecycle.verifyMembershipEpoch(snapshot.epoch, snapshot.epoch);
-        lifecycle.confirmLayer1();
-        lifecycle.confirmLayer2();
-        lifecycle.confirmMutualMedia();
-        lifecycle.mediaReady();
-      });
-      startCallDuration();
-    }
+    // A committed key epoch is not evidence that any room participant has received media.
+    // Do not synthesize lifecycle confirmation or show a connected room from key staging alone.
+    stopCallDuration();
     setActiveCallStatus(
-      'CONNECTED · GROUP ROOM',
-      `Encrypted sender-key room epoch ${snapshot.epoch} active with ${snapshot.roster.length} participants (${snapshot.audioProfile === 2 ? 'PCM16' : 'Opus'}${snapshot.videoProfile === 1 ? ' + VP8' : ''}).`
+      'GROUP KEYS COMMITTED · MEDIA UNCONFIRMED',
+      `Room epoch ${snapshot.epoch} was committed for ${snapshot.roster.length} participants. Group media is starting; end-to-end media readiness has not been established.`
     );
     renderCallVideoStage();
     paintCallDock();
@@ -2842,7 +2838,7 @@
   function refreshWebCallControls() {
     const connected = callLifecycle?.phase === 'connected';
     const mute = $('callPreviewMute'), speaker = $('callPreviewSpeaker');
-    if (mute) { mute.disabled = !connected || (!callAudioSession?.started && !callRoomMedia?.started); mute.setAttribute('aria-pressed', callMuted ? 'true' : 'false'); mute.querySelector('small').textContent = callMuted ? 'Unmute' : 'Mute'; }
+    if (mute) { mute.disabled = !(connected || callRoomMedia?.started) || (!callAudioSession?.started && !callRoomMedia?.started); mute.setAttribute('aria-pressed', callMuted ? 'true' : 'false'); mute.querySelector('small').textContent = callMuted ? 'Unmute' : 'Mute'; }
     const pip = $('callPreviewPip'), remote = $('callVideoRemoteTile');
     if (pip) {
       const supported = document.pictureInPictureEnabled === true && typeof HTMLCanvasElement.prototype.captureStream === 'function'
@@ -2957,7 +2953,7 @@
       callMuted = callAudioSession?.started ? callAudioSession.setMuted(!callMuted) : !callMuted;
       refreshWebCallControls();
       if (activeCallState && callLifecycle?.phase === 'connected') {
-        setActiveCallStatus(callRoomSession?.committed ? 'CONNECTED · GROUP ROOM' : 'CONNECTED · ENCRYPTED AUDIO BOTH WAYS', callMuted ? 'Microphone muted: silence frames are still encrypted and published so the call stays live.' : 'Microphone unmuted: encrypted audio is flowing again.');
+        setActiveCallStatus(callRoomSession?.committed ? 'GROUP KEYS COMMITTED · MEDIA UNCONFIRMED' : 'CONNECTED · ENCRYPTED AUDIO BOTH WAYS', callMuted ? 'Microphone muted: silence frames are still encrypted and published so the call stays live.' : 'Microphone unmuted: encrypted audio is flowing again.');
       }
     } catch (error) { toast(error.message || 'Microphone mute could not be changed.'); }
   }
@@ -3309,6 +3305,19 @@
       && !!window.SereinVideoCapture?.probe?.().supported && !!window.SereinVideoRender?.probe?.().supported
       && !!(await window.SereinVideoSession?.probe?.())?.supported;
   }
+  async function requestCallMicrophone(dialog) {
+    pendingMicrophonePrompt?.abort();
+    const controller = new AbortController();
+    pendingMicrophonePrompt = controller;
+    const cancel = () => controller.abort();
+    dialog?.addEventListener('close', cancel, { once: true });
+    try {
+      return await window.SereinCallPermissions.requestCapture(1, window, { signal: controller.signal });
+    } finally {
+      dialog?.removeEventListener('close', cancel);
+      if (pendingMicrophonePrompt === controller) pendingMicrophonePrompt = null;
+    }
+  }
   async function startCallControl() {
     const contact = state.contacts.find(item => item.id === state.selected?.id);
     const button = $('callStartControl'), status = $('callControlStatus');
@@ -3330,7 +3339,7 @@
       if (!window.SereinCallPermissions?.requestCapture) throw new Error('The browser permission module is unavailable.');
       status.textContent = 'Requesting microphone access…';
       // Never open a camera before endpoint verification and video track authorization.
-      await window.SereinCallPermissions.requestCapture(1);
+      await requestCallMicrophone($('callReadinessDialog'));
     } catch (error) {
       status.textContent = error.message || 'Could not request media permissions.';
       button.disabled = false;
@@ -3597,7 +3606,7 @@
       if (incomingCallState !== invite || activeCallState) return;
       if (!window.SereinCallPermissions?.requestCapture) throw new Error('The browser permission module is unavailable.');
       $('incomingCallStatus').textContent = 'Requesting microphone access…';
-      await window.SereinCallPermissions.requestCapture(1);
+      await requestCallMicrophone($('callIncomingDialog'));
       if (incomingCallState !== invite || activeCallState || callSessionControl !== control) return;
       $('incomingCallStatus').textContent = 'Claiming this device’s answer through the authenticated QUIC hub…';
       const contact = invite.contact;
@@ -3652,11 +3661,13 @@
   }
   async function declineIncomingCall() {
     const invite = incomingCallState; if (!invite) return;
+    pendingMicrophonePrompt?.abort();
     const button = $('callDeclineIncoming'); button.disabled = true;
     try { await ensureCallSession(); await callSessionControl.declineInvite(invite); stopIncomingRingtone('declined'); $('incomingCallStatus').textContent = 'Decline sent securely through QUIC/MOQT.'; $('callIncomingDialog').close(); incomingCallState = null; }
     catch (error) { $('incomingCallStatus').textContent = `Decline was not sent: ${error.message || 'QUIC transport unavailable'}`; button.disabled = false; }
   }
   function clearCallPreview() {
+    pendingMicrophonePrompt?.abort();
     void stopCallPip();
     callPreviewState = null;
     destroyCallVideoStage();

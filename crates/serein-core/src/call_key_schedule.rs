@@ -21,10 +21,14 @@ const KEY_BYTES: usize = 32;
 const LAYER1_INFO: &[u8] = b"Serein/call-media/key-schedule/v1/layer1\0";
 const LAYER2_INFO: &[u8] = b"Serein/call-media/key-schedule/v1/layer2\0";
 const CONTEXT_DOMAIN: &[u8] = b"Serein/call-media/key-schedule/v1/context\0";
+const V2_LAYER1_INFO: &[u8] = b"Serein/call-media/key-schedule/v2/layer1-aes256gcm\0";
+const V2_LAYER2_INFO: &[u8] = b"Serein/call-media/key-schedule/v2/layer2-chacha20poly1305\0";
+const V2_CONTEXT_DOMAIN: &[u8] = b"Serein/call-media/key-schedule/v2/context\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CallKeyScheduleError {
     InvalidInput,
+    UnsupportedSuite,
     KdfFailure,
 }
 
@@ -32,6 +36,7 @@ impl core::fmt::Display for CallKeyScheduleError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidInput => f.write_str("invalid call key-schedule input"),
+            Self::UnsupportedSuite => f.write_str("unsupported or unimplemented call cipher suite"),
             Self::KdfFailure => f.write_str("call key derivation failed"),
         }
     }
@@ -118,6 +123,71 @@ pub fn derive_call_layer_secrets(
         &mut layer2,
     )?;
 
+    Ok(CallLayerSecrets { layer1, layer2 })
+}
+
+/// Derive independent Layer 1 and Layer 2 call-media secrets for an explicit,
+/// implemented call cipher suite.
+///
+/// For [`crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL`], this
+/// delegates directly to [`derive_call_layer_secrets`] so the v1 derivation and
+/// OpenSSL HKDF-SHA256 interoperability vector remain byte-identical. Reserved
+/// or unknown suites fail closed with [`CallKeyScheduleError::UnsupportedSuite`].
+pub fn derive_call_layer_secrets_for_suite(
+    cipher_suite: u16,
+    layer1_shared_secret: &[u8; KEY_BYTES],
+    layer2_shared_secret: &[u8; KEY_BYTES],
+    call_id: &[u8; 16],
+    membership_epoch: u64,
+    transcript_hash: &[u8; 32],
+    relay_nonce: &[u8; 32],
+) -> Result<CallLayerSecrets, CallKeyScheduleError> {
+    crate::call_suite::require_implemented(cipher_suite)
+        .map_err(|_| CallKeyScheduleError::UnsupportedSuite)?;
+    if cipher_suite == crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL {
+        return derive_call_layer_secrets(
+            layer1_shared_secret,
+            layer2_shared_secret,
+            call_id,
+            membership_epoch,
+            transcript_hash,
+            relay_nonce,
+        );
+    }
+    if all_zero(layer1_shared_secret)
+        || all_zero(layer2_shared_secret)
+        || layer1_shared_secret == layer2_shared_secret
+        || all_zero(call_id)
+        || membership_epoch == 0
+        || all_zero(transcript_hash)
+        || all_zero(relay_nonce)
+    {
+        return Err(CallKeyScheduleError::InvalidInput);
+    }
+    let mut context_salt = Zeroizing::new([0_u8; 32]);
+    let mut digest = Sha256::new();
+    digest.update(V2_CONTEXT_DOMAIN);
+    digest.update(cipher_suite.to_be_bytes());
+    digest.update(call_id);
+    digest.update(membership_epoch.to_be_bytes());
+    digest.update(transcript_hash);
+    digest.update(relay_nonce);
+    context_salt.copy_from_slice(&digest.finalize());
+
+    let mut layer1 = Zeroizing::new([0_u8; KEY_BYTES]);
+    let mut layer2 = Zeroizing::new([0_u8; KEY_BYTES]);
+    expand_secret(
+        layer1_shared_secret,
+        &context_salt,
+        V2_LAYER1_INFO,
+        &mut layer1,
+    )?;
+    expand_secret(
+        layer2_shared_secret,
+        &context_salt,
+        V2_LAYER2_INFO,
+        &mut layer2,
+    )?;
     Ok(CallLayerSecrets { layer1, layer2 })
 }
 
@@ -259,5 +329,62 @@ mod tests {
             derive_call_layer_secrets(&first, &second, &call, 1, &transcript, &[0; 32]).err(),
             Some(CallKeyScheduleError::InvalidInput)
         );
+    }
+
+    #[test]
+    fn suite_aware_key_schedule_separates_v1_and_v2_and_rejects_unknown_suites() {
+        let (first, second, call, transcript, nonce) = inputs();
+        let legacy =
+            derive_call_layer_secrets(&first, &second, &call, 1, &transcript, &nonce).unwrap();
+        let suite_v1 = derive_call_layer_secrets_for_suite(
+            crate::call_suite::CALL_SUITE_LEGACY_V1_AES256GCM_DUAL,
+            &first,
+            &second,
+            &call,
+            1,
+            &transcript,
+            &nonce,
+        )
+        .unwrap();
+        let suite_v2 = derive_call_layer_secrets_for_suite(
+            crate::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305,
+            &first,
+            &second,
+            &call,
+            1,
+            &transcript,
+            &nonce,
+        )
+        .unwrap();
+        assert_eq!(suite_v1.layer1(), legacy.layer1());
+        assert_eq!(suite_v1.layer2(), legacy.layer2());
+        assert_ne!(suite_v2.layer1(), suite_v2.layer2());
+        assert_ne!(suite_v2.layer1(), legacy.layer1());
+        assert_ne!(suite_v2.layer2(), legacy.layer2());
+        // Unknown suite IDs must fail closed.
+        assert_eq!(
+            derive_call_layer_secrets_for_suite(99, &first, &second, &call, 1, &transcript, &nonce)
+                .err(),
+            Some(CallKeyScheduleError::UnsupportedSuite)
+        );
+    }
+
+    #[test]
+    fn call_key_schedule_domains_do_not_collide_with_chat_ratchet_labels() {
+        // Ensures call media secrets remain domain-separated from the messaging ratchets.
+        assert!(!LAYER1_INFO.contains(&b'm'));
+        assert!(LAYER1_INFO.starts_with(b"Serein/call-media/key-schedule/v1/"));
+        assert!(LAYER2_INFO.starts_with(b"Serein/call-media/key-schedule/v1/"));
+        assert!(CONTEXT_DOMAIN.starts_with(b"Serein/call-media/key-schedule/v1/"));
+        assert_ne!(LAYER1_INFO, LAYER2_INFO);
+        let (first, second, call, transcript, nonce) = inputs();
+        let call_keys =
+            derive_call_layer_secrets(&first, &second, &call, 1, &transcript, &nonce).unwrap();
+        let (chat_send, chat_recv) =
+            crate::ratchet::derive_directional_chains(&first, &call, 0).unwrap();
+        assert_ne!(call_keys.layer1(), &chat_send);
+        assert_ne!(call_keys.layer2(), &chat_recv);
+        assert_ne!(call_keys.layer1(), &chat_recv);
+        assert_ne!(call_keys.layer2(), &chat_send);
     }
 }

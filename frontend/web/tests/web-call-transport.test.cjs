@@ -31,10 +31,10 @@ test('ticket is requested only after the pinned endpoint binding verifies, and n
 test('device authentication precedes microphone prompts', () => {
   const app = read('frontend/web/app.js');
   for (const handler of ['startCallControl', 'answerIncomingCall']) {
-    const body = app.match(new RegExp(`async function ${handler}\\(\\)\\s*\\{([\\s\\S]*?)\\n  \\}`));
+    const body = app.match(new RegExp(`async function ${handler}\\([^\\n]*\\)\\s*\\{([\\s\\S]*?)\\n  \\}`));
     assert.ok(body, `${handler} exists`);
     const transport = body[1].indexOf('await ensureCallSession()');
-    const capture = body[1].indexOf('requestCapture(1)');
+    const capture = body[1].indexOf('requestCallMicrophone(');
     assert.ok(transport >= 0 && capture > transport, `${handler} opens QUIC before microphone access`);
   }
 });
@@ -43,7 +43,7 @@ test('app uses browser transport and checks availability before requesting captu
   const start = app.match(/async function startCallControl\(\)\s*\{([\s\S]*?)\n  \}/);
   assert.ok(start, 'the outgoing request handler exists');
   const availability = start[1].indexOf('transportAvailability?.ready');
-  const capture = start[1].indexOf('requestCapture(1)');
+  const capture = start[1].indexOf('requestCallMicrophone(');
   assert.ok(availability >= 0 && capture > availability, 'check transport availability before microphone access');
   assert.match(html, /web-call-transport\.js/);
   assert.doesNotMatch(html, /native-call-transport\.js/);

@@ -1,5 +1,5 @@
 'use strict';
-// Regression tests for SereinCallRoomSession and Web calling fixes (NOT run in this session).
+// Regression tests for SereinCallRoomSession and calling safeguards.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -64,7 +64,7 @@ test('deterministic leader selects smallest device UUID regardless of input orde
 
 test('room session enforces predecessor envelope epoch vs target handshake epoch and uses exact named core options', () => {
   const src = read('frontend/web/call-room-session.js');
-  assert.match(src, /envelopeMembershipEpoch\s*:\s*(?:stage\.)?predecessorEpoch/);
+  assert.match(src, /envelopeMembershipEpoch\s*:\s*(?:stage\.|current\.)?predecessorEpoch/);
   assert.match(src, /stage\(\{\s*candidateBody/);
   assert.match(src, /wrapFor\(\{\s*peerDeviceId/);
   assert.match(src, /installFrom\(\{\s*peerDeviceId/);
@@ -79,7 +79,7 @@ test('abortStage clears staged epoch without dropping active committed room stat
   const src = read('frontend/web/call-room-session.js');
   const abortBody = src.match(/function abortStage\([\s\S]*?\n    \}/);
   assert.ok(abortBody, 'abortStage exists');
-  assert.match(abortBody[0], /runtime\?\.abort/);
+  assert.match(abortBody[0], /if \(stage && runtime\)[\s\S]*?runtime\.abort/);
   assert.match(abortBody[0], /clearStage\(\)/);
   assert.doesNotMatch(abortBody[0], /activeTip\s*=\s*null/);
 });
@@ -99,8 +99,51 @@ test('Web calling fixes for ring nonces, video validation, wire timestamp, and s
   assert.match(coreBridge, /decodeRoomMediaObject/);
   assert.match(coreBridge, /createRoomPacketReassembler/);
   assert.match(videoMedia, /Number\(timestamp\)/);
-  assert.match(videoSession, /receive\(framed,\s*/);
+  assert.match(videoSession, /function receive\(bytes,\s*wireTimestampUs/);
   assert.match(app, /'reconnecting'/);
   assert.match(app, /callSecurityLabel/);
   assert.doesNotMatch(security, /no calling companion exists|video is not implemented/i);
+});
+
+test('a committed room epoch does not fabricate mutual media or Connected', () => {
+  const app = read('frontend/web/app.js');
+  const start = app.indexOf('async function onRoomCommitted(');
+  const end = app.indexOf('function sameSigningJwk(', start);
+  assert.ok(start >= 0 && end > start);
+  const body = app.slice(start, end);
+  assert.match(body, /GROUP KEYS COMMITTED · MEDIA UNCONFIRMED/);
+  assert.doesNotMatch(body, /confirmMutualMedia\(|lifecycle\.mediaReady\(|CONNECTED · GROUP ROOM/);
+  assert.match(app, /if \(callRoomSession\?\.committed\) return 'connecting'/);
+  const android = read('apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallController.java');
+  const begin = android.indexOf('private void onRoomCommitted(');
+  const finish = android.indexOf('private void startRoomAudio(', begin);
+  assert.ok(begin >= 0 && finish > begin);
+  assert.doesNotMatch(android.slice(begin, finish), /confirmMutualMedia\(|callLifecycle\.mediaReady\(/);
+  assert.match(android.slice(begin, finish), /media connectivity is not yet confirmed/);
+});
+
+test('iOS room setup never turns local send and one received frame into group readiness', () => {
+  const coordinator = read('apps/ios/SereinChat/SereinCallCoordinator.swift');
+  const commit = coordinator.slice(coordinator.indexOf('private func handleRoomCommitted('), coordinator.indexOf('private func startRoomAudioTracks('));
+  assert.match(commit, /phase = \.connecting/);
+  assert.match(commit, /mediaConnected = false/);
+  const observed = coordinator.slice(coordinator.indexOf('private func announceRoomConnectedIfReady()'), coordinator.indexOf('private func stopRoomAudio()', coordinator.indexOf('private func announceRoomConnectedIfReady()')));
+  assert.match(observed, /peer receipt and group-wide readiness are not confirmed/);
+  assert.doesNotMatch(observed, /phase = \.connected|mediaConnected = true/);
+  const view = read('apps/ios/SereinChat/SereinCallView.swift');
+  assert.match(view, /calls\.phase == \.connected \|\| calls\.groupAudioActive/);
+  assert.match(coordinator, /else if groupAudioActive\s*\{\s*muted = value/);
+});
+
+
+test('iOS resumes only the current committed room after audio interruption', () => {
+  const source = read('apps/ios/SereinChat/SereinCallCoordinator.swift');
+  const activated = source.slice(source.indexOf('func audioSessionActivated()'), source.indexOf('func audioSessionDeactivated()'));
+  assert.match(activated, /if let room = activeRoomCommit, isGroupCall/);
+  assert.match(activated, /if !roomAudioStarted \{ startRoomAudioTracks\(room\) \}/);
+  const pairwise = source.slice(source.indexOf('private func startAudioIfPossible()'), source.indexOf('private func beginMediaReadiness()'));
+  assert.match(pairwise, /guard !isGroupCall, activeRoomCommit == nil/);
+  assert.match(source, /roomTrackGeneration == trackGeneration/);
+  assert.match(source, /roomTrackGeneration == captureGeneration/);
+  assert.match(source, /activeRoomCommit = nil/);
 });

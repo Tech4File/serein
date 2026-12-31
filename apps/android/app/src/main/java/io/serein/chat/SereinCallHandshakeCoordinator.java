@@ -27,6 +27,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
     private final long membershipEpoch;
     private final long envelopeMembershipEpoch;
     private final byte[] roomCommitment;
+    private final int cipherSuite;
     private int videoProfile;
     private int mediaProfile;
     private final int localVideoCapabilities;
@@ -76,6 +77,22 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
             byte[] relayNonce, byte[] localSigningPublicSec1,
             PrivateKey localSigningPrivateKey, byte[] peerSigningPublicSec1,
             int localPlatform, int peerPlatform, int localVideoCapabilities) {
+        this(callId, localDeviceId, peerDeviceId, membershipEpoch, envelopeMembershipEpoch, roomCommitment,
+                mediaMode, mediaProfile, SereinCoreNative.CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305, initiator,
+                relayNonce, localSigningPublicSec1, localSigningPrivateKey, peerSigningPublicSec1,
+                localPlatform, peerPlatform, localVideoCapabilities);
+    }
+
+    SereinCallHandshakeCoordinator(UUID callId, UUID localDeviceId, UUID peerDeviceId,
+            long membershipEpoch, long envelopeMembershipEpoch, byte[] roomCommitment,
+            int mediaMode, int mediaProfile, int cipherSuite, boolean initiator,
+            byte[] relayNonce, byte[] localSigningPublicSec1,
+            PrivateKey localSigningPrivateKey, byte[] peerSigningPublicSec1,
+            int localPlatform, int peerPlatform, int localVideoCapabilities) {
+        if (!SereinCoreNative.isCallSuiteImplemented(cipherSuite)) {
+            throw new IllegalArgumentException("Requested call cipher suite is unknown or unsupported in this build.");
+        }
+        this.cipherSuite = cipherSuite;
         if (callId == null || localDeviceId == null || peerDeviceId == null || localDeviceId.equals(peerDeviceId)
                 || membershipEpoch <= 0 || envelopeMembershipEpoch <= 0 || (mediaMode != 1 && mediaMode != 2)
                 || (roomCommitment != null && (roomCommitment.length != 32 || allZero(roomCommitment)))
@@ -226,6 +243,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         return !closed && ready ? established : null;
     }
     synchronized int videoProfile() { return isReady() ? videoProfile : 0; }
+    synchronized int cipherSuite() { return cipherSuite; }
     synchronized boolean isReady() { return !closed && ready; }
     synchronized long membershipEpoch() { return membershipEpoch; }
 
@@ -240,12 +258,12 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         byte[] responderL1 = initiator ? peerLayer1 : localLayer1;
         byte[] responderL2 = initiator ? peerLayer2 : localLayer2;
         transcript = roomCommitment != null
-                ? SereinCoreNative.createCallHandshakeTranscriptForRoom(callIdBytes, membershipEpoch, relayNonce, mediaProfile, roomCommitment,
+                ? SereinCoreNative.createCallHandshakeTranscriptForRoomWithSuite(callIdBytes, membershipEpoch, relayNonce, mediaProfile, cipherSuite, roomCommitment,
                     initiatorId, initiatorL1, initiatorL2,
                     initiator ? localSigningPublicSec1 : peerSigningPublicSec1,
                     responderId, responderL1, responderL2,
                     initiator ? peerSigningPublicSec1 : localSigningPublicSec1)
-                : SereinCoreNative.createCallHandshakeTranscript(callIdBytes, membershipEpoch, relayNonce, mediaProfile,
+                : SereinCoreNative.createCallHandshakeTranscriptWithSuite(callIdBytes, membershipEpoch, relayNonce, mediaProfile, cipherSuite,
                     initiatorId, initiatorL1, initiatorL2,
                     initiator ? localSigningPublicSec1 : peerSigningPublicSec1,
                     responderId, responderL1, responderL2,

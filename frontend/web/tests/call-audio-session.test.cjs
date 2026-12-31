@@ -447,8 +447,8 @@ test('cross-client regressions: capture is cancellation-aware and connected foll
   const audio = read('frontend/web/call-audio-session.js');
   const app = read('frontend/web/app.js');
   const ios = read('apps/ios/SereinChat/SereinCallCoordinator.swift');
-  assert.match(audio, /if \(closed\) \{ for \(const track of nextStream\.getTracks\(\)\) track\.stop\(\)/);
-  assert.match(audio, /await context\.resume\(\);\s*requireOpen\(\)/);
+  assert.match(audio, /duringStartup\([\s\S]*?getUserMedia[\s\S]*?late\?\.getTracks\(\)[\s\S]*?track\.stop\(\)/);
+  assert.match(audio, /await duringStartup\(\(\) => context\.resume\(\)\);\s*requireOpen\(\)/);
   assert.match(app, /await startCallMediaReadiness\(call\);[\s\S]{0,220}await session\.start\(\)/);
   assert.match(app, /pendingCallMediaDeclaration/);
   const connected = ios.slice(ios.indexOf('private func markMediaConnected()'), ios.indexOf('var connectedElapsed:'));
@@ -479,9 +479,11 @@ test('stopping while microphone permission is pending closes the late capture', 
   while (request < 2) await new Promise(resolve => setImmediate(resolve));
   session.handleTrackEvent({ kind: 'subscribe_ok', stream_id: 2, track_alias: 5 });
   await requested;
+  const rejected = assert.rejects(starting, /closed/);
   await session.stop();
+  await rejected; // Do not wait for an unresolved browser permission prompt.
   resolveCapture({ getTracks: () => [{ stop() { stopped = true; } }] });
-  await assert.rejects(starting, /closed/);
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(stopped, true);
   assert.equal(context.workletNode, undefined);
 });
@@ -520,4 +522,70 @@ test('PCM capture converts float samples at full amplitude and keeps phase acros
   assert.equal(clearFrames[0].readInt16LE(0), 16384);
   assert.equal(clearFrames[0].readInt16LE(638), 16384);
   await audio.stop();
+});
+
+function cancellationFixture(context, overrides = {}) {
+  let requests = 0;
+  const transport = { async requestTrack() { return { request_stream_id: ++requests }; }, async sendMediaPacket() {} };
+  const options = {
+    core: { async createCallPacketReassembler() { return { close() {} }; } }, transport,
+    handshake: { mediaReady: true, mediaSession() { return {}; } },
+    callId: '123e4567-e89b-42d3-a456-426614174000', membershipEpoch: 1,
+    localDeviceId: '123e4567-e89b-42d3-a456-426614174001', peerDeviceId: '123e4567-e89b-42d3-a456-426614174002',
+    initiator: true, audioProfile: 2, ...overrides,
+  };
+  return { session: context.SereinCallAudioSession.create(options), get requests() { return requests; } };
+}
+async function authorizeFixture(fixture) {
+  while (fixture.requests < 1) await new Promise(resolve => setImmediate(resolve));
+  fixture.session.handleTrackEvent({ kind: 'publish_ok', stream_id: 1 });
+  while (fixture.requests < 2) await new Promise(resolve => setImmediate(resolve));
+  fixture.session.handleTrackEvent({ kind: 'subscribe_ok', stream_id: 2, track_alias: 5 });
+}
+
+test('audio stop settles startup while a reassembler is stalled and closes the late handle', async () => {
+  const context = loadAudioSession(); let resolveCore, closed = 0;
+  const waiting = new Promise(resolve => { resolveCore = resolve; });
+  const fixture = cancellationFixture(context, { core: { createCallPacketReassembler: () => waiting } });
+  const starting = fixture.session.start(); await new Promise(resolve => setImmediate(resolve));
+  const rejected = assert.rejects(starting, /closed/); await fixture.session.stop(); await rejected;
+  resolveCore({ close() { closed++; } }); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closed, 1); assert.equal(fixture.requests, 0); assert.equal(context.mediaOptions, undefined);
+});
+
+test('audio stop settles a stalled track request without requesting microphone access', async () => {
+  const context = loadAudioSession(); let resolveRequest;
+  const waiting = new Promise(resolve => { resolveRequest = resolve; });
+  const fixture = cancellationFixture(context, { transport: { requestTrack: () => waiting, async sendMediaPacket() {} } });
+  const starting = fixture.session.start(); await new Promise(resolve => setImmediate(resolve));
+  const rejected = assert.rejects(starting, /closed/); await fixture.session.stop(); await rejected;
+  resolveRequest({ request_stream_id: 1 }); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(context.mediaOptions, undefined);
+});
+
+test('audio stop cancels a stalled AudioContext resume and stops an already opened microphone', async () => {
+  const context = loadAudioSession(); let resumeCalled, resolveResume;
+  const called = new Promise(resolve => { resumeCalled = resolve; });
+  const resume = new Promise(resolve => { resolveResume = resolve; });
+  const factory = () => { const audio = new context.AudioContext(); audio.resume = () => { resumeCalled(); return resume; }; return audio; };
+  const fixture = cancellationFixture(context, { audioContextFactory: factory });
+  const starting = fixture.session.start(); await authorizeFixture(fixture); await called;
+  const rejected = assert.rejects(starting, /closed/); await fixture.session.stop(); await rejected;
+  assert.equal(context.trackStopped, true); assert.equal(context.audioContextClosed, true);
+  resolveResume(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(context.workletNode, undefined);
+});
+
+test('audio stop bounds stalled encoder flush and AudioContext close after stopping capture', async () => {
+  const context = loadAudioSession(); let closedEncoder = false;
+  context.setTimeout = (callback, ms) => setTimeout(callback, ms === 1000 ? 5 : ms);
+  const factory = () => { const audio = new context.AudioContext(); audio.close = () => new Promise(() => {}); return audio; };
+  const fixture = cancellationFixture(context, { audioProfile: 1, audioContextFactory: factory });
+  const starting = fixture.session.start(); await authorizeFixture(fixture); await starting;
+  context.encoder.flush = () => new Promise(() => {});
+  context.encoder.close = () => { closedEncoder = true; };
+  const first = fixture.session.stop(), second = fixture.session.stop();
+  assert.equal(context.trackStopped, true, 'microphone stops before waiting on codec or context');
+  await Promise.all([first, second]);
+  assert.equal(closedEncoder, true); assert.equal(fixture.session.started, false);
 });

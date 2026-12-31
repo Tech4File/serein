@@ -15,7 +15,7 @@ const vm = require('node:vm');
 const root = path.resolve(__dirname, '../../..');
 
 function load() {
-  const context = { Object, RangeError, TypeError, String, Array, console };
+  const context = { Object, RangeError, TypeError, String, Array, console, setTimeout, clearTimeout };
   context.globalThis = context;
   vm.runInNewContext(
     fs.readFileSync(path.join(root, 'frontend/web/call-permissions.js'), 'utf8'),
@@ -143,4 +143,45 @@ test('capture denial and missing tracks fail closed and do not retain capture', 
   await assert.rejects(api.requestCapture(1, missing), /usable track/);
   assert.equal(stopped, true);
   await assert.rejects(api.requestCapture(1, {isSecureContext: false}), /secure HTTPS/);
+});
+
+test('aborting a pending permission settles immediately and stops a late stream', async () => {
+  const api = load(); const controller = new AbortController(); let resolveStream, stops = 0;
+  const wait = new Promise(resolve => { resolveStream = resolve; });
+  const environment = { isSecureContext: true, navigator: { mediaDevices: { getUserMedia: () => wait } } };
+  const pending = api.requestCapture(1, environment, { signal: controller.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  const rejected = assert.rejects(pending, /cancelled/); controller.abort(); await rejected;
+  resolveStream({ getTracks: () => [{ stop() { stops++; } }, { stop() { stops++; } }] });
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(stops, 2);
+});
+
+test('permission timeout settles and disposes any later microphone grant', async () => {
+  const api = load(); let resolveStream, stopped = 0;
+  const environment = { isSecureContext: true, navigator: { mediaDevices: { getUserMedia: () => new Promise(resolve => { resolveStream = resolve; }) } } };
+  await assert.rejects(api.requestCapture(1, environment, { timeoutMs: 100 }), /timed out/);
+  resolveStream({ getTracks: () => [{ stop() { stopped++; } }] });
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(stopped, 1);
+});
+
+test('pre-aborted requests never open a microphone, and ended tracks are not grants', async () => {
+  const api = load(); const controller = new AbortController(); controller.abort(); let opens = 0, stops = 0;
+  const environment = { isSecureContext: true, navigator: { mediaDevices: { getUserMedia: async () => {
+    opens++; const track = { readyState: 'ended', stop() { stops++; } };
+    return { getTracks: () => [track], getAudioTracks: () => [track] };
+  } } } };
+  await assert.rejects(api.requestCapture(1, environment, { signal: controller.signal }), /cancelled/);
+  assert.equal(opens, 0);
+  await assert.rejects(api.requestCapture(1, environment), /usable track/);
+  assert.equal(opens, 1); assert.equal(stops, 1);
+});
+
+test('one failed track stop does not prevent cleanup of remaining tracks', async () => {
+  const api = load(); let stopped = false;
+  const track = { stop() { throw new Error('already gone'); } };
+  const environment = { isSecureContext: true, navigator: { mediaDevices: { getUserMedia: async () => ({
+    getAudioTracks: () => [track], getVideoTracks: () => [],
+    getTracks: () => [track, { stop() { stopped = true; } }],
+  }) } } };
+  await api.requestCapture(1, environment); assert.equal(stopped, true);
 });

@@ -214,10 +214,15 @@ impl WebTransportMoq {
         {
             return Err(CarrierError::TooLarge);
         }
-        if !self.incoming.contains_key(&physical) && (
-            self.incoming.len() >= crate::quic_moq::MAX_MOQT_REQUEST_IDS_PER_SESSION
-            || self.incoming.keys().filter(|&&id| !self.incoming_request_complete(id)).count() >= MAX_PENDING_STREAMS
-        ) {
+        if !self.incoming.contains_key(&physical)
+            && (self.incoming.len() >= crate::quic_moq::MAX_MOQT_REQUEST_IDS_PER_SESSION
+                || self
+                    .incoming
+                    .keys()
+                    .filter(|&&id| !self.incoming_request_complete(id))
+                    .count()
+                    >= MAX_PENDING_STREAMS)
+        {
             return Err(CarrierError::TooManyStreams);
         }
         let stream = self.incoming.entry(physical).or_insert_with(|| Incoming {
@@ -256,7 +261,10 @@ impl WebTransportMoq {
         stream.delivered = delivered
             .checked_add(bytes.len() as u64)
             .ok_or(CarrierError::TooLarge)?;
-        if bytes.is_empty() && stream.reassembler.is_finished() && self.moqt.incoming_request_complete(logical) {
+        if bytes.is_empty()
+            && stream.reassembler.is_finished()
+            && self.moqt.incoming_request_complete(logical)
+        {
             return Ok(Vec::new()); // late retransmission of a retired request
         }
         self.moqt
@@ -264,7 +272,9 @@ impl WebTransportMoq {
             .map_err(CarrierError::Moqt)
     }
     pub fn incoming_request_complete(&self, physical: u64) -> bool {
-        self.map.logical_stream(physical).is_some_and(|logical| self.moqt.incoming_request_complete(logical))
+        self.map
+            .logical_stream(physical)
+            .is_some_and(|logical| self.moqt.incoming_request_complete(logical))
     }
 
     pub fn phase(&self) -> moqt::SessionPhase {

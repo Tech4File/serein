@@ -22,8 +22,10 @@
 //! The queue is a pure data structure with an injected `now`, so the timing rules are tested
 //! without sleeping; [`RetryQueue::drive`] is the async loop that a server joins at startup.
 
-use crate::push_delivery::{DeliveredWakeup, PushDeliveryError, PushTransport, RingingReport};
 use crate::call_hub::PushPlatform;
+#[cfg(test)]
+use crate::push_delivery::{DeliveredWakeup, PushTransport};
+use crate::push_delivery::{PushDeliveryError, RingingReport};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -132,7 +134,11 @@ impl RetryQueue {
             if delivered.contains(device_id) {
                 continue;
             }
-            let Some(nonce_b64) = nonces.iter().find(|(id, _)| id == device_id).map(|(_, n)| n.clone()) else {
+            let Some(nonce_b64) = nonces
+                .iter()
+                .find(|(id, _)| id == device_id)
+                .map(|(_, n)| n.clone())
+            else {
                 continue;
             };
             self.stats.queued += 1;
@@ -173,7 +179,9 @@ impl RetryQueue {
         let stale: Vec<Uuid> = self
             .pending
             .iter()
-            .filter(|(_, entry)| now.saturating_sub(entry.first_attempt_epoch_secs) >= RING_FRESHNESS_SECS)
+            .filter(|(_, entry)| {
+                now.saturating_sub(entry.first_attempt_epoch_secs) >= RING_FRESHNESS_SECS
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in stale {
@@ -195,7 +203,12 @@ impl RetryQueue {
     ///
     /// Returns `true` when the entry left the queue. A failure that is still retryable stays,
     /// with its next attempt pushed back; a success or a terminal failure leaves.
-    pub fn finish(&mut self, entry: &PendingRing, outcome: Result<(), PushDeliveryError>, now: u64) -> bool {
+    pub fn finish(
+        &mut self,
+        entry: &PendingRing,
+        outcome: Result<(), PushDeliveryError>,
+        now: u64,
+    ) -> bool {
         // Delivery can finish after another invitation supersedes this device's
         // queue slot. Never remove or reschedule the replacement.
         if self.pending.get(&entry.device_id) != Some(entry) {
@@ -239,7 +252,12 @@ impl RetryQueue {
     /// One step of the loop: expire, then attempt everything due. Returns the wake-ups that
     /// were accepted on this pass, which the caller records exactly as it records first
     /// attempts, so a retried ring produces a claimable nonce.
-    pub fn drain(&mut self, transport: &dyn PushTransport, now: u64) -> Vec<(Uuid, Vec<DeliveredWakeup>)> {
+    #[cfg(test)]
+    pub fn drain(
+        &mut self,
+        transport: &dyn PushTransport,
+        now: u64,
+    ) -> Vec<(Uuid, Vec<DeliveredWakeup>)> {
         self.expire(now);
         let mut by_call: BTreeMap<Uuid, Vec<DeliveredWakeup>> = BTreeMap::new();
         for entry in self.due(now) {
@@ -247,30 +265,16 @@ impl RetryQueue {
             let accepted = outcome.is_ok();
             self.finish(&entry, outcome, now);
             if accepted {
-                by_call.entry(entry.call_id).or_default().push(DeliveredWakeup {
-                    device_id: entry.device_id,
-                    nonce_b64: entry.nonce_b64,
-                });
+                by_call
+                    .entry(entry.call_id)
+                    .or_default()
+                    .push(DeliveredWakeup {
+                        device_id: entry.device_id,
+                        nonce_b64: entry.nonce_b64,
+                    });
             }
         }
         by_call.into_iter().collect()
-    }
-
-    /// Run until the process stops. Ticks once a second: the shortest backoff is 1s, so this
-    /// never misses a due entry by more than a second, and an idle tick costs nothing.
-    pub async fn drive(
-        &mut self,
-        transport: std::sync::Arc<dyn PushTransport>,
-        on_delivered: std::sync::Arc<dyn Fn(Uuid, Vec<DeliveredWakeup>) + Send + Sync>,
-    ) {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
-        loop {
-            ticker.tick().await;
-            let now = crate::push_provider::unix_now();
-            for (call_id, wakeups) in self.drain(transport.as_ref(), now) {
-                on_delivered(call_id, wakeups);
-            }
-        }
     }
 }
 
@@ -377,7 +381,10 @@ mod tests {
         queue.enqueue(entry(Uuid::nil(), 1_000), 1_000);
         let pending = queue.due(1_001).remove(0);
         assert!(queue.finish(&pending, Err(PushDeliveryError::ProviderUnavailable), 1_001));
-        assert_eq!(queue.stats().not_retryable.get("provider_unavailable"), Some(&1));
+        assert_eq!(
+            queue.stats().not_retryable.get("provider_unavailable"),
+            Some(&1)
+        );
     }
 
     #[test]
@@ -407,7 +414,10 @@ mod tests {
         queue.expire(1_000 + RING_FRESHNESS_SECS);
         assert!(queue.is_empty());
         assert_eq!(queue.stats().expired, 1);
-        let delivered = queue.drain(&RecordingTransport::accepting(), 1_000 + RING_FRESHNESS_SECS + 1);
+        let delivered = queue.drain(
+            &RecordingTransport::accepting(),
+            1_000 + RING_FRESHNESS_SECS + 1,
+        );
         assert!(delivered.is_empty());
         assert_eq!(queue.stats().delivered_on_retry, 0);
     }
@@ -433,7 +443,11 @@ mod tests {
         queue.enqueue(entry(device, 1_000), 1_000);
         let delivered = queue.drain(&transport, 1_001);
         assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].0, Uuid::nil(), "the batch names the call, in memory only");
+        assert_eq!(
+            delivered[0].0,
+            Uuid::nil(),
+            "the batch names the call, in memory only"
+        );
         assert_eq!(delivered[0].1[0].device_id, device);
         assert_eq!(delivered[0].1[0].nonce_b64, "bm9uY2U");
         // Exactly one send went out, with the original 18-byte payload.

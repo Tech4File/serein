@@ -205,15 +205,46 @@
   // Called only from an explicit Start call gesture. A temporary stream checks the actual
   // browser grant; it is never retained or sent. The media session obtains its own stream
   // only after endpoint authentication. A blocked site may require browser settings to reset.
-  async function requestCapture(mediaMode, environment = global) {
+  async function requestCapture(mediaMode, environment = global, { signal = null, timeoutMs = 60000 } = {}) {
     if (!environment.isSecureContext || !environment.navigator?.mediaDevices?.getUserMedia) {
       throw new Error('Microphone and camera access requires a secure HTTPS page and browser media support.');
     }
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120000)
+      throw new RangeError('Invalid media permission timeout.');
+    if (signal && (typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function'))
+      throw new TypeError('Invalid permission cancellation signal.');
     const video = mediaMode === 'video' || mediaMode === 2;
-    let stream;
+    let stream, opened, released = false, cancelled = false, timer, cancel;
+    const stopStream = value => {
+      try { for (const track of value?.getTracks?.() || []) { try { track.stop(); } catch {} } } catch {}
+    };
+    const release = value => {
+      if (!value || released) return;
+      released = true;
+      stopStream(value);
+    };
+    const cancellation = new Promise((_, reject) => {
+      cancel = () => { cancelled = true; release(opened); reject(new Error('Media permission request was cancelled.')); };
+      if (signal?.aborted) cancel();
+      else signal?.addEventListener('abort', cancel, { once: true });
+      timer = global.setTimeout(() => { cancelled = true; release(opened); reject(new Error('Media permission request timed out.')); }, timeoutMs);
+    });
+    // A browser permission prompt may remain pending after the UI or deadline closes.
+    // Observe its eventual result and stop every late track rather than retaining capture.
+    const opening = Promise.resolve().then(() => {
+      if (cancelled) throw new Error('Media permission request was cancelled.');
+      return environment.navigator.mediaDevices.getUserMedia({ audio: true, video });
+    }).then(value => {
+      opened = value;
+      if (cancelled) { release(value); throw new Error('Media permission request was cancelled.'); }
+      return value;
+    });
     try {
-      stream = await environment.navigator.mediaDevices.getUserMedia({ audio: true, video });
-      if (!stream.getAudioTracks().length || (video && !stream.getVideoTracks().length)) {
+      const acquired = await Promise.race([opening, cancellation]);
+      if (cancelled) { release(acquired); throw new Error('Media permission request was cancelled.'); }
+      stream = acquired;
+      if (!stream.getAudioTracks().some(track => track.readyState !== 'ended')
+        || (video && !stream.getVideoTracks().some(track => track.readyState !== 'ended'))) {
         throw new Error('The requested capture device did not provide a usable track.');
       }
     } catch (error) {
@@ -225,7 +256,9 @@
       }
       throw error;
     } finally {
-      if (stream) for (const track of stream.getTracks()) track.stop();
+      global.clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      release(stream);
     }
   }
 

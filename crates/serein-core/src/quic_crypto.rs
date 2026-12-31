@@ -14,8 +14,8 @@ use aes_gcm::{
     aead::{Aead, AeadInPlace, Payload, Tag},
     Aes128Gcm, Nonce,
 };
-use hmac::{Hmac, KeyInit, Mac};
 use hkdf::Hkdf;
+use hmac::{Hmac, KeyInit, Mac};
 use serein_quic_core::{
     decode_frames, encode_frames, encode_varint, packet_number_width, parse_long_header,
     reconstruct_packet_number, truncate_packet_number, Frame, FrameEncodeError, FrameParseError,
@@ -31,8 +31,8 @@ type HmacSha256Mac = Hmac<HmacSha256>;
 /// cookies (stateless-reset tokens and Retry tokens) so both live in one place and
 /// share one implementation.
 pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut mac = <HmacSha256Mac as KeyInit>::new_from_slice(key)
-        .expect("HMAC accepts any key length");
+    let mut mac =
+        <HmacSha256Mac as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
     for part in parts {
         mac.update(part);
     }
@@ -430,7 +430,13 @@ pub fn encode_v1_retry_packet(
         return Err(QuicCryptoError::InvalidRetryToken);
     }
     let mut packet = Vec::with_capacity(
-        1 + 4 + 1 + destination_connection_id.len() + 1 + source_connection_id.len() + token.len() + 16,
+        1 + 4
+            + 1
+            + destination_connection_id.len()
+            + 1
+            + source_connection_id.len()
+            + token.len()
+            + 16,
     );
     packet.push(0xf0);
     packet.extend_from_slice(&QUIC_V1_VERSION.to_be_bytes());
@@ -852,9 +858,19 @@ mod tests {
         assert_ne!(token, stateless_reset_token(&secret, &[0x12; 8]));
         assert_ne!(token, stateless_reset_token(&other_secret, &[0x11; 8]));
         assert!(verify_stateless_reset_token(&secret, &[0x11; 8], &token));
-        assert!(!verify_stateless_reset_token(&secret, &[0x11; 8], &[0u8; 16]));
-        assert!(!verify_stateless_reset_token(&secret, &[0x11; 8], &token[..15]));
-        assert!(!verify_stateless_reset_token(&other_secret, &[0x11; 8], &token));
+        assert!(!verify_stateless_reset_token(
+            &secret, &[0x11; 8], &[0u8; 16]
+        ));
+        assert!(!verify_stateless_reset_token(
+            &secret,
+            &[0x11; 8],
+            &token[..15]
+        ));
+        assert!(!verify_stateless_reset_token(
+            &other_secret,
+            &[0x11; 8],
+            &token
+        ));
         // A different connection ID must never verify against this token.
         assert!(!verify_stateless_reset_token(&secret, &[0x13; 8], &token));
     }

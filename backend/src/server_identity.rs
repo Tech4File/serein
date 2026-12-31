@@ -2,7 +2,9 @@
 //! Private identity keys are local server deployment data, never API responses.
 
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use serein_core::server_identity::{ServerIdentityCertificate, ServerIdentityError, WebTransportBinding};
+use serein_core::server_identity::{
+    ServerIdentityCertificate, ServerIdentityError, WebTransportBinding,
+};
 use std::{fs, path::Path};
 use zeroize::Zeroizing;
 
@@ -130,7 +132,10 @@ mod tests {
             certificate.verify_webtransport_binding(&binding, &wt_challenge, 1_100, &wt_signature),
             Ok(())
         );
-        let moved = WebTransportBinding { authority: "evil.example:4443".into(), ..binding.clone() };
+        let moved = WebTransportBinding {
+            authority: "evil.example:4443".into(),
+            ..binding.clone()
+        };
         assert!(certificate
             .verify_webtransport_binding(&moved, &wt_challenge, 1_100, &wt_signature)
             .is_err());

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Diagnose local call prerequisites without claiming end-to-end readiness.
-# Browser calling requires the in-progress WebTransport/HTTP3 server; a QUIC
-# listener alone or a built native client does not prove Web calling works.
+# Browser calling requires its separately configured WebTransport/HTTP3 listener;
+# a bound listener or a built native client does not prove Web calling works.
 # This check does not start services or access account databases.
 #
 # Usage: bash scripts/codespaces-call-check.sh [api-port] [web-port] [quic-port]
@@ -25,29 +25,27 @@ info() { printf '  ..    %s\n' "$1"; }
 
 echo "Serein call readiness (Codespaces)"
 
-# 1. API alive.
-if python3 - "$API_PORT" <<'PY'
+# Fetch health once: the same response establishes API reachability and relay facts.
+HEALTH_JSON="$(python3 - "$API_PORT" <<'PYHEALTH'
 import sys, urllib.request
 try:
     with urllib.request.urlopen(f'http://127.0.0.1:{sys.argv[1]}/healthz', timeout=3) as response:
-        raise SystemExit(0 if response.status == 200 else 1)
+        print(response.read().decode('utf-8') if response.status == 200 else '')
 except Exception:
-    raise SystemExit(1)
-PY
-then pass "API answers /healthz on $API_PORT"
+    print('')
+PYHEALTH
+)"
+if [[ -n "$HEALTH_JSON" ]]; then pass "API answers /healthz on $API_PORT"
 else fail "API does not answer /healthz on $API_PORT (start it with ./start.sh)"; fi
-
-# 2. The relay the *running API* reports, which is stronger evidence than this shell's env.
-#    Asking /healthz means the answer is about the process that would carry the call, not
-#    about whatever happens to be exported in the terminal running this script.
-RELAY_JSON="$(python3 - "$API_PORT" <<'PY2'
-import json, sys, urllib.request
+RELAY_JSON="$(python3 - "$HEALTH_JSON" <<'PYRELAY'
+import json, sys
 try:
-    with urllib.request.urlopen(f'http://127.0.0.1:{sys.argv[1]}/healthz', timeout=3) as response:
-        print(json.dumps(json.loads(response.read()).get('call_relay') or {}))
-except Exception:
+    data = json.loads(sys.argv[1])
+    relay = data.get('call_relay') or {}
+    print(json.dumps(relay if isinstance(relay, dict) else {}))
+except (ValueError, TypeError, AttributeError):
     print('{}')
-PY2
+PYRELAY
 )"
 RELAY_ENABLED="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("enabled"))' "$RELAY_JSON")"
 RELAY_ADDR="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("listen_addr") or "")' "$RELAY_JSON")"
@@ -104,11 +102,18 @@ fi
 # Browser trust is checked by the browser itself, not this shell's SSL_CERT_FILE.
 info "browser trust of the eventual WebTransport certificate must be verified on the browser device"
 WEBTRANSPORT_STATE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("webtransport", "unknown"))' "$RELAY_JSON")"
-if [[ "$WEBTRANSPORT_STATE" == "unknown" ]]; then
-  fail "the running API does not report WebTransport support; browser calling cannot be assumed ready"
-else
-  fail "running API reports WebTransport=$WEBTRANSPORT_STATE; browser audio and video cannot start"
-fi
+case "$WEBTRANSPORT_STATE" in
+  listener_started_draft02_profile_browser_interop_unverified)
+    pass "the running API reports a WebTransport listener (draft-02 profile)"
+    fail "browser interoperability and encrypted call readiness are unverified; listener presence is not proof of a call"
+    ;;
+  unknown)
+    fail "the running API does not report WebTransport support; browser calling cannot be assumed ready"
+    ;;
+  *)
+    fail "running API reports WebTransport=$WEBTRANSPORT_STATE; browser calling cannot be assumed ready"
+    ;;
+esac
 
 # 5. Check local call module files (not proof that the browser fetched them).
 missing=()

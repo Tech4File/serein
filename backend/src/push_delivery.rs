@@ -17,11 +17,11 @@
 //! a kind, and a nonce. No account, no call, no name, no media mode. Whatever the provider
 //! stores is useless to anyone else, and the device exchanges the nonce for its invitation
 //! over its own authenticated session.
-use crate::call_hub::{PushPlatform, RingPlanEntry};
 #[cfg(test)]
 use crate::call_hub::CallHub;
-use std::collections::BTreeMap;
+use crate::call_hub::{PushPlatform, RingPlanEntry};
 use serein_core::push_ringing::{encode_ring_push, RingPushError, RING_PUSH_NONCE_BYTES};
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -250,7 +250,12 @@ mod tests {
         hub.register_push_endpoint(callee_device, PushPlatform::Android)
             .unwrap();
         let call = hub
-            .create(caller, caller_device, vec![(callee, vec![callee_device])], MediaMode::Audio)
+            .create(
+                caller,
+                caller_device,
+                vec![(callee, vec![callee_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         let report = deliver_plan(&NoProviderTransport, &hub.begin_ringing(call).unwrap());
         assert_eq!(report.attempted, 1);
@@ -268,7 +273,12 @@ mod tests {
         hub.register_push_endpoint(callee_device, PushPlatform::Ios)
             .unwrap();
         let call = hub
-            .create(caller, caller_device, vec![(callee, vec![callee_device])], MediaMode::Audio)
+            .create(
+                caller,
+                caller_device,
+                vec![(callee, vec![callee_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         let transport = RecordingTransport::accepting();
         let report = deliver_plan(&transport, &hub.begin_ringing(call).unwrap());
@@ -303,7 +313,12 @@ mod tests {
         hub.register_push_endpoint(callee_device, PushPlatform::Android)
             .unwrap();
         let call = hub
-            .create(caller, caller_device, vec![(callee, vec![callee_device])], MediaMode::Audio)
+            .create(
+                caller,
+                caller_device,
+                vec![(callee, vec![callee_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         let transport = RecordingTransport::rejecting(PushDeliveryError::Rejected);
         let report = deliver_plan(&transport, &hub.begin_ringing(call).unwrap());
@@ -320,7 +335,12 @@ mod tests {
         let hub = CallHub::default();
         // No endpoint registered: the device must be suppressed, not attempted.
         let call = hub
-            .create(caller, caller_device, vec![(callee, vec![callee_device])], MediaMode::Audio)
+            .create(
+                caller,
+                caller_device,
+                vec![(callee, vec![callee_device])],
+                MediaMode::Audio,
+            )
             .unwrap();
         let transport = RecordingTransport::accepting();
         let report = deliver_plan(&transport, &hub.begin_ringing(call).unwrap());

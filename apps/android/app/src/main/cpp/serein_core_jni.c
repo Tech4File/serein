@@ -1522,3 +1522,113 @@ Java_io_serein_chat_SereinCoreNative_nativeFreeCallRoom(JNIEnv *env, jclass igno
     (void)env; (void)ignored;
     serein_core_call_room_free((SereinRoomMediaRuntime *)(uintptr_t)raw_handle);
 }
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallSuiteSupportedMask(JNIEnv *env, jclass ignored) {
+    (void)env; (void)ignored;
+    return (jint)serein_core_call_suite_supported_mask();
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallSuiteKnownMask(JNIEnv *env, jclass ignored) {
+    (void)env; (void)ignored;
+    return (jint)serein_core_call_suite_known_mask();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallSuiteIsImplemented(JNIEnv *env, jclass ignored, jint suite_id) {
+    (void)env; (void)ignored;
+    if (suite_id < 0 || suite_id > UINT16_MAX) return JNI_FALSE;
+    return serein_core_call_suite_is_implemented((uint16_t)suite_id) == 1 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallSuiteDistinctAlgorithms(JNIEnv *env, jclass ignored, jint suite_id) {
+    (void)env; (void)ignored;
+    if (suite_id < 0 || suite_id > UINT16_MAX) return JNI_FALSE;
+    return serein_core_call_suite_distinct_algorithms((uint16_t)suite_id) == 1 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallSuiteNegotiate(JNIEnv *env, jclass ignored, jint local_mask, jint peer_mask) {
+    (void)env; (void)ignored;
+    if (local_mask < 0 || local_mask > UINT16_MAX || peer_mask < 0 || peer_mask > UINT16_MAX) return -1;
+    return (jint)serein_core_call_suite_negotiate((uint16_t)local_mask, (uint16_t)peer_mask);
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCreateCallTranscriptWithSuite(JNIEnv *env, jclass ignored,
+    jbyteArray call_array, jlong epoch, jbyteArray nonce_array, jint profile, jint cipher_suite,
+    jbyteArray initiator_device_array, jbyteArray initiator_layer1_array, jbyteArray initiator_layer2_array,
+    jbyteArray initiator_signing_array, jbyteArray responder_device_array, jbyteArray responder_layer1_array,
+    jbyteArray responder_layer2_array, jbyteArray responder_signing_array) {
+    (void)ignored;
+    if (epoch <= 0 || profile <= 0 || profile > UINT16_MAX || cipher_suite <= 0 || cipher_suite > UINT16_MAX) return 0;
+    uint8_t *call_id=read_array(env,call_array,16,NULL), *nonce=read_array(env,nonce_array,32,NULL);
+    uint8_t *iid=read_array(env,initiator_device_array,16,NULL), *il1=read_array(env,initiator_layer1_array,32,NULL);
+    uint8_t *il2=read_array(env,initiator_layer2_array,32,NULL), *is=read_array(env,initiator_signing_array,65,NULL);
+    uint8_t *rid=read_array(env,responder_device_array,16,NULL), *rl1=read_array(env,responder_layer1_array,32,NULL);
+    uint8_t *rl2=read_array(env,responder_layer2_array,32,NULL), *rs=read_array(env,responder_signing_array,65,NULL);
+    if (!call_id||!nonce||!iid||!il1||!il2||!is||!rid||!rl1||!rl2||!rs) {
+        wipe_free(call_id,16);wipe_free(nonce,32);wipe_free(iid,16);wipe_free(il1,32);wipe_free(il2,32);wipe_free(is,65);
+        wipe_free(rid,16);wipe_free(rl1,32);wipe_free(rl2,32);wipe_free(rs,65);return 0;
+    }
+    SereinCallHandshakeTranscript *handle=serein_core_call_handshake_transcript_new_with_suite(call_id,(uint64_t)epoch,nonce,
+        (uint16_t)profile,(uint16_t)cipher_suite,iid,il1,il2,is,rid,rl1,rl2,rs);
+    wipe_free(call_id,16);wipe_free(nonce,32);wipe_free(iid,16);wipe_free(il1,32);wipe_free(il2,32);wipe_free(is,65);
+    wipe_free(rid,16);wipe_free(rl1,32);wipe_free(rl2,32);wipe_free(rs,65);
+    return (jlong)(uintptr_t)handle;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCreateCallTranscriptForRoomWithSuite(JNIEnv *env, jclass ignored,
+    jbyteArray call_array, jlong epoch, jbyteArray nonce_array, jint profile, jint cipher_suite, jbyteArray commitment_array,
+    jbyteArray initiator_device_array, jbyteArray initiator_layer1_array, jbyteArray initiator_layer2_array,
+    jbyteArray initiator_signing_array, jbyteArray responder_device_array, jbyteArray responder_layer1_array,
+    jbyteArray responder_layer2_array, jbyteArray responder_signing_array) {
+    (void)ignored;
+    if (epoch <= 0 || profile <= 0 || profile > UINT16_MAX || cipher_suite <= 0 || cipher_suite > UINT16_MAX) return 0;
+    uint8_t *call_id=read_array(env,call_array,16,NULL), *nonce=read_array(env,nonce_array,32,NULL);
+    uint8_t *commitment=read_array(env,commitment_array,32,NULL);
+    uint8_t *iid=read_array(env,initiator_device_array,16,NULL), *il1=read_array(env,initiator_layer1_array,32,NULL);
+    uint8_t *il2=read_array(env,initiator_layer2_array,32,NULL), *is=read_array(env,initiator_signing_array,65,NULL);
+    uint8_t *rid=read_array(env,responder_device_array,16,NULL), *rl1=read_array(env,responder_layer1_array,32,NULL);
+    uint8_t *rl2=read_array(env,responder_layer2_array,32,NULL), *rs=read_array(env,responder_signing_array,65,NULL);
+    if (!call_id||!nonce||!commitment||!iid||!il1||!il2||!is||!rid||!rl1||!rl2||!rs) {
+        wipe_free(call_id,16);wipe_free(nonce,32);wipe_free(commitment,32);wipe_free(iid,16);wipe_free(il1,32);wipe_free(il2,32);wipe_free(is,65);
+        wipe_free(rid,16);wipe_free(rl1,32);wipe_free(rl2,32);wipe_free(rs,65);return 0;
+    }
+    SereinCallHandshakeTranscript *handle=serein_core_call_handshake_transcript_for_room_with_suite(call_id,(uint64_t)epoch,nonce,
+        (uint16_t)profile,(uint16_t)cipher_suite,commitment,iid,il1,il2,is,rid,rl1,rl2,rs);
+    wipe_free(call_id,16);wipe_free(nonce,32);wipe_free(commitment,32);wipe_free(iid,16);wipe_free(il1,32);wipe_free(il2,32);wipe_free(is,65);
+    wipe_free(rid,16);wipe_free(rl1,32);wipe_free(rl2,32);wipe_free(rs,65);
+    return (jlong)(uintptr_t)handle;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallMediaSuite(JNIEnv *env, jclass ignored, jlong raw_handle) {
+    (void)env; (void)ignored;
+    return raw_handle ? (jint)serein_core_call_media_suite((SereinCallMediaSession *)(uintptr_t)raw_handle) : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallRoomSuite(JNIEnv *env, jclass ignored, jlong raw_handle) {
+    (void)env; (void)ignored;
+    return raw_handle ? (jint)serein_core_call_room_suite((SereinRoomMediaRuntime *)(uintptr_t)raw_handle) : 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeNewCallRoomWithSuite(JNIEnv *env, jclass ignored,
+    jbyteArray call_array, jbyteArray local_array, jlong epoch, jbyteArray commitment_array, jint cipher_suite) {
+    (void)ignored;
+    if (epoch <= 0 || cipher_suite <= 0 || cipher_suite > UINT16_MAX) return 0;
+    uint8_t *call = read_array(env, call_array, 16, NULL);
+    uint8_t *local = read_array(env, local_array, 16, NULL);
+    uint8_t *commitment = read_array(env, commitment_array, 32, NULL);
+    SereinRoomMediaRuntime *handle = NULL;
+    if (call && local && commitment) {
+        handle = serein_core_call_room_new_with_suite(call, local, (uint64_t)epoch, commitment, (uint16_t)cipher_suite);
+    }
+    wipe_free(call, 16); wipe_free(local, 16); wipe_free(commitment, 32);
+    return (jlong)(uintptr_t)handle;
+}

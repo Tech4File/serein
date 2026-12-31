@@ -107,7 +107,7 @@ test('Android and iOS bind the same negotiated profile into the handshake transc
   assert.doesNotMatch(androidHandshake, /relayNonce, 1,/);
   assert.match(androidController, /int packedProfile = SereinCoreNative\.callMediaProfiles\(/);
   assert.match(androidController, /activeMediaProfile = SereinCoreNative\.callMediaAudioProfile\(packedProfile\)/);
-  assert.match(androidController, /activeMembershipEpoch, activeMediaProfile,\s*callLifecycle/);
+  assert.match(androidController, /activeMembershipEpoch, activeMediaProfile,\s*nextAudioObjectId, callLifecycle/);
   assert.match(androidMedia, /if \(audioProfile == SereinCallAudioProfile\.PCM16\) \{ runPcmMedia\(\); return; \}/);
   assert.match(androidMedia, /private void runPcmMedia\(\)/);
   assert.match(androidMedia, /SereinCallAudioProfile\.PCM16_FRAME_BYTES \* 4/);

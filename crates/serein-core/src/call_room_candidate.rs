@@ -76,24 +76,33 @@ pub fn verify_room_ready_proofs(
     routes: &[RoomTrackRoute],
     proofs: &[RoomReadyProof<'_>],
 ) -> Result<[u8; 32], RoomCandidateError> {
-    let commitment = room_candidate_commitment(call, verified_tip, predecessor, epoch, members, routes)?;
+    let commitment =
+        room_candidate_commitment(call, verified_tip, predecessor, epoch, members, routes)?;
     let invalid = RoomCandidateError::InvalidReadyProof;
     if proofs.len() != members.len() {
         return Err(invalid);
     }
     let mut seen = 0_u8;
     for proof in proofs {
-        let index = members.iter().position(|member| member.device == proof.device).ok_or(invalid)?;
+        let index = members
+            .iter()
+            .position(|member| member.device == proof.device)
+            .ok_or(invalid)?;
         let bit = 1_u8 << index;
         let fingerprint: [u8; 32] = Sha256::digest(proof.pinned_signing_key).into();
-        if seen & bit != 0 || proof.pinned_signing_key[0] != 4
+        if seen & bit != 0
+            || proof.pinned_signing_key[0] != 4
             || fingerprint != members[index].signing_fingerprint
         {
             return Err(invalid);
         }
         let key = VerifyingKey::from_sec1_bytes(proof.pinned_signing_key).map_err(|_| invalid)?;
         let signature = Signature::from_slice(proof.signature).map_err(|_| invalid)?;
-        key.verify(&room_ready_signing_bytes(&commitment, &proof.device), &signature).map_err(|_| invalid)?;
+        key.verify(
+            &room_ready_signing_bytes(&commitment, &proof.device),
+            &signature,
+        )
+        .map_err(|_| invalid)?;
         seen |= bit;
     }
     Ok(commitment)
@@ -117,11 +126,14 @@ pub fn room_bootstrap_commitment(
     let mut roster = members.to_vec();
     roster.sort_unstable();
     for (index, member) in roster.iter().enumerate() {
-        if member.account == [0; 16] || member.device == [0; 16]
+        if member.account == [0; 16]
+            || member.device == [0; 16]
             || member.signing_fingerprint == [0; 32]
-            || roster[..index].iter().any(|other| other.account == member.account
-                || other.device == member.device
-                || other.signing_fingerprint == member.signing_fingerprint)
+            || roster[..index].iter().any(|other| {
+                other.account == member.account
+                    || other.device == member.device
+                    || other.signing_fingerprint == member.signing_fingerprint
+            })
         {
             return Err(RoomCandidateError::InvalidRoster);
         }
@@ -151,8 +163,11 @@ pub fn room_candidate_commitment(
     members: &[RoomMember],
     routes: &[RoomTrackRoute],
 ) -> Result<[u8; 32], RoomCandidateError> {
-    if call == [0; 16] || predecessor != verified_tip || predecessor.epoch == 0
-        || predecessor.commitment == [0; 32] || epoch <= predecessor.epoch
+    if call == [0; 16]
+        || predecessor != verified_tip
+        || predecessor.epoch == 0
+        || predecessor.commitment == [0; 32]
+        || epoch <= predecessor.epoch
     {
         return Err(RoomCandidateError::InvalidAncestry);
     }
@@ -162,11 +177,14 @@ pub fn room_candidate_commitment(
     let mut roster = members.to_vec();
     roster.sort_unstable();
     for (index, member) in roster.iter().enumerate() {
-        if member.account == [0; 16] || member.device == [0; 16]
+        if member.account == [0; 16]
+            || member.device == [0; 16]
             || member.signing_fingerprint == [0; 32]
-            || roster[..index].iter().any(|other| other.account == member.account
-                || other.device == member.device
-                || other.signing_fingerprint == member.signing_fingerprint)
+            || roster[..index].iter().any(|other| {
+                other.account == member.account
+                    || other.device == member.device
+                    || other.signing_fingerprint == member.signing_fingerprint
+            })
         {
             return Err(RoomCandidateError::InvalidRoster);
         }
@@ -179,7 +197,10 @@ pub fn room_candidate_commitment(
     let mut ordered: Vec<_> = routes.iter().collect();
     let route_key = |route: &RoomTrackRoute| (route.sender, route.kind, route.profile);
     ordered.sort_unstable_by_key(|route| route_key(route));
-    if ordered.windows(2).any(|pair| route_key(pair[0]) == route_key(pair[1])) {
+    if ordered
+        .windows(2)
+        .any(|pair| route_key(pair[0]) == route_key(pair[1]))
+    {
         return Err(RoomCandidateError::InvalidRoutes);
     }
     let mut hash = Sha256::new();
@@ -196,8 +217,10 @@ pub fn room_candidate_commitment(
     }
     hash.update([ordered.len() as u8]);
     for route in ordered {
-        if !contains_device(&route.sender) || !matches!(route.kind, 1 | 2)
-            || !matches!(route.profile, 1 | 2) || route.recipients.is_empty()
+        if !contains_device(&route.sender)
+            || !matches!(route.kind, 1 | 2)
+            || !matches!(route.profile, 1 | 2)
+            || route.recipients.is_empty()
             || route.recipients.len() >= roster.len()
         {
             return Err(RoomCandidateError::InvalidRoutes);
@@ -206,7 +229,9 @@ pub fn room_candidate_commitment(
         let mut recipients = route.recipients.clone();
         recipients.sort_unstable();
         if recipients.windows(2).any(|pair| pair[0] == pair[1])
-            || recipients.iter().any(|id| *id == route.sender || !contains_device(id))
+            || recipients
+                .iter()
+                .any(|id| *id == route.sender || !contains_device(id))
         {
             return Err(RoomCandidateError::InvalidRoutes);
         }
@@ -226,10 +251,17 @@ mod tests {
     use super::*;
 
     const CALL: [u8; 16] = [1; 16];
-    const TIP: RoomEpochTip = RoomEpochTip { epoch: 2, commitment: [2; 32] };
+    const TIP: RoomEpochTip = RoomEpochTip {
+        epoch: 2,
+        commitment: [2; 32],
+    };
 
     fn member(n: u8) -> RoomMember {
-        RoomMember { account: [n; 16], device: [n + 10; 16], signing_fingerprint: [n + 20; 32] }
+        RoomMember {
+            account: [n; 16],
+            device: [n + 10; 16],
+            signing_fingerprint: [n + 20; 32],
+        }
     }
 
     fn route(sender: u8, receivers: &[u8]) -> RoomTrackRoute {
@@ -246,12 +278,18 @@ mod tests {
         let roster = [member(1), member(2)];
         let expected = room_bootstrap_commitment(CALL, 1, &roster).unwrap();
         assert_ne!(expected, [0; 32]);
-        assert_eq!(Ok(expected), room_bootstrap_commitment(CALL, 1, &[roster[1], roster[0]]));
+        assert_eq!(
+            Ok(expected),
+            room_bootstrap_commitment(CALL, 1, &[roster[1], roster[0]])
+        );
         assert_ne!(Ok(expected), room_bootstrap_commitment(CALL, 2, &roster));
         assert_ne!(Ok(expected), room_bootstrap_commitment([2; 16], 1, &roster));
         assert!(room_bootstrap_commitment(CALL, 0, &roster).is_err());
         assert!(room_bootstrap_commitment(CALL, 1, &[roster[0]]).is_err());
-        let duplicate = RoomMember { device: roster[0].device, ..roster[1] };
+        let duplicate = RoomMember {
+            device: roster[0].device,
+            ..roster[1]
+        };
         assert_eq!(
             room_bootstrap_commitment(CALL, 1, &[roster[0], duplicate]),
             Err(RoomCandidateError::InvalidRoster)
@@ -266,18 +304,41 @@ mod tests {
             room_candidate_commitment(CALL, TIP, TIP, 4, members, routes)
         };
         let expected = hash(&roster, &routes).unwrap();
-        assert_eq!(Ok(expected), hash(&[roster[2], roster[0], roster[1]], &[route(2, &[1]), route(1, &[3, 2])]));
-        assert_ne!(Ok(expected), hash(&roster, &[route(1, &[2]), route(2, &[1])]));
-        let changed = RoomMember { signing_fingerprint: [99; 32], ..roster[0] };
-        assert_ne!(Ok(expected), hash(&[changed, roster[1], roster[2]], &routes));
+        assert_eq!(
+            Ok(expected),
+            hash(
+                &[roster[2], roster[0], roster[1]],
+                &[route(2, &[1]), route(1, &[3, 2])]
+            )
+        );
+        assert_ne!(
+            Ok(expected),
+            hash(&roster, &[route(1, &[2]), route(2, &[1])])
+        );
+        let changed = RoomMember {
+            signing_fingerprint: [99; 32],
+            ..roster[0]
+        };
+        assert_ne!(
+            Ok(expected),
+            hash(&[changed, roster[1], roster[2]], &routes)
+        );
     }
 
     #[test]
     fn readiness_requires_every_pinned_candidate_signer_for_the_exact_commitment() {
         use p256::ecdsa::{signature::Signer, SigningKey};
-        let keys = [SigningKey::from_slice(&[10; 32]).unwrap(), SigningKey::from_slice(&[11; 32]).unwrap()];
+        let keys = [
+            SigningKey::from_slice(&[10; 32]).unwrap(),
+            SigningKey::from_slice(&[11; 32]).unwrap(),
+        ];
         let public: [[u8; 65]; 2] = std::array::from_fn(|i| {
-            keys[i].verifying_key().to_encoded_point(false).as_bytes().try_into().unwrap()
+            keys[i]
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .try_into()
+                .unwrap()
         });
         let roster: [RoomMember; 2] = std::array::from_fn(|i| RoomMember {
             signing_fingerprint: Sha256::digest(public[i]).into(),
@@ -286,7 +347,8 @@ mod tests {
         let routes = [route(1, &[2]), route(2, &[1])];
         let commitment = room_candidate_commitment(CALL, TIP, TIP, 3, &roster, &routes).unwrap();
         let signatures: [[u8; 64]; 2] = std::array::from_fn(|i| {
-            let signature: Signature = keys[i].sign(&room_ready_signing_bytes(&commitment, &roster[i].device));
+            let signature: Signature =
+                keys[i].sign(&room_ready_signing_bytes(&commitment, &roster[i].device));
             signature.to_bytes().into()
         });
         let proofs: [RoomReadyProof<'_>; 2] = std::array::from_fn(|i| RoomReadyProof {
@@ -302,20 +364,49 @@ mod tests {
         assert_eq!(verify(3, &proofs[..1]), invalid);
         assert_eq!(verify(3, &[proofs[0], proofs[0]]), invalid);
         assert_eq!(verify(4, &proofs), invalid);
-        let wrong_key = RoomReadyProof { pinned_signing_key: &public[0], ..proofs[1] };
+        let wrong_key = RoomReadyProof {
+            pinned_signing_key: &public[0],
+            ..proofs[1]
+        };
         assert_eq!(verify(3, &[proofs[0], wrong_key]), invalid);
     }
 
     #[test]
     fn refuses_forked_predecessors_and_ambiguous_or_foreign_routes() {
         let roster = [member(1), member(2), member(3)];
-        let fork = RoomEpochTip { commitment: [3; 32], ..TIP };
-        assert_eq!(room_candidate_commitment(CALL, TIP, fork, 9, &roster, &[route(1, &[2])]), Err(RoomCandidateError::InvalidAncestry));
-        for routes in [vec![route(1, &[1])], vec![route(1, &[4])], vec![route(1, &[2, 2])],
-            vec![route(1, &[2]), route(1, &[3])]] {
-            assert_eq!(room_candidate_commitment(CALL, TIP, TIP, 3, &roster, &routes), Err(RoomCandidateError::InvalidRoutes));
+        let fork = RoomEpochTip {
+            commitment: [3; 32],
+            ..TIP
+        };
+        assert_eq!(
+            room_candidate_commitment(CALL, TIP, fork, 9, &roster, &[route(1, &[2])]),
+            Err(RoomCandidateError::InvalidAncestry)
+        );
+        for routes in [
+            vec![route(1, &[1])],
+            vec![route(1, &[4])],
+            vec![route(1, &[2, 2])],
+            vec![route(1, &[2]), route(1, &[3])],
+        ] {
+            assert_eq!(
+                room_candidate_commitment(CALL, TIP, TIP, 3, &roster, &routes),
+                Err(RoomCandidateError::InvalidRoutes)
+            );
         }
-        let duplicate = RoomMember { device: roster[0].device, ..roster[1] };
-        assert_eq!(room_candidate_commitment(CALL, TIP, TIP, 3, &[roster[0], duplicate], &[route(1, &[2])]), Err(RoomCandidateError::InvalidRoster));
+        let duplicate = RoomMember {
+            device: roster[0].device,
+            ..roster[1]
+        };
+        assert_eq!(
+            room_candidate_commitment(
+                CALL,
+                TIP,
+                TIP,
+                3,
+                &[roster[0], duplicate],
+                &[route(1, &[2])]
+            ),
+            Err(RoomCandidateError::InvalidRoster)
+        );
     }
 }

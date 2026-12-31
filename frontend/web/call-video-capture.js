@@ -95,7 +95,7 @@
     let running = false;
     let timer = null;
     let frames = 0;
-    let stopped = signal === null;
+    let stopped = false;
 
     function paint() {
       // A bar that moves with time: a static frame can be encoded as a single keyframe and would
@@ -116,6 +116,7 @@
         frame = new VideoFrameCtor(canvas, { timestamp: Math.round((time() - startedAt) * 1000) });
         onFrame(frame);
       } catch (error) {
+        try { frame?.close?.(); } catch { /* already closed */ }
         if (signal && typeof signal.reportError === 'function') signal.reportError(error);
         running = false;
         return;
@@ -164,6 +165,9 @@
     let reader = null;
     let track = null;
     let closed = false;
+    let starting = null;
+    let cancelStart = null;
+    let endedListener = null;
     let inFlight = 0;
     const stats = {
       captured: 0,
@@ -178,43 +182,58 @@
       if (closed) throw new Error('The video capture is closed.');
     }
 
-    async function start() {
-      ensureOpen();
-      if (reader) return;
-      const support = probe({ mediaDevices, TrackProcessor, VideoFrameCtor, requireCamera: !providedStream });
-      if (!support.supported)
-        throw new Error(`This browser cannot capture video: ${support.reason}.`);
-      if (!stream) {
+    function stopStream(opened) {
+      try { for (const item of opened?.getTracks?.() || []) { try { item.stop(); } catch {} } } catch {}
+    }
+    function reportEnded() {
+      if (closed || stats.trackEnded) return;
+      stats.trackEnded = true;
+      stop();
+      onEnded();
+    }
+    function start() {
+      try { ensureOpen(); } catch (error) { return Promise.reject(error); }
+      if (reader) return Promise.resolve();
+      if (starting) return starting;
+      const task = (async () => {
+        const support = probe({ mediaDevices, TrackProcessor, VideoFrameCtor, requireCamera: !providedStream });
+        if (!support.supported) throw new Error(`This browser cannot capture video: ${support.reason}.`);
+        if (!stream) {
+          const cancellation = new Promise((_, reject) => {
+            cancelStart = () => reject(new Error('The video capture is closed.'));
+          });
+          const opening = Promise.resolve().then(() => { ensureOpen(); return mediaDevices.getUserMedia(CAMERA_CONSTRAINTS); })
+            .then(opened => {
+              if (closed) { stopStream(opened); throw new Error('The video capture is closed.'); }
+              return opened;
+            });
+          try {
+            const opened = await Promise.race([opening, cancellation]);
+            if (closed) { stopStream(opened); ensureOpen(); }
+            stream = opened;
+          } catch (error) {
+            if (!closed) onStatus('CAMERA UNAVAILABLE · VIDEO OFF', error?.message || 'Camera permission was not granted.');
+            throw error;
+          } finally { cancelStart = null; }
+        }
         try {
-          const opened = await mediaDevices.getUserMedia(CAMERA_CONSTRAINTS);
-          if (closed) {
-            for (const item of opened.getTracks()) item.stop();
-            ensureOpen();
-          }
-          stream = opened;
+          track = stream.getVideoTracks?.()[0] || null;
+          if (!track) throw new Error('The camera stream has no video track.');
+          if (track.readyState === 'ended') throw new Error('The camera track has already ended.');
+          endedListener = () => reportEnded();
+          track.addEventListener?.('ended', endedListener);
+          const processor = new TrackProcessor({ track, maxBufferSize: maxInFlight });
+          reader = processor.readable.getReader();
+          stats.startedAt = time();
+          void pump();
         } catch (error) {
-          // Never report a refused or absent camera as a working one.
-          onStatus('CAMERA UNAVAILABLE · VIDEO OFF', error?.message || 'Camera permission was not granted.');
+          stop();
           throw error;
         }
-      }
-      track = stream.getVideoTracks?.()[0] || null;
-      if (!track) {
-        stop();
-        throw new Error('The camera stream has no video track.');
-      }
-      if (typeof TrackProcessor !== 'function') {
-        stop();
-        throw new Error('This browser cannot capture video: mediaStreamTrackProcessor_missing.');
-      }
-      track.addEventListener?.('ended', () => {
-        stats.trackEnded = true;
-        onEnded();
-      });
-      const processor = new TrackProcessor({ track, maxBufferSize: maxInFlight });
-      reader = processor.readable.getReader();
-      stats.startedAt = time();
-      pump();
+      })();
+      starting = task;
+      task.catch(() => {}).finally(() => { if (starting === task) starting = null; });
+      return task;
     }
 
     async function pump() {
@@ -224,15 +243,14 @@
           result = await reader.read();
         } catch (error) {
           if (!closed) {
-            stats.trackEnded = true;
             onStatus('CAMERA READ FAILED · VIDEO OFF', error?.message || 'The camera stream failed.');
-            onEnded();
+            reportEnded();
           }
           return;
         }
         if (closed) { closeFrame(result.value); return; }
         if (result.done) {
-          if (!closed) { stats.trackEnded = true; onEnded(); }
+          reportEnded();
           return;
         }
         const frame = result.value;
@@ -247,16 +265,19 @@
         inFlight += 1;
         stats.delivered += 1;
         stats.lastFrameAt = time();
+        let completed = false;
         try {
           // `onFrame` must not await anything: a WebCodecs output callback cannot either, and
           // mixing the two would make back-pressure meaningless.
           onFrame(frame, {
             done: () => {
+              if (completed) return;
+              completed = true;
               inFlight = Math.max(0, inFlight - 1);
             },
           });
         } catch (error) {
-          inFlight = Math.max(0, inFlight - 1);
+          if (!completed) inFlight = Math.max(0, inFlight - 1);
           closeFrame(frame);
           onStatus('VIDEO ENCODE FAILED · VIDEO OFF', error?.message || 'The capture sink failed.');
         }
@@ -276,11 +297,15 @@
     function stop() {
       if (closed) return;
       closed = true;
-      try { reader?.cancel?.(); } catch { /* already cancelled */ }
+      cancelStart?.();
+      try { Promise.resolve(reader?.cancel?.()).catch(() => {}); } catch { /* already cancelled */ }
       reader = null;
-      try { track?.stop?.(); } catch { /* already stopped */ }
+      try { track?.removeEventListener?.('ended', endedListener); } catch {}
+      const ownedTrack = track;
       track = null;
-      for (const t of stream?.getTracks?.() ?? []) {
+      let tracks = [];
+      try { tracks = stream?.getTracks?.() ?? []; } catch {}
+      for (const t of new Set([...tracks, ...(ownedTrack ? [ownedTrack] : [])])) {
         try { t.stop?.(); } catch { /* already stopped */ }
       }
       stream = null;

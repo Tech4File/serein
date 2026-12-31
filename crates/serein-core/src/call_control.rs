@@ -114,7 +114,10 @@ pub fn keyframe_reason_is_valid(reason: u8) -> bool {
 }
 
 /// Build the canonical two-byte keyframe request payload.
-pub fn encode_keyframe_request(profile: u8, reason: u8) -> Result<[u8; CALL_KEYFRAME_REQUEST_BYTES], CallControlError> {
+pub fn encode_keyframe_request(
+    profile: u8,
+    reason: u8,
+) -> Result<[u8; CALL_KEYFRAME_REQUEST_BYTES], CallControlError> {
     if !keyframe_profile_is_valid(profile) || !keyframe_reason_is_valid(reason) {
         return Err(CallControlError::InvalidInput);
     }
@@ -141,7 +144,9 @@ pub fn decode_keyframe_request(payload: &[u8]) -> Result<(u8, u8), CallControlEr
 pub fn profile_rate(profile: u8) -> u32 {
     match u16::from(profile) {
         crate::call_profile::CALL_AUDIO_PROFILE_OPUS => 48_000,
-        crate::call_profile::CALL_AUDIO_PROFILE_PCM16 => crate::call_profile::CALL_PCM16_SAMPLE_RATE,
+        crate::call_profile::CALL_AUDIO_PROFILE_PCM16 => {
+            crate::call_profile::CALL_PCM16_SAMPLE_RATE
+        }
         _ => 0,
     }
 }
@@ -255,17 +260,28 @@ impl CallSetupBody {
                     payload,
                 ))
             }
-            Self::VideoPublicShares { layer1, layer2, video_capabilities }
-                if *layer1 != [0; 32] && *layer2 != [0; 32] && layer1 != layer2
-                    && *video_capabilities != 0
-                    && *video_capabilities & !(crate::call_profile::CALL_VIDEO_CAP_VP8
-                        | crate::call_profile::CALL_VIDEO_CAP_H264_BASELINE_AVCC) == 0 =>
+            Self::VideoPublicShares {
+                layer1,
+                layer2,
+                video_capabilities,
+            } if *layer1 != [0; 32]
+                && *layer2 != [0; 32]
+                && layer1 != layer2
+                && *video_capabilities != 0
+                && *video_capabilities
+                    & !(crate::call_profile::CALL_VIDEO_CAP_VP8
+                        | crate::call_profile::CALL_VIDEO_CAP_H264_BASELINE_AVCC)
+                    == 0 =>
             {
                 let mut payload = Vec::with_capacity(65);
                 payload.extend_from_slice(layer1);
                 payload.extend_from_slice(layer2);
                 payload.push(*video_capabilities);
-                Ok((CallControlKind::KeyShare, CALL_SETUP_PUBLIC_SHARES_PHASE, payload))
+                Ok((
+                    CallControlKind::KeyShare,
+                    CALL_SETUP_PUBLIC_SHARES_PHASE,
+                    payload,
+                ))
             }
             Self::TranscriptSignature {
                 transcript_hash,
@@ -294,14 +310,17 @@ impl CallSetupBody {
                 ))
             }
             Self::RejoinProof { nonce, tag }
-                if nonce.iter().any(|byte| *byte != 0)
-                    && tag.iter().any(|byte| *byte != 0) =>
+                if nonce.iter().any(|byte| *byte != 0) && tag.iter().any(|byte| *byte != 0) =>
             {
                 let mut payload = Vec::with_capacity(65);
                 payload.push(CALL_REJOIN_PROOF_TAG);
                 payload.extend_from_slice(nonce);
                 payload.extend_from_slice(tag);
-                Ok((CallControlKind::RejoinProof, CALL_REJOIN_PROOF_PHASE, payload))
+                Ok((
+                    CallControlKind::RejoinProof,
+                    CALL_REJOIN_PROOF_PHASE,
+                    payload,
+                ))
             }
             Self::MediaReadinessDeclare {
                 profile,
@@ -317,15 +336,22 @@ impl CallSetupBody {
                 payload.extend_from_slice(&sample_rate.to_be_bytes());
                 payload.extend_from_slice(&frame_bytes.to_be_bytes());
                 payload.extend_from_slice(nonce);
-                Ok((CallControlKind::MediaReady, CALL_MEDIA_READY_DECLARE_PHASE, payload))
+                Ok((
+                    CallControlKind::MediaReady,
+                    CALL_MEDIA_READY_DECLARE_PHASE,
+                    payload,
+                ))
             }
             Self::MediaReadinessProof {
                 profile,
                 decoded_frames,
                 peer_nonce,
                 nonce,
-            } if media_profile_is_valid(*profile, profile_rate(*profile), profile_frame(*profile))
-                && *decoded_frames > 0
+            } if media_profile_is_valid(
+                *profile,
+                profile_rate(*profile),
+                profile_frame(*profile),
+            ) && *decoded_frames > 0
                 && peer_nonce.iter().any(|byte| *byte != 0)
                 && nonce.iter().any(|byte| *byte != 0)
                 && peer_nonce != nonce =>
@@ -336,7 +362,11 @@ impl CallSetupBody {
                 payload.extend_from_slice(&decoded_frames.to_be_bytes());
                 payload.extend_from_slice(peer_nonce);
                 payload.extend_from_slice(nonce);
-                Ok((CallControlKind::MediaReady, CALL_MEDIA_READY_PROOF_PHASE, payload))
+                Ok((
+                    CallControlKind::MediaReady,
+                    CALL_MEDIA_READY_PROOF_PHASE,
+                    payload,
+                ))
             }
             Self::KeyframeRequest { profile, reason }
                 if keyframe_profile_is_valid(*profile) && keyframe_reason_is_valid(*reason) =>
@@ -357,7 +387,9 @@ impl CallSetupBody {
         payload: &[u8],
     ) -> Result<Self, CallControlError> {
         match (kind, phase) {
-            (CallControlKind::KeyShare, CALL_SETUP_PUBLIC_SHARES_PHASE) if matches!(payload.len(), 64 | 65) => {
+            (CallControlKind::KeyShare, CALL_SETUP_PUBLIC_SHARES_PHASE)
+                if matches!(payload.len(), 64 | 65) =>
+            {
                 let layer1: [u8; 32] = payload[..32]
                     .try_into()
                     .map_err(|_| CallControlError::InvalidInput)?;
@@ -369,10 +401,19 @@ impl CallSetupBody {
                 }
                 match payload.get(64).copied() {
                     None => Ok(Self::PublicShares { layer1, layer2 }),
-                    Some(video_capabilities) if video_capabilities != 0
-                        && video_capabilities & !(crate::call_profile::CALL_VIDEO_CAP_VP8
-                            | crate::call_profile::CALL_VIDEO_CAP_H264_BASELINE_AVCC) == 0 =>
-                        Ok(Self::VideoPublicShares { layer1, layer2, video_capabilities }),
+                    Some(video_capabilities)
+                        if video_capabilities != 0
+                            && video_capabilities
+                                & !(crate::call_profile::CALL_VIDEO_CAP_VP8
+                                    | crate::call_profile::CALL_VIDEO_CAP_H264_BASELINE_AVCC)
+                                == 0 =>
+                    {
+                        Ok(Self::VideoPublicShares {
+                            layer1,
+                            layer2,
+                            video_capabilities,
+                        })
+                    }
                     _ => Err(CallControlError::InvalidInput),
                 }
             }
@@ -423,7 +464,8 @@ impl CallSetupBody {
                 if payload.len() == CALL_MEDIA_READY_DECLARE_BYTES =>
             {
                 let profile = payload[0];
-                let sample_rate = u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let sample_rate =
+                    u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]);
                 let frame_bytes = u16::from_be_bytes([payload[6], payload[7]]);
                 let nonce: [u8; 32] = payload[8..40]
                     .try_into()
@@ -454,7 +496,11 @@ impl CallSetupBody {
                     .try_into()
                     .map_err(|_| CallControlError::InvalidInput)?;
                 if payload[1] != 0
-                    || !media_profile_is_valid(profile, profile_rate(profile), profile_frame(profile))
+                    || !media_profile_is_valid(
+                        profile,
+                        profile_rate(profile),
+                        profile_frame(profile),
+                    )
                     || decoded_frames == 0
                     || peer_nonce.iter().all(|byte| *byte == 0)
                     || nonce.iter().all(|byte| *byte == 0)
@@ -1247,27 +1293,27 @@ mod tests {
     }
 
     #[test]
-fn add_member_body_is_exact_and_rejects_nil_targets() {
-    let user = [0x11_u8; 16];
-    let body = encode_add_member_body(user);
-    assert_eq!(body.len(), CALL_ADD_MEMBER_BODY_BYTES);
-    assert_eq!(body[0], CALL_ADD_MEMBER_BODY_VERSION);
-    assert_eq!(decode_add_member_body(&body), Some(user));
-    assert_eq!(decode_add_member_body(&[]), None);
-    assert_eq!(decode_add_member_body(&body[..16]), None);
-    let mut longer = body.to_vec();
-    longer.push(0);
-    assert_eq!(decode_add_member_body(&longer), None);
-    let mut wrong_version = body;
-    wrong_version[0] = 2;
-    assert_eq!(decode_add_member_body(&wrong_version), None);
-    // A nil user id can never name an invitee.
-    let nil_body = encode_add_member_body([0_u8; 16]);
-    assert_eq!(decode_add_member_body(&nil_body), None);
-    assert_eq!(CallControlKind::AddMember as u8, 10);
-}
+    fn add_member_body_is_exact_and_rejects_nil_targets() {
+        let user = [0x11_u8; 16];
+        let body = encode_add_member_body(user);
+        assert_eq!(body.len(), CALL_ADD_MEMBER_BODY_BYTES);
+        assert_eq!(body[0], CALL_ADD_MEMBER_BODY_VERSION);
+        assert_eq!(decode_add_member_body(&body), Some(user));
+        assert_eq!(decode_add_member_body(&[]), None);
+        assert_eq!(decode_add_member_body(&body[..16]), None);
+        let mut longer = body.to_vec();
+        longer.push(0);
+        assert_eq!(decode_add_member_body(&longer), None);
+        let mut wrong_version = body;
+        wrong_version[0] = 2;
+        assert_eq!(decode_add_member_body(&wrong_version), None);
+        // A nil user id can never name an invitee.
+        let nil_body = encode_add_member_body([0_u8; 16]);
+        assert_eq!(decode_add_member_body(&nil_body), None);
+        assert_eq!(CallControlKind::AddMember as u8, 10);
+    }
 
-#[test]
+    #[test]
     fn signed_envelope_round_trips_and_nonce_is_accepted_once() {
         let (envelope, public, fingerprint) = signed_fixture([9; 32]);
         let encoded = envelope.encode().unwrap();
@@ -1467,20 +1513,35 @@ fn add_member_body_is_exact_and_rejects_nil_targets() {
     #[test]
     fn rejoin_proof_kind_and_body_round_trip_with_stable_wire_numbers() {
         // The wire number is shared with the hub, the Web client, JNI, and Swift.
-        assert_eq!(CallControlKind::try_from(9), Ok(CallControlKind::RejoinProof));
+        assert_eq!(
+            CallControlKind::try_from(9),
+            Ok(CallControlKind::RejoinProof)
+        );
         assert_eq!(CallControlKind::RejoinProof as u8, 9);
         // Every declared kind must decode. Kind 10 is AddMember and kind 11 is the
         // media-readiness handshake; before this rule was fixed, `try_from(10)`
         // returned InvalidInput, so an add-member envelope could be signed but never
         // decoded and the hub's AddMember arm was unreachable.
-        assert_eq!(CallControlKind::try_from(10), Ok(CallControlKind::AddMember));
+        assert_eq!(
+            CallControlKind::try_from(10),
+            Ok(CallControlKind::AddMember)
+        );
         assert_eq!(CallControlKind::AddMember as u8, 10);
-        assert_eq!(CallControlKind::try_from(11), Ok(CallControlKind::MediaReady));
+        assert_eq!(
+            CallControlKind::try_from(11),
+            Ok(CallControlKind::MediaReady)
+        );
         assert_eq!(CallControlKind::MediaReady as u8, 11);
-        assert_eq!(CallControlKind::try_from(12), Ok(CallControlKind::KeyframeRequest));
+        assert_eq!(
+            CallControlKind::try_from(12),
+            Ok(CallControlKind::KeyframeRequest)
+        );
         assert_eq!(CallControlKind::KeyframeRequest as u8, 12);
         // 13 is the next free number, and an undefined kind must stay undecodable.
-        assert_eq!(CallControlKind::try_from(13), Err(CallControlError::InvalidInput));
+        assert_eq!(
+            CallControlKind::try_from(13),
+            Err(CallControlError::InvalidInput)
+        );
 
         let proof = CallSetupBody::RejoinProof {
             nonce: [7; 32],
@@ -1656,12 +1717,16 @@ fn add_member_body_is_exact_and_rejects_nil_targets() {
             layer2: [2; 32],
         };
         let video_share = CallSetupBody::VideoPublicShares {
-            layer1: [1; 32], layer2: [2; 32],
+            layer1: [1; 32],
+            layer2: [2; 32],
             video_capabilities: crate::call_profile::CALL_VIDEO_CAP_H264_BASELINE_AVCC,
         };
         let video_share_body = encode_call_setup_body(&video_share).unwrap();
         assert_eq!(video_share_body.len(), 67);
-        assert_eq!(decode_call_setup_body(CallControlKind::KeyShare, &video_share_body), Ok((1, video_share)));
+        assert_eq!(
+            decode_call_setup_body(CallControlKind::KeyShare, &video_share_body),
+            Ok((1, video_share))
+        );
         assert!(CallSetupBody::decode(CallControlKind::KeyShare, 1, &[1; 65]).is_err());
         let invalid_mask = [1; 64].into_iter().chain([4]).collect::<Vec<_>>();
         assert!(CallSetupBody::decode(CallControlKind::KeyShare, 1, &invalid_mask).is_err());
@@ -1776,14 +1841,20 @@ fn add_member_body_is_exact_and_rejects_nil_targets() {
 
     #[test]
     fn keyframe_requests_round_trip_and_reject_non_canonical_payloads() {
-        assert_eq!(CallControlKind::try_from(12), Ok(CallControlKind::KeyframeRequest));
+        assert_eq!(
+            CallControlKind::try_from(12),
+            Ok(CallControlKind::KeyframeRequest)
+        );
         assert_eq!(CallControlKind::KeyframeRequest as u8, 12);
         assert_eq!(
             encode_keyframe_request(1, KEYFRAME_REASON_AFTER_FAILURE),
             Ok([1, 2])
         );
         assert_eq!(decode_keyframe_request(&[1, 2]), Ok((1, 2)));
-        assert_eq!(encode_keyframe_request(2, KEYFRAME_REASON_FIRST_FRAME), Ok([2, 1]));
+        assert_eq!(
+            encode_keyframe_request(2, KEYFRAME_REASON_FIRST_FRAME),
+            Ok([2, 1])
+        );
         assert_eq!(decode_keyframe_request(&[2, 4]), Ok((2, 4)));
         // Every reason the gate can produce is expressible.
         for reason in [
@@ -1803,7 +1874,15 @@ fn add_member_body_is_exact_and_rejects_nil_targets() {
             encode_keyframe_request(1, 0),
             Err(CallControlError::InvalidInput)
         );
-        for body in [&[][..], &[1][..], &[1, 1, 1][..], &[3, 1][..], &[9, 1][..], &[1, 0][..], &[1, 5][..]] {
+        for body in [
+            &[][..],
+            &[1][..],
+            &[1, 1, 1][..],
+            &[3, 1][..],
+            &[9, 1][..],
+            &[1, 0][..],
+            &[1, 5][..],
+        ] {
             assert_eq!(
                 decode_keyframe_request(body),
                 Err(CallControlError::InvalidInput),
@@ -1826,7 +1905,10 @@ fn add_member_body_is_exact_and_rejects_nil_targets() {
             decode_call_setup_body(CallControlKind::KeyframeRequest, &body),
             Ok((
                 CALL_KEYFRAME_REQUEST_PHASE,
-                CallSetupBody::KeyframeRequest { profile: 1, reason: 3 }
+                CallSetupBody::KeyframeRequest {
+                    profile: 1,
+                    reason: 3
+                }
             ))
         );
         // The same body under a different kind is a different message and must fail.

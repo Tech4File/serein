@@ -16,7 +16,7 @@ if str(Path(__file__).resolve().parents[2]) not in sys.path:
 from unittest.mock import patch
 
 from scripts.create_source_archive import (ROOT, check, included, newest_source, path_mtime, source_digest,
-                                           stamp, stamp_line, tree_digest, verify, write_stamp_file)
+                                           stamp, stamp_line, tree_digest, verify, write_stamp_file, source_files, markdown_files)
 
 
 class SourceArchiveSafetyTests(unittest.TestCase):
@@ -48,6 +48,21 @@ class SourceArchiveSafetyTests(unittest.TestCase):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text("fixture", encoding="utf-8")
                     self.assertEqual(included(path, base / "source.zip"), relative == "README.md", relative)
+
+    def test_source_walk_prunes_generated_private_and_symlinked_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            for rel in ("README.md", "src/public.md", "src/logic.js", "target/gen/ignore.md",
+                        "src/node_modules/package.js", "docs/private.md", "plans/private.md"):
+                path = base / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(rel, encoding="utf-8")
+            (base / "alias").symlink_to(base / "src", target_is_directory=True)
+            with patch("scripts.create_source_archive.ROOT", base):
+                paths = {path.relative_to(base).as_posix() for path in source_files()}
+                markdown = {path.relative_to(base).as_posix() for path in markdown_files()}
+            self.assertEqual(paths, {"README.md", "src/public.md", "src/logic.js"})
+            self.assertEqual(markdown, {"README.md", "src/public.md"})
 
     def test_includes_generated_wasm_runtime_when_present(self):
         wasm = ROOT / "frontend/web/serein_core.wasm"
