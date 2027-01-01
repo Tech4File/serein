@@ -346,7 +346,7 @@ impl H3CallConnection {
             .connect_reassembly
             .insert(offset, data, fin)
             .map_err(H3CallError::Reassembly)?;
-        let Some(fields) = self
+        let Some(fields) = (match self
             .request
             .as_mut()
             .ok_or(H3CallError::WrongState)?
@@ -355,16 +355,36 @@ impl H3CallConnection {
                 old_offset,
                 self.connect_reassembly.is_finished(),
                 &contiguous,
-            )
-            .map_err(H3CallError::Connect)?
-        else {
+            ) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    stream_id = id,
+                    old_offset,
+                    fin,
+                    contig_len = contiguous.len(),
+                    first_bytes = ?contiguous.iter().take(16).copied().collect::<Vec<_>>(),
+                    "WebTransport CONNECT decode failed"
+                );
+                return Err(H3CallError::Connect(error));
+            }
+        }) else {
             return Ok(Vec::new());
         };
+        tracing::info!(
+            stream_id = id,
+            header_names = ?fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            draft02 = ?fields.iter().find(|f| f.name == "sec-webtransport-http3-draft02").map(|f| f.value.as_str()),
+            wt_protocols = ?fields.iter().find(|f| f.name == "wt-available-protocols").map(|f| f.value.as_str()),
+            "WebTransport CONNECT headers decoded"
+        );
         let markers = fields
             .iter()
             .filter(|field| field.name == "sec-webtransport-http3-draft02")
             .collect::<Vec<_>>();
         if markers.len() != 1 || markers[0].value != "1" {
+            tracing::warn!(count = markers.len(), "WebTransport rejected: missing/invalid sec-webtransport-http3-draft02");
             return Err(H3CallError::Settings);
         }
         // ALPN h3 does not select a MOQT version. Inspect the entire bounded
@@ -377,6 +397,7 @@ impl H3CallConnection {
             || !serein_core::quic::webtransport_h3::offers_protocol(&offers[0].value, "moqt-22")
                 .unwrap_or(false)
         {
+            tracing::warn!(count = offers.len(), offered = ?offers.first().map(|f| f.value.as_str()), "WebTransport rejected: missing moqt-22 in wt-available-protocols");
             return Err(H3CallError::Settings);
         }
         let mut bridge = WebTransportCallBridge::new(self.id.clone(), self.peer, id, 15)
