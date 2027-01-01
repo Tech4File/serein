@@ -349,6 +349,7 @@ impl CallMediaSession {
     ///
     /// - Suite `1` (`CALL_SUITE_LEGACY_V1_AES256GCM_DUAL`): AES-256-GCM + AES-256-GCM (`SCMF` v1).
     /// - Suite `2` (`CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305`): AES-256-GCM + ChaCha20-Poly1305 (`SCMF` v2).
+    ///
     /// Unknown suite IDs fail closed with [`CallMediaError::UnsupportedSuite`].
     pub fn new_for_suite(
         suite_id: u16,

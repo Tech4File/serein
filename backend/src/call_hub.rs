@@ -1646,7 +1646,7 @@ impl CallHub {
         let mut state = self.state.lock().ok()?;
         expire(&mut state, Instant::now());
         let member = state.calls.get(&call_id)?.members.get(&target_user_id)?;
-        Some(member.allowed_devices.iter().copied().collect())
+        Some(member.allowed_devices.to_vec())
     }
 
     /// Deliberate room teardown after a security violation that cannot be

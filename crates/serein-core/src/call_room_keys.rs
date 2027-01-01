@@ -251,27 +251,6 @@ pub fn room_roster_digest(entries: &[RoomRosterEntry]) -> Result<[u8; 32], RoomK
     Ok(digest.finalize().into())
 }
 
-/// Canonical associated data for one wrapped layer.
-#[allow(clippy::too_many_arguments)]
-fn layer_aad(
-    layer: u8,
-    call_id: &[u8; 16],
-    epoch: u64,
-    roster_digest: &[u8; 32],
-    sender_device: &[u8; 16],
-    recipient_device: &[u8; 16],
-) -> [u8; 32] {
-    layer_aad_for_domain(
-        AAD_DOMAIN,
-        layer,
-        call_id,
-        epoch,
-        roster_digest,
-        sender_device,
-        recipient_device,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn layer_aad_for_domain(
     domain: &[u8],
@@ -334,6 +313,7 @@ fn validate_context(
 /// layer secrets, so the relay sees only ciphertext it cannot open and cannot move to
 /// another call, epoch, roster, sender or recipient. The caller must never reuse
 /// a wrapping nonce for a different envelope under the same context and pair.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn seal_sender_keys(
     keys: &RoomSenderKeys,
@@ -462,6 +442,7 @@ pub(crate) fn seal_sender_keys_for_suite(
 }
 
 /// Recipient side: open the sender keys sealed for this device and this roster epoch.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_sender_keys(
     envelope: &[u8],
