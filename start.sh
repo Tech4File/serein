@@ -217,7 +217,12 @@ printf 'Starting Serein %s: Web on %s:%s; API on %s; PostgreSQL %s.\n' \
   "$(cat VERSION)" "$SEREIN_WEB_LISTEN_HOST" "$SEREIN_WEB_PORT" "$LISTEN_ADDR" \
   "$(if [[ "$LOCAL_DATABASE" == true ]]; then printf 'local persistent volume'; else printf 'explicit external dev DB'; fi)"
 printf 'Call relay: %s\n' "$SEREIN_CALL_RELAY_STATE"
-printf 'Web calls: NOT READY - browser WebTransport/HTTP3 server is not implemented; audio and video cannot start yet.\n'
+if [[ -n "${SEREIN_WEBTRANSPORT_LISTEN_ADDR:-}" ]]; then
+  printf 'Web calls: EXPERIMENTAL WebTransport listener configured on %s (origin %s); browser interoperability and external UDP reachability must be verified.\n' \
+    "$SEREIN_WEBTRANSPORT_LISTEN_ADDR" "${SEREIN_WEBTRANSPORT_ORIGIN:-unset}"
+else
+  printf 'Web calls: NOT CONFIGURED - experimental HTTP/3 WebTransport listener is off until all SEREIN_WEBTRANSPORT_* variables and a browser-reachable UDP endpoint are configured (see CODESPACES.md).\n'
+fi
 printf 'Native calls: relay status above is a local prerequisite, not proof of reachability or a live call.\n'
 printf 'UDP tunnel: in another terminal run bash scripts/udp-tunnel.sh --check; configure an available provider there.\n'
 printf 'Set SEREIN_QUIC_PUBLIC_ENDPOINT in THIS shell before ./start.sh; a value is configuration, not a verified tunnel.\n'

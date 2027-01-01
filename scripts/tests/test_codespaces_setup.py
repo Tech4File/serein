@@ -176,6 +176,12 @@ class CodespacesSetupTests(unittest.TestCase):
                 value = json.load(response)
                 self.assertEqual(value, {"body": "challenge", "origin": "https://example.test",
                                          "cookie": "session=abc", "path": "/.well-known/serein/server-identity?x=1"})
+            wt_req = urllib.request.Request(base + "/.well-known/serein/webtransport-binding", data=b'{"challenge":"test"}',
+                        headers={"Origin": "https://example.test", "Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(wt_req, timeout=2) as response:
+                self.assertEqual(response.status, 201)
+                wt_value = json.load(response)
+                self.assertEqual(wt_value["path"], "/.well-known/serein/webtransport-binding")
             backend.shutdown()
             backend.server_close()
             with self.assertRaises(urllib.error.HTTPError) as error:

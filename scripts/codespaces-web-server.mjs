@@ -23,7 +23,7 @@ if (apiBase) {
 }
 
 // Fixed loopback upstream only: never turn this development server into an open proxy.
-const isApiPath = pathname => pathname === '/healthz' || pathname === '/.well-known/serein/server-identity' || pathname === '/api' || pathname.startsWith('/api/') || pathname === '/v1/ws';
+const isApiPath = pathname => pathname === '/healthz' || pathname === '/.well-known/serein/server-identity' || pathname === '/.well-known/serein/webtransport-binding' || pathname === '/api' || pathname.startsWith('/api/') || pathname === '/v1/ws';
 function proxy(req, res) {
   const upstream = http.request({ hostname: '127.0.0.1', port: apiPort, method: req.method, path: req.url, headers: { ...req.headers, host: `127.0.0.1:${apiPort}` } }, reply => {
     res.writeHead(reply.statusCode || 502, reply.headers);
