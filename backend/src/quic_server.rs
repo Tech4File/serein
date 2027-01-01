@@ -1178,9 +1178,17 @@ impl QuicUdpServer {
         if version != 1
             || destination_connection_id != destination_cid
             || !(8..=20).contains(&destination_connection_id.len())
-            || !(8..=20).contains(&source_connection_id.len())
+            || source_connection_id.len() > 20
             || self.routes.contains_key(destination_cid)
         {
+            if self.webtransport.is_some() {
+                tracing::warn!(
+                    version,
+                    dcid_len = destination_connection_id.len(),
+                    scid_len = source_connection_id.len(),
+                    "WebTransport Initial rejected by header checks"
+                );
+            }
             return None;
         }
         let token = token?;
@@ -1218,7 +1226,14 @@ impl QuicUdpServer {
             if self.routes.contains_key(&assigned_cid) {
                 return None;
             }
-            let dedupe_key = (source, source_connection_id.to_vec());
+            let dedupe_key = (
+                source,
+                if source_connection_id.is_empty() {
+                    destination_connection_id.to_vec()
+                } else {
+                    source_connection_id.to_vec()
+                },
+            );
             if self
                 .retry_dedupe
                 .get(&dedupe_key)
@@ -1260,17 +1275,31 @@ impl QuicUdpServer {
         // ID we handed out. The original DCID travels inside it, because Initial
         // keys derive from that value even after the Retry re-addresses packets.
         let original_dcid =
-            verify_retry_token(&self.reset_secret, peer, token, destination_cid, now_micros)?;
+            match verify_retry_token(&self.reset_secret, peer, token, destination_cid, now_micros) {
+                Some(dcid) => dcid,
+                None => {
+                    if self.webtransport.is_some() {
+                        tracing::warn!(?peer, "WebTransport Retry token verification failed");
+                    }
+                    return None;
+                }
+            };
         let local_cid = destination_cid.to_vec();
         let session = if self.webtransport.is_some() {
-            let endpoint = QuicHandshakeEndpoint::server_h3_after_retry(
+            let endpoint = match QuicHandshakeEndpoint::server_h3_after_retry(
                 self.tls_config.clone(),
                 original_dcid,
                 local_cid.clone(),
                 source_connection_id.to_vec(),
                 local_cid.clone(),
-            )
-            .ok()?;
+            ) {
+                Ok(ep) => ep,
+                Err(error) => {
+                    tracing::warn!(?error, scid_len = source_connection_id.len(), "WebTransport server_h3_after_retry failed");
+                    return None;
+                }
+            };
+            tracing::info!(?peer, scid_len = source_connection_id.len(), "WebTransport Retry verified; created browser H3 endpoint");
             WireSession::Browser {
                 endpoint: Box::new(endpoint),
                 h3: None,

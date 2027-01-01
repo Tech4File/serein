@@ -298,10 +298,7 @@ impl QuicHandshakeEndpoint {
         peer_cid: Vec<u8>,
         local_cid: Vec<u8>,
     ) -> Result<Self, EndpointError> {
-        validate_cids(&original_dcid, &peer_cid)?;
-        if local_cid.is_empty() || local_cid.len() > MAX_QUIC_CID_LEN {
-            return Err(EndpointError::InvalidConnectionId);
-        }
+        validate_server_cids(&original_dcid, &peer_cid, &local_cid)?;
         let (client_initial, server_initial) = derive_v1_initial_keys(&original_dcid)
             .map_err(|_| EndpointError::InvalidConnectionId)?;
         let params = encode_server_parameters(&local_cid, &original_dcid)?;
@@ -390,10 +387,7 @@ impl QuicHandshakeEndpoint {
         peer_cid: Vec<u8>,
         local_cid: Vec<u8>,
     ) -> Result<Self, EndpointError> {
-        validate_cids(&presented_dcid, &peer_cid)?;
-        if local_cid.is_empty() || local_cid.len() > MAX_QUIC_CID_LEN {
-            return Err(EndpointError::InvalidConnectionId);
-        }
+        validate_server_cids(&presented_dcid, &peer_cid, &local_cid)?;
         if presented_dcid != local_cid {
             return Err(EndpointError::ConnectionIdMismatch);
         }
@@ -836,7 +830,7 @@ impl QuicHandshakeEndpoint {
                 return Err(EndpointError::ConnectionIdMismatch);
             }
         } else {
-            if source.is_empty() || source.len() > MAX_QUIC_CID_LEN {
+            if source.len() > MAX_QUIC_CID_LEN {
                 return Err(EndpointError::InvalidConnectionId);
             }
             self.peer_cid = Some(source.to_vec());
@@ -2269,6 +2263,22 @@ fn ack_frame_from_packet_numbers(packet_numbers: &[u64]) -> Option<Frame> {
 
 fn validate_cids(initial_dcid: &[u8], local_cid: &[u8]) -> Result<(), EndpointError> {
     if !(8..=MAX_QUIC_CID_LEN).contains(&initial_dcid.len())
+        || local_cid.is_empty()
+        || local_cid.len() > MAX_QUIC_CID_LEN
+    {
+        return Err(EndpointError::InvalidConnectionId);
+    }
+    Ok(())
+}
+
+/// RFC 9000 permits clients (including Chrome/QUICHE) to omit Source Connection IDs.
+fn validate_server_cids(
+    initial_dcid: &[u8],
+    peer_cid: &[u8],
+    local_cid: &[u8],
+) -> Result<(), EndpointError> {
+    if !(8..=MAX_QUIC_CID_LEN).contains(&initial_dcid.len())
+        || peer_cid.len() > MAX_QUIC_CID_LEN
         || local_cid.is_empty()
         || local_cid.len() > MAX_QUIC_CID_LEN
     {

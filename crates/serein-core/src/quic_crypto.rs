@@ -419,7 +419,6 @@ pub fn encode_v1_retry_packet(
     token: &[u8],
 ) -> Result<Vec<u8>, QuicCryptoError> {
     if !(8..=MAX_CONNECTION_ID_LEN).contains(&original_destination_connection_id.len())
-        || destination_connection_id.is_empty()
         || destination_connection_id.len() > MAX_CONNECTION_ID_LEN
         || source_connection_id.is_empty()
         || source_connection_id.len() > MAX_CONNECTION_ID_LEN
