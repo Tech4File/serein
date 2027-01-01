@@ -138,7 +138,7 @@ class SourceArchiveEvidenceTests(unittest.TestCase):
         self.assertEqual(manifest["entry_count"], len(
             [name for name in zipfile.ZipFile(archive).namelist() if not name.endswith("ARCHIVE_MANIFEST.json")]))
         self.assertEqual(len(manifest["source_sha256"]), 64)
-        self.assertIn("/home/user/agent", " ".join(manifest["excluded"]),
+        self.assertIn("private working notes", " ".join(manifest["excluded"]),
                       "the memory folder must be declared as excluded")
 
 

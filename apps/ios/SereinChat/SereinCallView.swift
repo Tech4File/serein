@@ -112,6 +112,20 @@ struct SereinCallOverlay: View {
                     Button("Picture in Picture") { calls.startPictureInPicture() }
                         .font(.system(size: 12, relativeTo: .body))
                 }
+            } else if calls.isGroupCall && calls.roomVideoProfile == 2 {
+                SereinCallGroupVideoSurface(displayView: calls.roomVideoDisplayView)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 220)
+                    .background(Color.black, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(alignment: .bottomLeading) {
+                        Text(calls.roomVideoVisible
+                             ? (calls.roomVideoActiveSenderName.isEmpty ? "Active speaker video" : calls.roomVideoActiveSenderName)
+                             : "Waiting for a decoded group video frame")
+                            .font(.system(size: 10, relativeTo: .body))
+                            .padding(6).background(.black.opacity(0.55), in: Capsule())
+                            .foregroundStyle(.white).padding(8)
+                    }
+                    .padding(.horizontal, 16)
             }
             Spacer(minLength: 8)
             ZStack {
@@ -284,13 +298,14 @@ struct SereinCallOverlay: View {
                                         systemImage: calls.speakerEnabled ? "speaker.wave.3.fill" : "speaker.fill",
                                         color: calls.speakerEnabled ? SereinPalette.green : .secondary)
                     }.buttonStyle(.plain)
-                    if calls.phase == .connected {
+                    if calls.phase == .connected || calls.groupAudioActive {
                         Button { showAddPersonPicker = true } label: {
                             callButtonLabel(title: "Add", systemImage: "person.badge.plus", color: .secondary)
                         }.buttonStyle(.plain)
                     }
                 }
-                if calls.mediaMode == 2, calls.video != nil, calls.phase == .connected {
+                if calls.mediaMode == 2,
+                   ((calls.video != nil && calls.phase == .connected) || (calls.isGroupCall && calls.roomVideoProfile == 2)) {
                     Button { calls.toggleCamera() } label: {
                         callButtonLabel(title: calls.cameraEnabled ? "Camera off" : "Camera on",
                                         systemImage: calls.cameraEnabled ? "video.fill" : "video.slash.fill",
@@ -332,4 +347,12 @@ struct SereinCallOverlay: View {
         .contentShape(Rectangle())
         .accessibilityLabel(title)
     }
+}
+
+/// Embeds the coordinator's active-sender group video display layer.
+@MainActor
+struct SereinCallGroupVideoSurface: UIViewRepresentable {
+    let displayView: SereinCallVideoDisplayView
+    func makeUIView(context: Context) -> SereinCallVideoDisplayView { displayView }
+    func updateUIView(_ uiView: SereinCallVideoDisplayView, context: Context) {}
 }

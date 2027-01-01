@@ -66,11 +66,20 @@ final class SereinAndroidCallController implements AutoCloseable {
     private SereinCallRoomSession roomSession;
     private SereinCallControlConsumer.PinnedIdentityResolver extraRoomIdentityResolver;
     private volatile long roomAudioAlias;
+    private volatile long roomVideoAlias;
     private volatile boolean roomAudioRunning;
     private volatile long roomCaptureGeneration;
     private volatile android.media.AudioRecord roomRecorder;
     private volatile Thread roomAudioThread;
+    private volatile SereinAndroidVideoCodec roomVideoCodec;
+    private volatile SereinCoreNative.VideoReceiver roomVideoGate;
+    private volatile UUID roomActiveVideoSender;
+    private final java.util.concurrent.atomic.AtomicBoolean roomVideoSendSlot = new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.Map<UUID, Integer> peerVideoCaps = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Volatile active-call-scoped signing keys for cross-contact group co-participants. Never persisted. */
+    private final java.util.Map<UUID, SereinCallControlConsumer.PinnedDevice> ephemeralRoomMemberPins = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<UUID, android.media.AudioTrack> roomTracks = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<UUID, android.media.MediaCodec> roomOpusDecoders = new java.util.concurrent.ConcurrentHashMap<>();
     private long nextAudioObjectId = 1;
     private long nextVideoObjectId = 1;
     private volatile boolean lastMutedState;
@@ -114,7 +123,7 @@ final class SereinAndroidCallController implements AutoCloseable {
                 if (closed.get()) { connected.close(); throw new IllegalStateException("Call controller closed during QUIC setup."); }
                 UUID localDevice = UUID.fromString(engine.localDeviceId());
                 SereinCallSessionControl sessionControl = new SereinCallSessionControl(engine.callSigningKeyPair(), engine.localDeviceId(), connected);
-                SereinCallControlConsumer eventConsumer = new SereinCallControlConsumer(localDevice, engine.callIdentityResolver());
+                SereinCallControlConsumer eventConsumer = new SereinCallControlConsumer(localDevice, roomAwareIdentityResolver());
                 synchronized (callLock) {
                     if (closed.get()) { eventConsumer.close(); sessionControl.close(); connected.close(); throw new IllegalStateException("Call controller closed during QUIC setup."); }
                     transport = connected; control = sessionControl; consumer = eventConsumer;
@@ -145,6 +154,7 @@ final class SereinAndroidCallController implements AutoCloseable {
         synchronized (callLock) {
             videoSurface = surface;
             if (videoSession != null) videoSession.setRenderSurface(surface);
+            if (roomVideoCodec != null) roomVideoCodec.setRenderSurface(surface);
         }
     }
 
@@ -153,6 +163,7 @@ final class SereinAndroidCallController implements AutoCloseable {
             if (activeCallId == null || activeMediaMode != 2) return;
             cameraWanted = enabled && cameraGranted();
             if (videoSession != null) videoSession.setCameraEnabled(cameraWanted);
+            if (roomVideoCodec != null) roomVideoCodec.setCameraEnabled(cameraWanted);
         }
     }
 
@@ -236,6 +247,27 @@ final class SereinAndroidCallController implements AutoCloseable {
     }
 
     boolean isRoomActive() { synchronized (callLock) { return roomSession != null && roomSession.committed(); } }
+
+    UUID currentActiveCallId() { synchronized (callLock) { return activeCallId; } }
+
+    java.util.Set<String> currentRoomParticipantUserIds() {
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        synchronized (callLock) {
+            if (roomSession != null && roomSession.committed()) {
+                for (SereinCallRoomSession.Member member : roomSession.roster()) {
+                    if (member.userId != null) ids.add(member.userId.toString());
+                }
+            }
+            JSONArray parts = lastParticipants;
+            for (int i = 0; parts != null && i < parts.length(); i++) {
+                JSONObject p = parts.optJSONObject(i);
+                if (p == null) continue;
+                String uid = p.optString("user_id", "");
+                if (!uid.isEmpty()) ids.add(uid);
+            }
+        }
+        return ids;
+    }
 
     void setRoomIdentityResolver(SereinCallControlConsumer.PinnedIdentityResolver resolver) {
         synchronized (callLock) { extraRoomIdentityResolver = resolver; }
@@ -446,7 +478,7 @@ final class SereinAndroidCallController implements AutoCloseable {
             SereinCallSessionControl newControl = new SereinCallSessionControl(engine.callSigningKeyPair(),
                     engine.localDeviceId(), replacement);
             SereinCallControlConsumer newConsumer = new SereinCallControlConsumer(
-                    UUID.fromString(engine.localDeviceId()), engine.callIdentityResolver());
+                    UUID.fromString(engine.localDeviceId()), roomAwareIdentityResolver());
             synchronized (callLock) {
                 if (closed.get() || window != reconnectWindow) {
                     newConsumer.close(); newControl.close(); replacement.close();
@@ -646,8 +678,10 @@ final class SereinAndroidCallController implements AutoCloseable {
             if ((verified.kind == 1 || verified.kind == 2) && (isGroupInvitee || (roomSession != null && roomSession.staging()))) {
                 try {
                     SereinCallRoomSession room;
-                    synchronized (callLock) { room = roomSession; }
-                    if (room != null) room.acceptPairControl(verified);
+                    UUID currentCall;
+                    synchronized (callLock) { room = roomSession; currentCall = activeCallId; }
+                    if (room != null && currentCall != null && currentCall.equals(verified.callId))
+                        room.acceptPairControl(verified);
                 } finally { Arrays.fill(verified.payload, (byte) 0); }
                 return;
             }
@@ -715,7 +749,8 @@ final class SereinAndroidCallController implements AutoCloseable {
         synchronized (callLock) {
             if (event == null || activeCallId == null || callLifecycle == null) return false;
             int phase = callLifecycle.phase();
-            if (phase != SereinCallReconnectWindow.PHASE_CONNECTED && phase != 4) return false;
+            boolean committedRoom = roomSession != null && roomSession.committed();
+            if (!committedRoom && phase != SereinCallReconnectWindow.PHASE_CONNECTED && phase != 4) return false;
             JSONArray parts = event.optJSONArray("participants");
             if (parts == null) return false;
             int joined = 0; boolean self = false;
@@ -742,10 +777,7 @@ final class SereinAndroidCallController implements AutoCloseable {
                 SereinCallAudioProfile.platformCode(engine.localPlatform()),
                 new SereinCallRoomSession.Callbacks() {
                     @Override public SereinCallControlConsumer.PinnedDevice resolvePinned(UUID userId, UUID deviceId) throws Exception {
-                        SereinCallControlConsumer.PinnedDevice p = engine.callIdentityResolver().resolve(userId, deviceId);
-                        if (p != null) return p;
-                        SereinCallControlConsumer.PinnedIdentityResolver extra = extraRoomIdentityResolver;
-                        return extra == null ? null : extra.resolve(userId, deviceId);
+                        return roomAwareIdentityResolver().resolve(userId, deviceId);
                     }
                     @Override public void sendRoomControl(UUID c, long epoch, UUID recipient, byte[] body) throws Exception {
                         activeControl.sendRoomControl(c, epoch, recipient.toString(), body);
@@ -769,15 +801,20 @@ final class SereinAndroidCallController implements AutoCloseable {
         if (parts == null) return;
         List<SereinCallRoomSession.Member> joined = new ArrayList<>();
         List<SereinCallRoomSession.Member> accepted = new ArrayList<>();
+        int localCaps = activeMediaMode == 2 && nativeVideoAvailable && cameraWanted
+                ? SereinCoreNative.VIDEO_CAP_H264_AVCC : 0;
+        String localId = engine.localDeviceId();
         for (int i = 0; i < parts.length(); i++) {
             JSONObject p = parts.optJSONObject(i);
             if (p == null || p.isNull("device_id")) continue;
             UUID uid = UUID.fromString(p.getString("user_id"));
             UUID did = UUID.fromString(p.getString("device_id"));
-            int platform = did.toString().equals(engine.localDeviceId())
+            boolean isSelf = did.toString().equals(localId);
+            int platform = isSelf
                     ? SereinCallAudioProfile.platformCode(engine.localPlatform())
                     : SereinCallAudioProfile.platformCode(engine.peerPlatform(did.toString()));
-            SereinCallRoomSession.Member m = new SereinCallRoomSession.Member(uid, did, platform, new byte[65], new byte[32]);
+            int caps = isSelf ? localCaps : peerVideoCaps.getOrDefault(did, -1);
+            SereinCallRoomSession.Member m = new SereinCallRoomSession.Member(uid, did, platform, caps, new byte[65], new byte[32]);
             if (p.optBoolean("joined")) joined.add(m); else accepted.add(m);
         }
         if (joined.size() < 2 || accepted.isEmpty()) return;
@@ -853,9 +890,83 @@ final class SereinAndroidCallController implements AutoCloseable {
         if (activeTransport != null) {
             try { activeTransport.clearCallTracks(call); } catch (RuntimeException ignored) { }
             startRoomAudio(call, snap, activeTransport);
+            if (snap.videoProfile == SereinCoreNative.VIDEO_PROFILE_H264_AVCC && nativeVideoAvailable) {
+                startRoomVideo(call, snap, activeTransport);
+            }
         } else {
             postGroupAudioState(call, snap.epoch, false, "Group audio cannot start: call transport unavailable.");
         }
+    }
+
+    private void startRoomVideo(UUID call, SereinCallRoomSession.Snapshot snap, SereinCallNativeTransport activeTransport) {
+        try {
+            long videoAlias = 100L + ((snap.epoch % 500L) * 4L) + 1L;
+            roomVideoAlias = videoAlias;
+            roomActiveVideoSender = null;
+            UUID local = UUID.fromString(engine.localDeviceId());
+            activeTransport.requestRoomTrack(1, call, snap.epoch, local, 2, SereinCoreNative.VIDEO_PROFILE_H264_AVCC, videoAlias);
+            for (SereinCallRoomSession.Member m : snap.roster) {
+                if (local.equals(m.deviceId)) continue;
+                activeTransport.requestRoomTrack(2, call, snap.epoch, m.deviceId, 2, SereinCoreNative.VIDEO_PROFILE_H264_AVCC, 0);
+            }
+            SereinCoreNative.VideoReceiver gate = SereinCoreNative.createVideoReceiver(SereinCoreNative.VIDEO_PROFILE_H264_AVCC);
+            SereinAndroidVideoCodec codec = new SereinAndroidVideoCodec(context, new SereinAndroidVideoCodec.Listener() {
+                @Override public void onEncoded(byte[] frame, long timestampUs) {
+                    if (closed.get() || !cameraWanted || !roomVideoSendSlot.compareAndSet(false, true)) return;
+                    byte[] clear = java.nio.ByteBuffer.allocate(13 + frame.length)
+                            .putLong(timestampUs).putInt(66_667).put((byte) 1).put(frame).array();
+                    try {
+                        SereinCallRoomSession room;
+                        SereinCallNativeTransport active;
+                        synchronized (callLock) { room = roomSession; active = transport; }
+                        if (room != null && room.committed() && active != null && call.equals(activeCallId)) {
+                            room.sealAndSendMedia(2, SereinCoreNative.VIDEO_PROFILE_H264_AVCC, clear, videoAlias, active);
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        Arrays.fill(clear, (byte) 0);
+                        roomVideoSendSlot.set(false);
+                    }
+                }
+                @Override public void onRendered() {
+                    main.post(() -> { if (!closed.get() && call.equals(currentCallId())) listener.onRemoteVideo(true); });
+                }
+                @Override public void onDecoderReset() {
+                    try { if (roomVideoGate != null) roomVideoGate.noteDecodeFailure(); } catch (IllegalStateException ignored) { }
+                    main.post(() -> { if (!closed.get() && call.equals(currentCallId())) listener.onRemoteVideo(false); });
+                }
+                @Override public void onCameraStopped() {
+                    cameraWanted = false;
+                    main.post(() -> { if (!closed.get() && call.equals(currentCallId())) listener.onVideoStatus("Group camera unavailable. Audio continues."); });
+                }
+            });
+            synchronized (callLock) {
+                if (closed.get() || !call.equals(activeCallId) || activeMembershipEpoch != snap.epoch) {
+                    codec.close(); gate.close(); return;
+                }
+                roomVideoGate = gate;
+                roomVideoCodec = codec;
+                codec.setRenderSurface(videoSurface);
+                codec.setCameraEnabled(cameraWanted);
+            }
+            main.post(() -> { if (!closed.get() && call.equals(currentCallId())) listener.onVideoStatus("Group H.264 AVCC video started (active-sender stage)."); });
+        } catch (RuntimeException unavailable) {
+            stopRoomVideo();
+            main.post(() -> { if (!closed.get() && call.equals(currentCallId())) listener.onVideoStatus("Group video unavailable. Audio continues."); });
+        }
+    }
+
+    private void stopRoomVideo() {
+        SereinAndroidVideoCodec codec;
+        SereinCoreNative.VideoReceiver gate;
+        synchronized (callLock) {
+            codec = roomVideoCodec; roomVideoCodec = null;
+            gate = roomVideoGate; roomVideoGate = null;
+            roomActiveVideoSender = null;
+            roomVideoAlias = 0;
+        }
+        if (codec != null) codec.close();
+        if (gate != null) gate.close();
     }
 
     private void postGroupAudioState(UUID call, long epoch, boolean captureStarted, String message) {
@@ -878,8 +989,9 @@ final class SereinAndroidCallController implements AutoCloseable {
                 if (local.equals(m.deviceId)) continue;
                 activeTransport.requestRoomTrack(2, call, snap.epoch, m.deviceId, 1, snap.audioProfile, 0);
             }
-            if (snap.audioProfile != SereinCallAudioProfile.PCM16) {
-                postGroupAudioState(call, snap.epoch, false, "Group Opus audio is not available: native encoder wiring is incomplete.");
+            final boolean isOpus = snap.audioProfile == SereinCallAudioProfile.OPUS;
+            if (!isOpus && snap.audioProfile != SereinCallAudioProfile.PCM16) {
+                postGroupAudioState(call, snap.epoch, false, "Unsupported group audio profile: " + snap.audioProfile);
                 return;
             }
             if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
@@ -887,8 +999,25 @@ final class SereinAndroidCallController implements AutoCloseable {
                 postGroupAudioState(call, snap.epoch, false, "Group room audio requires microphone permission.");
                 return;
             }
-            int sampleRate = SereinCallAudioProfile.PCM16_SAMPLE_RATE;
-            int frameBytes = SereinCallAudioProfile.PCM16_FRAME_BYTES;
+            int sampleRate = isOpus ? 48_000 : SereinCallAudioProfile.PCM16_SAMPLE_RATE;
+            int frameBytes = isOpus ? 1920 : SereinCallAudioProfile.PCM16_FRAME_BYTES;
+            final android.media.MediaCodec opusEncoder;
+            if (isOpus) {
+                android.media.MediaFormat format = android.media.MediaFormat.createAudioFormat("audio/opus", 48_000, 1);
+                format.setInteger(android.media.MediaFormat.KEY_BIT_RATE, 32_000);
+                format.setInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE, frameBytes * 4);
+                String encoderName = new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+                        .findEncoderForFormat(format);
+                if (encoderName == null) {
+                    postGroupAudioState(call, snap.epoch, false, "Group Opus audio unavailable: device has no 48 kHz mono Opus encoder.");
+                    return;
+                }
+                opusEncoder = android.media.MediaCodec.createByCodecName(encoderName);
+                opusEncoder.configure(format, null, null, android.media.MediaCodec.CONFIGURE_FLAG_ENCODE);
+                opusEncoder.start();
+            } else {
+                opusEncoder = null;
+            }
             int minIn = android.media.AudioRecord.getMinBufferSize(sampleRate,
                     android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT);
             android.media.AudioRecord recorder = new android.media.AudioRecord(
@@ -897,6 +1026,7 @@ final class SereinAndroidCallController implements AutoCloseable {
                     Math.max(minIn * 2, frameBytes * 4));
             if (recorder.getState() != android.media.AudioRecord.STATE_INITIALIZED) {
                 recorder.release();
+                if (opusEncoder != null) { try { opusEncoder.stop(); } catch (RuntimeException ignored) { } try { opusEncoder.release(); } catch (RuntimeException ignored) { } }
                 postGroupAudioState(call, snap.epoch, false, "Group microphone could not be initialized.");
                 return;
             }
@@ -904,6 +1034,7 @@ final class SereinAndroidCallController implements AutoCloseable {
             synchronized (callLock) {
                 if (closed.get() || !call.equals(activeCallId) || activeMembershipEpoch != snap.epoch) {
                     recorder.release();
+                    if (opusEncoder != null) { try { opusEncoder.stop(); } catch (RuntimeException ignored) { } try { opusEncoder.release(); } catch (RuntimeException ignored) { } }
                     return;
                 }
                 captureGeneration = ++roomCaptureGeneration;
@@ -920,10 +1051,13 @@ final class SereinAndroidCallController implements AutoCloseable {
                     }
                 }
                 recorder.release();
+                if (opusEncoder != null) { try { opusEncoder.stop(); } catch (RuntimeException ignored) { } try { opusEncoder.release(); } catch (RuntimeException ignored) { } }
                 throw failure;
             }
             Thread thread = daemon(() -> {
                 byte[] buf = new byte[frameBytes];
+                android.media.MediaCodec.BufferInfo encInfo = isOpus ? new android.media.MediaCodec.BufferInfo() : null;
+                long txPtsUs = 0;
                 try {
                     while (roomAudioRunning && roomCaptureGeneration == captureGeneration && !closed.get()) {
                         int read = 0;
@@ -939,7 +1073,36 @@ final class SereinAndroidCallController implements AutoCloseable {
                         synchronized (callLock) { room = roomSession; }
                         if (room == null || !room.committed())
                             throw new IllegalStateException("Committed group room is unavailable.");
-                        room.sealAndSendMedia(1, SereinCallAudioProfile.PCM16, buf, alias, activeTransport);
+                        if (opusEncoder == null) {
+                            room.sealAndSendMedia(1, SereinCallAudioProfile.PCM16, buf, alias, activeTransport);
+                        } else {
+                            int inIdx = opusEncoder.dequeueInputBuffer(10_000);
+                            if (inIdx >= 0) {
+                                java.nio.ByteBuffer inBuf = opusEncoder.getInputBuffer(inIdx);
+                                if (inBuf != null && inBuf.capacity() >= frameBytes) {
+                                    inBuf.clear(); inBuf.put(buf, 0, frameBytes);
+                                    opusEncoder.queueInputBuffer(inIdx, 0, frameBytes, txPtsUs, 0);
+                                    txPtsUs += 20_000;
+                                }
+                            }
+                            while (roomAudioRunning && roomCaptureGeneration == captureGeneration && !closed.get()) {
+                                int outIdx = opusEncoder.dequeueOutputBuffer(encInfo, 0);
+                                if (outIdx < 0) break;
+                                try {
+                                    if (encInfo.size > 0 && encInfo.size <= 1275
+                                            && (encInfo.flags & android.media.MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                        java.nio.ByteBuffer outBuf = opusEncoder.getOutputBuffer(outIdx);
+                                        if (outBuf != null) {
+                                            outBuf.position(encInfo.offset); outBuf.limit(encInfo.offset + encInfo.size);
+                                            byte[] packet = new byte[encInfo.size];
+                                            outBuf.get(packet);
+                                            try { room.sealAndSendMedia(1, SereinCallAudioProfile.OPUS, packet, alias, activeTransport); }
+                                            finally { Arrays.fill(packet, (byte) 0); }
+                                        }
+                                    }
+                                } finally { opusEncoder.releaseOutputBuffer(outIdx, false); }
+                            }
+                        }
                     }
                 } catch (Exception failure) {
                     boolean ownsRecorder;
@@ -954,8 +1117,12 @@ final class SereinAndroidCallController implements AutoCloseable {
                     }
                 } finally {
                     Arrays.fill(buf, (byte) 0);
+                    if (opusEncoder != null) {
+                        try { opusEncoder.stop(); } catch (RuntimeException ignored) { }
+                        try { opusEncoder.release(); } catch (RuntimeException ignored) { }
+                    }
                 }
-            }, "serein-room-audio-tx");
+            }, isOpus ? "serein-room-opus-tx" : "serein-room-audio-tx");
             roomAudioThread = thread;
             thread.start();
             postGroupAudioState(call, snap.epoch, true, "Group microphone active; media connectivity remains unconfirmed.");
@@ -998,6 +1165,92 @@ final class SereinAndroidCallController implements AutoCloseable {
                         return t;
                     });
                     track.write(opened.plaintext, 0, opened.plaintext.length);
+                } else if (opened.mediaKind == 1 && opened.codecProfile == SereinCallAudioProfile.OPUS
+                        && opened.plaintext.length > 0 && opened.plaintext.length <= 1275) {
+                    android.media.MediaCodec decoder = roomOpusDecoders.computeIfAbsent(opened.senderDeviceId, k -> {
+                        try {
+                            android.media.MediaFormat fmt = android.media.MediaFormat.createAudioFormat("audio/opus", 48_000, 1);
+                            fmt.setInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE, 8192);
+                            String name = new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+                                    .findDecoderForFormat(fmt);
+                            if (name == null) return null;
+                            android.media.MediaCodec d = android.media.MediaCodec.createByCodecName(name);
+                            d.configure(fmt, null, null, 0);
+                            d.start();
+                            return d;
+                        } catch (Exception unavailable) { return null; }
+                    });
+                    if (decoder != null) {
+                        int inIdx = decoder.dequeueInputBuffer(0);
+                        if (inIdx >= 0) {
+                            java.nio.ByteBuffer inBuf = decoder.getInputBuffer(inIdx);
+                            if (inBuf != null && inBuf.capacity() >= opened.plaintext.length) {
+                                inBuf.clear(); inBuf.put(opened.plaintext);
+                                decoder.queueInputBuffer(inIdx, 0, opened.plaintext.length,
+                                        android.os.SystemClock.elapsedRealtimeNanos() / 1000, 0);
+                            }
+                        }
+                        android.media.AudioTrack track = roomTracks.computeIfAbsent(opened.senderDeviceId, k -> {
+                            int minOut = android.media.AudioTrack.getMinBufferSize(
+                                    48_000, android.media.AudioFormat.CHANNEL_OUT_MONO,
+                                    android.media.AudioFormat.ENCODING_PCM_16BIT);
+                            android.media.AudioTrack t = new android.media.AudioTrack.Builder()
+                                    .setAudioAttributes(new android.media.AudioAttributes.Builder()
+                                            .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                                    .setAudioFormat(new android.media.AudioFormat.Builder()
+                                            .setSampleRate(48_000)
+                                            .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                                            .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT).build())
+                                    .setBufferSizeInBytes(Math.max(minOut * 2, 1920 * 4))
+                                    .setTransferMode(android.media.AudioTrack.MODE_STREAM).build();
+                            t.play();
+                            return t;
+                        });
+                        android.media.MediaCodec.BufferInfo decInfo = new android.media.MediaCodec.BufferInfo();
+                        while (true) {
+                            int outIdx = decoder.dequeueOutputBuffer(decInfo, 0);
+                            if (outIdx < 0) break;
+                            try {
+                                if (decInfo.size > 0) {
+                                    java.nio.ByteBuffer outBuf = decoder.getOutputBuffer(outIdx);
+                                    if (outBuf != null) {
+                                        outBuf.position(decInfo.offset); outBuf.limit(decInfo.offset + decInfo.size);
+                                        byte[] pcm = new byte[decInfo.size];
+                                        outBuf.get(pcm);
+                                        try { track.write(pcm, 0, pcm.length, android.media.AudioTrack.WRITE_NON_BLOCKING); }
+                                        finally { Arrays.fill(pcm, (byte) 0); }
+                                    }
+                                }
+                            } finally { decoder.releaseOutputBuffer(outIdx, false); }
+                        }
+                    }
+                } else if (opened.mediaKind == 2 && opened.codecProfile == SereinCoreNative.VIDEO_PROFILE_H264_AVCC
+                        && opened.plaintext.length > 16
+                        && opened.plaintext.length <= 13 + 3 + SereinAndroidVideoCodec.MAX_AU) {
+                    SereinAndroidVideoCodec codec = roomVideoCodec;
+                    SereinCoreNative.VideoReceiver gate = roomVideoGate;
+                    if (codec != null && gate != null) {
+                        java.nio.ByteBuffer body = java.nio.ByteBuffer.wrap(opened.plaintext);
+                        long ts = body.getLong(); int dur = body.getInt(); int ver = body.get() & 255;
+                        if (ts >= 0 && dur >= 1 && dur <= 200_000 && ver == 1) {
+                            byte[] framed = Arrays.copyOfRange(opened.plaintext, 13, opened.plaintext.length);
+                            try {
+                                boolean isKey = framed.length > 3 && (framed[2] & 1) == 1;
+                                UUID currentSender = roomActiveVideoSender;
+                                if (!opened.senderDeviceId.equals(currentSender)) {
+                                    if (!isKey) return true;
+                                    codec.discardDecoderState();
+                                    roomActiveVideoSender = opened.senderDeviceId;
+                                }
+                                SereinCoreNative.VideoFrame vf = gate.accept(framed);
+                                if (vf != null) {
+                                    try { if (!codec.decode(vf.payload, vf.keyframe, ts)) codec.discardDecoderState(); }
+                                    finally { Arrays.fill(vf.payload, (byte) 0); }
+                                }
+                            } finally { Arrays.fill(framed, (byte) 0); }
+                        }
+                    }
                 }
             } finally {
                 Arrays.fill(opened.plaintext, (byte) 0);
@@ -1024,6 +1277,12 @@ final class SereinAndroidCallController implements AutoCloseable {
             try { track.release(); } catch (RuntimeException ignored) { }
         }
         roomTracks.clear();
+        for (android.media.MediaCodec dec : roomOpusDecoders.values()) {
+            try { dec.stop(); } catch (RuntimeException ignored) { }
+            try { dec.release(); } catch (RuntimeException ignored) { }
+        }
+        roomOpusDecoders.clear();
+        stopRoomVideo();
         roomAudioAlias = 0;
     }
 
@@ -1196,7 +1455,8 @@ final class SereinAndroidCallController implements AutoCloseable {
             activeMediaMode = "video".equals(event.optString("media_mode")) ? 2 : 1;
             int localPlatform = SereinCallAudioProfile.platformCode(engine.localPlatform());
             int peerPlatform = SereinCallAudioProfile.platformCode(engine.peerPlatform(peerDevice.toString()));
-            int videoCapabilities = activeMediaMode == 2 && nativeVideoAvailable && cameraWanted && (peerPlatform == 2 || peerPlatform == 3)
+            int videoCapabilities = activeMediaMode == 2 && nativeVideoAvailable && cameraWanted
+                    && peerPlatform >= 1 && peerPlatform <= 3
                     ? SereinCoreNative.VIDEO_CAP_H264_AVCC : 0;
             int packedProfile = SereinCoreNative.callMediaProfiles(localPlatform, peerPlatform, 0, 0);
             activeMediaProfile = SereinCoreNative.callMediaAudioProfile(packedProfile);
@@ -1249,6 +1509,7 @@ final class SereinAndroidCallController implements AutoCloseable {
                 callLifecycle.confirmLayer1();
                 callLifecycle.confirmLayer2();
                 endpointKeysConfirmed = true;
+                if (activePeerDeviceId != null) peerVideoCaps.put(activePeerDeviceId, current.peerVideoCapabilities());
                 if (activeMediaMode == 2 && current.videoProfile() == 0) { activeMediaMode = 1; cameraWanted = false; }
             }
             notifyEndpointReadyIfPossible();
@@ -1305,6 +1566,47 @@ final class SereinAndroidCallController implements AutoCloseable {
         main.post(() -> { if (!closed.get()) listener.onEndpointSetupFailure(message); });
     }
 
+    private SereinCallControlConsumer.PinnedIdentityResolver roomAwareIdentityResolver() {
+        return (userId, deviceId) -> {
+            SereinCallControlConsumer.PinnedDevice direct = engine.callIdentityResolver().resolve(userId, deviceId);
+            if (direct != null) return direct.pinned ? direct : null;
+            SereinCallControlConsumer.PinnedIdentityResolver extra = extraRoomIdentityResolver;
+            if (extra != null) {
+                SereinCallControlConsumer.PinnedDevice extraPin = extra.resolve(userId, deviceId);
+                if (extraPin != null && extraPin.pinned) return extraPin;
+            }
+            SereinCallControlConsumer.PinnedDevice cached = ephemeralRoomMemberPins.get(deviceId);
+            if (cached != null && userId.equals(cached.userId) && cached.pinned) return cached;
+            UUID call;
+            boolean allowed;
+            synchronized (callLock) {
+                call = activeCallId;
+                allowed = call != null && (isGroupInvitee || isRoomActive() || currentRoomParticipantUserIds().contains(userId.toString()));
+            }
+            if (!allowed) return null;
+            try {
+                JSONObject body = api.callMemberKeys(call.toString(), userId.toString()).get(5, TimeUnit.SECONDS);
+                JSONArray devices = body == null ? null : body.optJSONArray("devices");
+                for (int i = 0; devices != null && i < devices.length(); i++) {
+                    JSONObject row = devices.optJSONObject(i);
+                    if (row == null) continue;
+                    if (!deviceId.toString().equalsIgnoreCase(row.optString("device_id", ""))) continue;
+                    JSONObject jwk = row.optJSONObject("signing_public_key");
+                    if (jwk == null) continue;
+                    byte[] sec1 = SereinDeviceCrypto.signingPublicSec1(jwk);
+                    byte[] fp = SereinDeviceCrypto.signingPublicFingerprint(jwk);
+                    SereinCallControlConsumer.PinnedDevice resolved =
+                            new SereinCallControlConsumer.PinnedDevice(userId, deviceId, sec1, fp, true);
+                    ephemeralRoomMemberPins.put(deviceId, resolved);
+                    return resolved;
+                }
+            } catch (Exception ignored) {
+                // Fail closed if the hub refuses or the lookup times out.
+            }
+            return null;
+        };
+    }
+
     private void clearCallState(UUID callId) {
         SereinCallHandshakeCoordinator old = null;
         SereinCallRoomSession oldRoom = null;
@@ -1319,6 +1621,8 @@ final class SereinAndroidCallController implements AutoCloseable {
             oldRoom = roomSession; roomSession = null;
             if (roomRelayNonce != null) { Arrays.fill(roomRelayNonce, (byte) 0); roomRelayNonce = null; }
             isGroupInvitee = false; lastParticipants = null; extraRoomIdentityResolver = null;
+            peerVideoCaps.clear();
+            ephemeralRoomMemberPins.clear();
             nextAudioObjectId = 1; nextVideoObjectId = 1; lastMutedState = false;
             cameraWanted = false;
             old = handshake; handshake = null;

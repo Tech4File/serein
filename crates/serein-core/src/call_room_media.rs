@@ -32,8 +32,9 @@ use crate::call_room_keys::{sign_group_frame, verify_group_frame, RoomKeyError, 
 
 /// Version byte of the group frame header.
 pub const ROOM_FRAME_HEADER_VERSION: u8 = 1;
-/// Reserved group-frame header version for suite v2 (AES-256-GCM + ChaCha20-Poly1305).
-/// Rejected with [`RoomMediaError::UnsupportedSuite`]; never reinterpreted as v1.
+/// Group-frame header version for suite v2 (AES-256-GCM + ChaCha20-Poly1305).
+/// Accepted only by suite v2 room sessions; rejected with
+/// [`RoomMediaError::UnsupportedSuite`] by legacy suite v1 sessions.
 pub const ROOM_FRAME_HEADER_SUITE_V2_VERSION: u8 = 2;
 /// Fixed header: version, kind, profile, call, epoch, roster, sender, sequence, length.
 pub const ROOM_FRAME_HEADER_BYTES: usize = 1 + 1 + 2 + 16 + 8 + 32 + 16 + 8 + 4;
@@ -1975,16 +1976,16 @@ mod tests {
 
     #[test]
     fn malformed_and_oversized_frames_are_refused() {
-        let keys = keys(0x15);
+        let room_keys = keys(0x15);
         let signer = signing_key(0x66);
         let public = public_sec1(&signer);
-        let mut sender = RoomMediaSender::new(&keys, context(1, 1)).unwrap();
+        let mut sender = RoomMediaSender::new(&room_keys, context(1, 1)).unwrap();
         assert!(matches!(
             sender.seal(&vec![0_u8; ROOM_FRAME_MAX_PLAINTEXT_BYTES + 1], &signer),
             Err(RoomMediaError::FrameTooLarge)
         ));
         let signed = sender.seal(&[0x60; 32], &signer).unwrap();
-        let mut receiver = RoomMediaReceiver::new(&keys, context(1, 1)).unwrap();
+        let mut receiver = RoomMediaReceiver::new(&room_keys, context(1, 1)).unwrap();
         for cut in [0, 1, 2, 9, ROOM_FRAME_HEADER_BYTES] {
             if cut < signed.len() {
                 assert!(receiver.open(&signed[..cut], &public).is_err(), "cut {cut}");
@@ -2055,7 +2056,7 @@ mod tests {
         ));
         assert!(matches!(
             RoomMediaReceiver::new(
-                &keys,
+                &room_keys,
                 RoomMediaContext {
                     membership_epoch: 0,
                     ..context(1, 1)
@@ -2065,7 +2066,7 @@ mod tests {
         ));
         assert!(matches!(
             RoomMediaReceiver::new(
-                &keys,
+                &room_keys,
                 RoomMediaContext {
                     media_kind: 3,
                     ..context(1, 1)

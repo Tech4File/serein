@@ -13,7 +13,9 @@
 //! Full 65-byte pinned signing keys stay in endpoint-owned pin storage.
 
 use crate::call_room_candidate::{RoomEpochTip, RoomMember, RoomTrackRoute};
-use crate::call_room_keys::{ROOM_KEY_VERSION, ROOM_MAX_DEVICES, ROOM_SEALED_KEYS_BYTES};
+use crate::call_room_keys::{
+    ROOM_KEY_V2_VERSION, ROOM_KEY_VERSION, ROOM_MAX_DEVICES, ROOM_SEALED_KEYS_BYTES,
+};
 
 pub const ROOM_CONTROL_VERSION: u8 = 1;
 pub const ROOM_CONTROL_PHASE_CANDIDATE: u8 = 1;
@@ -404,7 +406,7 @@ pub fn encode_room_key_envelope(body: &RoomKeyEnvelopeBody) -> Result<Vec<u8>, R
         || is_zero(&body.commitment)
         || is_zero(&body.sender_device_id)
         || body.envelope.len() != ROOM_SEALED_KEYS_BYTES
-        || body.envelope[0] != ROOM_KEY_VERSION
+        || !matches!(body.envelope[0], ROOM_KEY_VERSION | ROOM_KEY_V2_VERSION)
     {
         return Err(RoomControlError::InvalidInput);
     }
@@ -625,6 +627,24 @@ mod tests {
         altered.target_epoch = 5;
         assert!(encode_room_key_envelope(&altered).is_err());
         assert!(decode_room_key_envelope(&encoded[..encoded.len() - 1]).is_err());
+
+        // Suite 2 (AES-256-GCM + ChaCha20-Poly1305) sender-key envelopes use version 2.
+        let mut v2_envelope = vec![2u8; ROOM_SEALED_KEYS_BYTES];
+        v2_envelope[0] = ROOM_KEY_V2_VERSION;
+        v2_envelope[1..9].copy_from_slice(&4u64.to_be_bytes());
+        v2_envelope[9..25].copy_from_slice(&[3u8; 16]);
+        v2_envelope[25..57].copy_from_slice(&[4u8; 32]);
+        let v2_key_body = RoomKeyEnvelopeBody {
+            target_epoch: 4,
+            commitment: [4; 32],
+            sender_device_id: [3; 16],
+            envelope: v2_envelope,
+        };
+        let v2_encoded = encode_room_key_envelope(&v2_key_body).unwrap();
+        assert_eq!(decode_room_key_envelope(&v2_encoded).unwrap(), v2_key_body);
+        let mut unknown_env = v2_key_body;
+        unknown_env.envelope[0] = 3;
+        assert!(encode_room_key_envelope(&unknown_env).is_err());
 
         let ready = RoomReadyBody {
             target_epoch: 4,

@@ -10,7 +10,7 @@ disagree with the shipped page.
 It is a review aid, not a test: nothing here is asserted, and the page never loads a remote
 resource (the repository ships no external CSS, fonts, or images).
 
-    python3 scripts/qa/render-call-stage-preview.py agent/call_stage_preview.html
+    python3 scripts/qa/render-call-stage-preview.py call_stage_preview.html
 """
 import argparse
 import html
@@ -73,7 +73,7 @@ def stage(dialog_markup: str, *, phase: str, name: str, status: str, note: str,
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument('out', nargs='?', default='agent/call_stage_preview.html')
+    parser.add_argument('out', nargs='?', default='call_stage_preview.html')
     args = parser.parse_args()
 
     index = (WEB / 'index.html').read_text()

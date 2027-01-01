@@ -77,7 +77,8 @@ final class SereinCallRoomSession {
     private var activeRoster: [SereinCoreBridge.RoomMemberPin] = []
     private var activeRoutes: [SereinCoreBridge.RoomRoute] = []
     private var staged: StagedEpoch?
-    private var pendingCandidate: SereinVerifiedCallSetupControl?
+    private var pendingEarlyEnvelopes: [String: (envelopeEpoch: UInt64, targetEpoch: UInt64, commitment: Data, sealed: Data)] = [:]
+    private var pendingEarlyPairControls: [String: [SereinVerifiedCallSetupControl]] = [:]
     private var pendingEarlyReady: [String: SereinVerifiedCallSetupControl] = [:]
     private var pendingEarlyCommit: SereinVerifiedCallSetupControl?
     private var reassemblers: [String: SereinCoreBridge.RoomPacketReassembler] = [:]
@@ -173,24 +174,28 @@ final class SereinCallRoomSession {
             }
             try stageCandidateLocked(candidateBody: verified.payload, control: control)
         case 2:
-            guard let stage = staged else {
-                pendingCandidate = pendingCandidate ?? verified
-                return
-            }
-            guard verified.membershipEpoch == stage.predecessorEpoch else {
-                throw SereinCoreBridge.RatchetError.invalidInput
-            }
             let decoded = try SereinCoreBridge.decodeRoomKeyEnvelope(verified.payload)
-            guard decoded.targetEpoch == stage.targetEpoch,
-                  decoded.commitment == stage.targetCommitment,
-                  decoded.senderDeviceID == verified.senderDeviceID else {
-                throw SereinCoreBridge.RatchetError.invalidInput
-            }
-            // Envelope header: 1(ver)+1(phase)+8(epoch)+32(commit)+16(sender) = 58 bytes; sealed = 177 bytes.
-            guard verified.payload.count == 58 + 177 else {
+            guard decoded.senderDeviceID == verified.senderDeviceID,
+                  verified.payload.count == 58 + 177 else {
                 throw SereinCoreBridge.RatchetError.invalidInput
             }
             let sealed = verified.payload.subdata(in: 58..<(58 + 177))
+            guard let stage = staged else {
+                let peerKey = verified.senderDeviceID.uuidString.lowercased()
+                if pendingEarlyEnvelopes.count < 8 || pendingEarlyEnvelopes[peerKey] != nil {
+                    pendingEarlyEnvelopes[peerKey] = (
+                        envelopeEpoch: verified.membershipEpoch,
+                        targetEpoch: decoded.targetEpoch,
+                        commitment: decoded.commitment,
+                        sealed: sealed)
+                }
+                return
+            }
+            guard verified.membershipEpoch == stage.predecessorEpoch,
+                  decoded.targetEpoch == stage.targetEpoch,
+                  decoded.commitment == stage.targetCommitment else {
+                throw SereinCoreBridge.RatchetError.invalidInput
+            }
             try acceptEnvelopeLocked(senderDeviceID: verified.senderDeviceID, sealedEnvelope: sealed, control: control)
         case 3:
             let key = verified.senderDeviceID.uuidString.lowercased()
@@ -220,7 +225,13 @@ final class SereinCallRoomSession {
         }
         let peerKey = verified.senderDeviceID.uuidString.lowercased()
         guard var stage = staged else {
-            throw SereinCoreBridge.RatchetError.invalidInput
+            var queue = pendingEarlyPairControls[peerKey] ?? []
+            guard queue.count < Self.maxPendingPerPeer else {
+                throw SereinCoreBridge.RatchetError.invalidInput
+            }
+            queue.append(verified)
+            pendingEarlyPairControls[peerKey] = queue
+            return
         }
         guard verified.membershipEpoch == stage.predecessorEpoch else {
             throw SereinCoreBridge.RatchetError.invalidInput
@@ -249,6 +260,12 @@ final class SereinCallRoomSession {
         staged = nil
         pendingEarlyReady.removeAll()
         pendingEarlyCommit = nil
+        for var entry in pendingEarlyEnvelopes.values {
+            entry.sealed.resetBytes(in: 0..<entry.sealed.count)
+            entry.commitment.resetBytes(in: 0..<entry.commitment.count)
+        }
+        pendingEarlyEnvelopes.removeAll()
+        pendingEarlyPairControls.removeAll()
         return aborted
     }
 
@@ -316,7 +333,12 @@ final class SereinCallRoomSession {
         reassemblers.removeAll()
         pendingEarlyReady.removeAll()
         pendingEarlyCommit = nil
-        pendingCandidate = nil
+        for var entry in pendingEarlyEnvelopes.values {
+            entry.sealed.resetBytes(in: 0..<entry.sealed.count)
+            entry.commitment.resetBytes(in: 0..<entry.commitment.count)
+        }
+        pendingEarlyEnvelopes.removeAll()
+        pendingEarlyPairControls.removeAll()
         activeCommitment.resetBytes(in: 0..<activeCommitment.count)
         runtime?.close()
         runtime = nil
@@ -414,7 +436,31 @@ final class SereinCallRoomSession {
             try control.sendSetupControl(wire)
         }
 
-        // Drain any early buffered pairwise/ready/commit controls for this epoch.
+        // Drain any early buffered pairwise/envelope/ready/commit controls for this epoch.
+        let envelopeKeys = Array(pendingEarlyEnvelopes.keys)
+        for key in envelopeKeys {
+            if var early = pendingEarlyEnvelopes.removeValue(forKey: key) {
+                if var currentStage = staged,
+                   currentStage.pairs[key] != nil,
+                   early.envelopeEpoch == currentStage.predecessorEpoch,
+                   early.targetEpoch == currentStage.targetEpoch,
+                   early.commitment == currentStage.targetCommitment {
+                    currentStage.pendingEnvelopes[key] = early.sealed
+                    staged = currentStage
+                } else {
+                    early.sealed.resetBytes(in: 0..<early.sealed.count)
+                    early.commitment.resetBytes(in: 0..<early.commitment.count)
+                }
+            }
+        }
+        let pairKeys = Array(pendingEarlyPairControls.keys)
+        for key in pairKeys {
+            if let earlyControls = pendingEarlyPairControls.removeValue(forKey: key) {
+                for item in earlyControls {
+                    try? acceptPairControl(item, control: control)
+                }
+            }
+        }
         let readyKeys = Array(pendingEarlyReady.keys)
         for key in readyKeys {
             if let early = pendingEarlyReady.removeValue(forKey: key) {

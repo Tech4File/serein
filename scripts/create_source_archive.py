@@ -164,7 +164,7 @@ def main() -> int:
         "entry_count": len(entries),
         "total_bytes": sum(len(data) for data in payload.values()),
         "source_sha256": source_sha256,
-        "excluded": ["private local agent directories (memory, reports)", "secrets, local DB/data, build outputs, caches, nested ZIPs"],
+        "excluded": ["private working notes and reports", "secrets, local DB/data, build outputs, caches, nested ZIPs"],
         "note": "Timestamps are the real file modification times; verify with --verify or print this line with --stamp.",
     }
 

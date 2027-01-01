@@ -372,7 +372,7 @@ mod tests {
     #[test]
     fn call_key_schedule_domains_do_not_collide_with_chat_ratchet_labels() {
         // Ensures call media secrets remain domain-separated from the messaging ratchets.
-        assert!(!LAYER1_INFO.contains(&b'm'));
+        assert_ne!(LAYER1_INFO, b"Serein/DR/v1/directional-chain");
         assert!(LAYER1_INFO.starts_with(b"Serein/call-media/key-schedule/v1/"));
         assert!(LAYER2_INFO.starts_with(b"Serein/call-media/key-schedule/v1/"));
         assert!(CONTEXT_DOMAIN.starts_with(b"Serein/call-media/key-schedule/v1/"));

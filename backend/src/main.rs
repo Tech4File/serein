@@ -1167,7 +1167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/healthz", get(healthz)).route("/.well-known/serein/server-identity", get(server_identity_document).post(server_identity_challenge)).route("/.well-known/serein/webtransport-binding", post(webtransport_binding)).route("/api/v1/security/capabilities", get(security_capabilities)).route("/status", get(|| async { axum::response::Html(API_STATUS_PAGE_HTML) }))
         .route("/api/v1/auth/register", post(register)).route("/api/v1/auth/verify-email", post(verify_email)).route("/api/v1/auth/resend-verification", post(resend_verification)).route("/api/v1/auth/login", post(login)).route("/api/v1/auth/verify-login", post(verify_login)).route("/api/v1/auth/logout", post(logout))
-        .route("/api/v1/me", get(me).delete(delete_account)).route("/api/v1/backups/key-envelope", post(get_backup_key_envelope)).route("/api/v1/device-key", put(register_device_public_key)).route("/api/v1/device-keys", get(list_own_device_keys)).route("/api/v1/contacts/:contact_id/device-keys", get(list_contact_device_public_keys)).route("/api/v1/messages", get(list_messages).post(send_message_api)).route("/api/v1/messages/deletions", get(list_message_deletions).post(create_message_deletions)).route("/api/v1/messages/expiries", get(list_expired_messages)).route("/api/v1/messages/receipts", post(list_message_receipts)).route("/api/v1/messages/read", post(mark_messages_read_api)).route("/api/v1/messages/:id/ack", post(ack_message_api)).route("/api/v1/messages/:id/read", post(mark_message_read_api)).route("/api/v1/settings", get(get_settings).put(put_settings)).route("/api/v1/contacts", get(list_contacts).post(create_contact_request))
+        .route("/api/v1/me", get(me).delete(delete_account)).route("/api/v1/backups/key-envelope", post(get_backup_key_envelope)).route("/api/v1/device-key", put(register_device_public_key)).route("/api/v1/device-keys", get(list_own_device_keys)).route("/api/v1/contacts/:contact_id/device-keys", get(list_contact_device_public_keys)).route("/api/v1/call-member-keys/:call_id/:user_id", get(list_active_call_member_keys)).route("/api/v1/messages", get(list_messages).post(send_message_api)).route("/api/v1/messages/deletions", get(list_message_deletions).post(create_message_deletions)).route("/api/v1/messages/expiries", get(list_expired_messages)).route("/api/v1/messages/receipts", post(list_message_receipts)).route("/api/v1/messages/read", post(mark_messages_read_api)).route("/api/v1/messages/:id/ack", post(ack_message_api)).route("/api/v1/messages/:id/read", post(mark_message_read_api)).route("/api/v1/settings", get(get_settings).put(put_settings)).route("/api/v1/contacts", get(list_contacts).post(create_contact_request))
         .route("/api/v1/contact-lookup", get(lookup_contact)).route("/api/v1/contact-requests", get(list_contact_requests).post(create_contact_request)).route("/api/v1/contact-requests/:request_id/accept", post(accept_contact_request)).route("/api/v1/contact-requests/:request_id", delete(delete_contact_request))
         .route("/api/v1/blocks", get(list_blocks)).route("/api/v1/blocks/:user_id", put(block_user).delete(unblock_user))
         .route("/api/v1/contacts/:contact_id", delete(remove_contact)).route("/api/v1/devices", get(list_devices))
@@ -4328,6 +4328,8 @@ async fn quic_auth_dispatch_loop(
     };
     let mut delivery = tokio::time::interval(Duration::from_millis(100));
     delivery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut auth_recheck = tokio::time::interval(Duration::from_secs(2));
+    auth_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             incoming = events.recv() => {
@@ -4483,6 +4485,28 @@ async fn quic_auth_dispatch_loop(
             }
             _ = delivery.tick() => {
                 if !pump_quic_call_events(&state, &commands, &mut connections, &mut media_sessions).await { break; }
+            }
+            _ = auth_recheck.tick() => {
+                let active_calls = state.call_hub.active_call_ids();
+                for call_id in active_calls {
+                    let Ok(pairs) = state.call_hub.authorization_pairs(call_id) else {
+                        continue;
+                    };
+                    if pairs.is_empty() {
+                        continue;
+                    }
+                    match roster_pairs_authorized(&state.db, &pairs).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if state.call_hub.end_for_security_violation(call_id).is_ok() {
+                                warn!(%call_id, "Ended active call after live roster authorization failed");
+                            }
+                        }
+                        Err(_) => {
+                            warn!(%call_id, "Live call roster authorization check hit a database error");
+                        }
+                    }
+                }
             }
         }
     }
@@ -6604,6 +6628,131 @@ async fn list_contact_device_public_keys(
     let rows=sqlx::query_as::<_,(Uuid,String,Value,Option<Value>,String,String,i32,i16,Option<Value>,i64,Option<String>,Option<String>,Option<i64>,Value)>("SELECT k.device_id,d.platform,k.public_key,k.layer2_public_key,k.fingerprint,k.algorithm,k.key_version,k.ratchet_version,k.signing_public_key,k.key_epoch,k.previous_fingerprint,k.rotation_proof,k.rotation_timestamp,COALESCE((SELECT jsonb_agg(jsonb_build_object('key_epoch',h.key_epoch,'old_fingerprint',h.old_fingerprint,'new_fingerprint',h.new_fingerprint,'proof',h.proof,'timestamp',h.rotation_timestamp) ORDER BY h.key_epoch) FROM (SELECT key_epoch,old_fingerprint,new_fingerprint,proof,rotation_timestamp FROM device_key_rotation_history WHERE device_id=k.device_id ORDER BY key_epoch DESC LIMIT 32) h),'[]'::jsonb) FROM device_public_keys k JOIN devices d ON d.id=k.device_id AND d.revoked_at IS NULL AND EXISTS(SELECT 1 FROM auth_sessions s WHERE s.device_id=d.id AND s.user_id=d.user_id AND s.expires_at>now()) WHERE k.user_id=$1 ORDER BY d.created_at ASC,d.id ASC")
         .bind(contact_id).fetch_all(&state.db).await;
     match rows{Ok(devices)=>Json(serde_json::json!({"user_id":contact_id,"username":username,"devices":devices.into_iter().map(|(device_id,platform,public_key,layer2_public_key,fingerprint,algorithm,key_version,ratchet_version,signing_public_key,key_epoch,previous_fingerprint,rotation_proof,rotation_timestamp,rotation_chain)|serde_json::json!({"device_id":device_id,"platform":platform,"public_key":public_key,"layer2_public_key":layer2_public_key,"fingerprint":fingerprint,"algorithm":algorithm,"key_version":key_version,"ratchet_version":ratchet_version,"signing_public_key":signing_public_key,"key_epoch":key_epoch,"previous_fingerprint":previous_fingerprint,"rotation_proof":rotation_proof,"rotation_timestamp":rotation_timestamp,"rotation_chain":rotation_chain})).collect::<Vec<_>>()})).into_response(),Err(_)=>api_error(StatusCode::SERVICE_UNAVAILABLE,"contact key directory unavailable")}
+}
+/// Read-only contact and block authorization check for every `(inviter, member)`
+/// pair anchoring an active volatile call room. Does not write any call state.
+async fn roster_pairs_authorized(db: &PgPool, pairs: &[(Uuid, Uuid)]) -> Result<bool, sqlx::Error> {
+    for &(inviter, member) in pairs {
+        if inviter == member {
+            continue;
+        }
+        let ok = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM contacts WHERE owner_id=$1 AND contact_id=$2 AND deleted_at IS NULL) \
+             AND EXISTS(SELECT 1 FROM contacts WHERE owner_id=$2 AND contact_id=$1 AND deleted_at IS NULL) \
+             AND NOT EXISTS(SELECT 1 FROM user_blocks WHERE (owner_id=$1 AND blocked_user_id=$2) OR (owner_id=$2 AND blocked_user_id=$1))",
+        )
+        .bind(inviter)
+        .bind(member)
+        .fetch_one(db)
+        .await?;
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// Volatile active-call-scoped public signing-key lookup for cross-contact group
+/// participants (e.g., Alice calls Bob and Bob invites Sai, where Sai is Bob's
+/// accepted contact and not Alice's). Strictly read-only: no contact is created,
+/// no call state is written, only allowed active devices inside `call_id` are
+/// returned, and direct mutual blocks are rejected.
+async fn list_active_call_member_keys(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((call_id, target_user_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let ctx = match require_user(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !state
+        .call_hub
+        .is_active_call_device(call_id, ctx.user_id, ctx.device_id)
+    {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "active call member key directory unavailable",
+        );
+    }
+    let Some(allowed_devices) = state
+        .call_hub
+        .call_member_allowed_devices(call_id, target_user_id)
+    else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "active call member key directory unavailable",
+        );
+    };
+    if allowed_devices.is_empty() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "active call member key directory unavailable",
+        );
+    }
+    let Ok(pairs) = state.call_hub.authorization_pairs(call_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "active call member key directory unavailable",
+        );
+    };
+    match roster_pairs_authorized(&state.db, &pairs).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "active call member key directory unavailable",
+            );
+        }
+        Err(_) => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "active call member key directory unavailable",
+            );
+        }
+    }
+    let blocked = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM user_blocks WHERE (owner_id=$1 AND blocked_user_id=$2) OR (owner_id=$2 AND blocked_user_id=$1))",
+    )
+    .bind(ctx.user_id)
+    .bind(target_user_id)
+    .fetch_one(&state.db)
+    .await;
+    if !matches!(blocked, Ok(false)) {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "active call member key directory unavailable",
+        );
+    }
+    let rows = sqlx::query_as::<_, (Uuid, String, Option<Value>, i64)>(
+        "SELECT k.device_id,d.platform,k.signing_public_key,k.key_epoch \
+         FROM device_public_keys k \
+         JOIN devices d ON d.id=k.device_id AND d.user_id=k.user_id AND d.revoked_at IS NULL \
+         AND EXISTS(SELECT 1 FROM auth_sessions s WHERE s.device_id=d.id AND s.user_id=d.user_id AND s.expires_at>now()) \
+         WHERE k.user_id=$1 AND d.id=ANY($2) ORDER BY d.created_at ASC,d.id ASC",
+    )
+    .bind(target_user_id)
+    .bind(&allowed_devices)
+    .fetch_all(&state.db)
+    .await;
+    match rows {
+        Ok(devices) => Json(serde_json::json!({
+            "call_id": call_id,
+            "user_id": target_user_id,
+            "ephemeral_room_scope": true,
+            "devices": devices.into_iter().map(|(device_id, platform, signing_public_key, key_epoch)| {
+                serde_json::json!({
+                    "device_id": device_id,
+                    "platform": platform,
+                    "signing_public_key": signing_public_key,
+                    "key_epoch": key_epoch,
+                })
+            }).collect::<Vec<_>>(),
+        })).into_response(),
+        Err(_) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "active call member key directory unavailable",
+        ),
+    }
 }
 /// The truthful delivery status of this build, computed from the credentials actually loaded.
 ///

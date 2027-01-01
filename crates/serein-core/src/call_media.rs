@@ -18,9 +18,9 @@ use std::{slice, sync::Mutex};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const CALL_MEDIA_VERSION: u8 = 1;
-/// Reserved wire version for suite v2 (AES-256-GCM + ChaCha20-Poly1305).
-/// Rejected with [`CallMediaError::UnsupportedSuite`] in this build; never
-/// silently reinterpreted as a v1 frame.
+/// Wire version for suite v2 (AES-256-GCM + ChaCha20-Poly1305).
+/// Accepted only by suite v2 sessions; rejected with [`CallMediaError::UnsupportedSuite`]
+/// by legacy suite v1 sessions and never silently reinterpreted across suites.
 pub const CALL_MEDIA_SUITE_V2_VERSION: u8 = 2;
 pub const CALL_MEDIA_HEADER_LEN: usize = 69;
 pub const CALL_MEDIA_TAG_BYTES: usize = 16;
@@ -1120,7 +1120,7 @@ mod tests {
         );
         let (mut sender, mut receiver) = pair(MediaKind::Audio);
         let mut frame = sender.encrypt(b"x").unwrap();
-        frame[4] = CALL_MEDIA_VERSION + 1;
+        frame[4] = 0xff;
         assert_eq!(receiver.decrypt(&frame), Err(CallMediaError::InvalidFrame));
     }
 
@@ -1350,8 +1350,7 @@ mod tests {
             .unwrap();
             let wire = sender.encrypt(&payload).unwrap();
             assert_eq!(wire[4], CALL_MEDIA_SUITE_V2_VERSION);
-            assert_eq!(receiver.decrypt(&wire).unwrap(), payload);
-            // Flipping one outer-layer byte (ChaCha20-Poly1305) fails closed.
+            // Test corruption before consuming this sequence in the receiver.
             let mut tampered = wire.clone();
             let last = tampered.len() - 1;
             tampered[last] ^= 0x01;
@@ -1359,6 +1358,7 @@ mod tests {
                 receiver.decrypt(&tampered),
                 Err(CallMediaError::AuthenticationFailed)
             );
+            assert_eq!(receiver.decrypt(&wire).unwrap(), payload);
         }
     }
 }

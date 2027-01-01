@@ -119,7 +119,7 @@ node scripts/qa/e2e_live_call.cjs
 
 | Variable | Default | What it must be |
 | --- | --- | --- |
-| `SEREIN_ROOT` | repository root (`$PWD`) | repository root holding `target/` and `frontend/web` |
+| `SEREIN_ROOT` | repository root (derived from the script location) | repository root holding `target/` and `frontend/web` |
 | `DATABASE_URL` | `postgres://postgres@127.0.0.1:55433/serein` | the stack's PostgreSQL |
 | `SEREIN_ORIGIN` | `https://localhost:8080` | the origin the Web client is served from |
 | `SEREIN_COMPANION` | `target/debug/serein_call_companion` | built companion binary |

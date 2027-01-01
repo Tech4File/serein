@@ -162,7 +162,15 @@
       if (!stage) return;
       for (const pair of stage.pairs.values()) { try { pair.close(); } catch {} }
       stage.pairs.clear();
+      for (const entry of pendingEnvelopes.values()) {
+        if (entry instanceof Uint8Array) entry.fill(0);
+        else if (entry && entry.sealed) { entry.sealed.fill(0); entry.commitment?.fill(0); }
+      }
       pendingEnvelopes.clear();
+      for (const entry of pendingReadies.values()) {
+        if (entry instanceof Uint8Array) entry.fill(0);
+        else if (entry && entry.signatureFixed) { entry.signatureFixed.fill(0); entry.commitment?.fill(0); }
+      }
       pendingReadies.clear();
       pendingPairControls.clear();
       localReadySent = false;
@@ -256,7 +264,7 @@
       const pending = pendingEnvelopes.get(peerId);
       const pair = current.pairs.get(peerId);
       const established = pair?.establishedHandshake;
-      if (!pending || !established) return;
+      if (!(pending instanceof Uint8Array) || !established) return;
       pendingEnvelopes.delete(peerId);
       try {
         runtime.installFrom({
@@ -306,8 +314,20 @@
     async function applyPendingReadies() {
       const current = stage;
       if (!current) return;
-      for (const [peerId, sig] of pendingReadies.entries()) {
-        current.readies.set(peerId, sig);
+      for (const [peerId, entry] of pendingReadies.entries()) {
+        if (entry instanceof Uint8Array) {
+          current.readies.set(peerId, entry);
+        } else if (entry && entry.signatureFixed) {
+          if (entry.envelopeEpoch === current.predecessorEpoch
+            && entry.targetEpoch === current.targetEpoch
+            && sameBytes(entry.commitment, current.commitment)) {
+            entry.commitment.fill(0);
+            current.readies.set(peerId, entry.signatureFixed);
+          } else {
+            entry.signatureFixed.fill(0);
+            entry.commitment.fill(0);
+          }
+        }
       }
       pendingReadies.clear();
       await maybeCommit();
@@ -397,6 +417,7 @@
             signingFingerprint: fp,
             signingPublicJwk: localSigningKeyPair.publicJwk,
             platform: localPlatform,
+            ...(Number.isInteger(member.videoCapabilities) ? { videoCapabilities: member.videoCapabilities } : {}),
           });
         } else {
           const pinned = await resolvePinnedDevice(userId, deviceId);
@@ -409,6 +430,7 @@
             signingFingerprint: pinned.signingFingerprint,
             signingPublicJwk: pinned.signingPublicJwk,
             platform: member.platform || 0,
+            ...(Number.isInteger(member.videoCapabilities) ? { videoCapabilities: member.videoCapabilities } : {}),
           });
         }
       }
@@ -451,9 +473,19 @@
     async function proposeCandidate({ currentEpoch, joinedMembers, acceptedMembers, mediaMode = 1, relayNonce }) {
       requireOpen();
       if (stage) return false;
-      const joinedList = joinedMembers.map(m => ({ userId: m.userId, deviceId: m.deviceId, platform: m.platform || 0 }));
+      const joinedList = joinedMembers.map(m => ({
+        userId: m.userId,
+        deviceId: m.deviceId,
+        platform: m.platform || 0,
+        ...(Number.isInteger(m.videoCapabilities) ? { videoCapabilities: m.videoCapabilities } : {}),
+      }));
       if (leaderDeviceId(joinedList) !== localId) return false;
-      const allMembers = [...joinedList, ...acceptedMembers.map(m => ({ userId: m.userId, deviceId: m.deviceId, platform: m.platform || 0 }))];
+      const allMembers = [...joinedList, ...acceptedMembers.map(m => ({
+        userId: m.userId,
+        deviceId: m.deviceId,
+        platform: m.platform || 0,
+        ...(Number.isInteger(m.videoCapabilities) ? { videoCapabilities: m.videoCapabilities } : {}),
+      }))];
       const rosterResolved = await resolveRosterPins(allMembers);
       let predecessorCommitment;
       if (activeTip && activeTip.epoch === currentEpoch) {
@@ -526,8 +558,14 @@
         for (const entry of decoded.roster) {
           const userId = uuidFromBytes(entry.accountId);
           const deviceId = uuidFromBytes(entry.deviceId);
-          const platform = joinedBefore.find(m => m.deviceId.toLowerCase() === deviceId.toLowerCase())?.platform || 0;
-          members.push({ userId, deviceId, platform });
+          const known = joinedBefore.find(m => m.deviceId.toLowerCase() === deviceId.toLowerCase());
+          const platform = known?.platform || 0;
+          members.push({
+            userId,
+            deviceId,
+            platform,
+            ...(Number.isInteger(known?.videoCapabilities) ? { videoCapabilities: known.videoCapabilities } : {}),
+          });
         }
         const rosterResolved = await resolveRosterPins(members);
         for (const entry of decoded.roster) {
@@ -550,18 +588,53 @@
           joinedBefore,
           relayNonce,
         });
+        // Discard any early envelopes buffered for a different epoch or commitment.
+        if (stage) {
+          for (const [envPeer, entry] of pendingEnvelopes.entries()) {
+            if (entry && typeof entry === 'object' && !(entry instanceof Uint8Array)) {
+              if (entry.envelopeEpoch === stage.predecessorEpoch
+                && entry.targetEpoch === stage.targetEpoch
+                && sameBytes(entry.commitment, stage.commitment)) {
+                pendingEnvelopes.set(envPeer, entry.sealed);
+              } else {
+                entry.sealed.fill(0);
+                entry.commitment.fill(0);
+                pendingEnvelopes.delete(envPeer);
+              }
+            }
+          }
+        }
         await startPairHandshakes(relayNonce);
         await applyPendingReadies();
         return;
       }
       if (phase === PHASE_KEY_ENVELOPE) {
+        if (payload.length !== 58 + 177)
+          throw new Error('Room key envelope has an invalid wire length.');
         const inspected = await core.decodeRoomKeyEnvelope(payload);
-        if (stage && membershipEpoch !== stage.predecessorEpoch)
-          throw new Error('Room key envelope epoch does not match predecessor epoch.');
         if (uuidFromBytes(inspected.senderDeviceId).toLowerCase() !== peerId)
           throw new Error('Room key envelope sender mismatch.');
-        const sealed = payload.slice(payload.length - 177);
-        pendingEnvelopes.set(peerId, sealed.slice());
+        const sealed = payload.slice(58, 58 + 177);
+        if (!stage) {
+          if (pendingEnvelopes.size < 8 || pendingEnvelopes.has(peerId)) {
+            pendingEnvelopes.set(peerId, {
+              envelopeEpoch: membershipEpoch,
+              targetEpoch: Number(inspected.targetEpoch),
+              commitment: inspected.commitment.slice(),
+              sealed,
+            });
+          } else {
+            sealed.fill(0);
+          }
+          return;
+        }
+        if (membershipEpoch !== stage.predecessorEpoch
+          || Number(inspected.targetEpoch) !== stage.targetEpoch
+          || !sameBytes(inspected.commitment, stage.commitment)) {
+          sealed.fill(0);
+          throw new Error('Room key envelope does not match the staged candidate.');
+        }
+        pendingEnvelopes.set(peerId, sealed);
         await maybeInstallPendingEnvelope(peerId);
         await maybeSendReady();
         return;
@@ -569,7 +642,14 @@
       if (phase === PHASE_READY) {
         const inspected = await core.decodeRoomReady(payload);
         if (!stage) {
-          pendingReadies.set(peerId, inspected.signatureFixed.slice());
+          if (pendingReadies.size < 8 || pendingReadies.has(peerId)) {
+            pendingReadies.set(peerId, {
+              envelopeEpoch: membershipEpoch,
+              targetEpoch: Number(inspected.targetEpoch),
+              commitment: inspected.commitment.slice(),
+              signatureFixed: inspected.signatureFixed.slice(),
+            });
+          }
           return;
         }
         if (membershipEpoch !== stage.predecessorEpoch)
@@ -600,6 +680,8 @@
 
     async function acceptPairControl(control) {
       requireOpen();
+      if (!control || String(control.callId).toLowerCase() !== callId.toLowerCase())
+        throw new Error('Room pair control does not match this call.');
       const peerId = String(control.senderDeviceId).toLowerCase();
       if (!stage) {
         const list = pendingPairControls.get(peerId) || [];

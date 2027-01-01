@@ -14,7 +14,7 @@ import java.util.UUID;
  * WebSocket paths and never persists call keys or replay state.
  */
 final class SereinCallControlConsumer implements AutoCloseable {
-    private static final int MAX_WIRE_BYTES = 65_536 + 256;
+    private static final int MAX_WIRE_BYTES = 65_536;
     private static final int MAX_GUARDS = 64;
 
     interface PinnedIdentityResolver {
@@ -134,8 +134,13 @@ final class SereinCallControlConsumer implements AutoCloseable {
             }
             setup = SereinCoreNative.decodeCallSetupBody(envelope.kind, envelope.body);
             if ((envelope.kind == 1 && setup.phase != 1 && setup.phase != 2)
+                    || (envelope.kind == 1 && setup.phase == 1
+                        && ((setup.payload.length != 64 && setup.payload.length != 65)
+                            || (setup.payload.length == 65 && ((setup.payload[64] & 0xff) == 0 || ((setup.payload[64] & 0xff) & ~3) != 0))))
                     || (envelope.kind == 2 && setup.phase != 1)
-                    || (envelope.kind == 12 && (setup.phase != 1 || setup.payload.length != 2))
+                    || (envelope.kind == 12 && (setup.phase != 1 || setup.payload.length != 2
+                        || (setup.payload[0] != 1 && setup.payload[0] != 2)
+                        || setup.payload[1] < 1 || setup.payload[1] > 4))
                     || (envelope.kind == 11 && ((setup.phase != 1 && setup.phase != 2) || setup.payload.length > 200))
                     || (envelope.kind == 9 && (setup.phase != 1
                         || setup.payload.length != SereinCallRejoinDriver.PAYLOAD_BYTES

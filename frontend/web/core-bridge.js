@@ -506,7 +506,8 @@
     const names = { '-1': 'invalid argument', '-2': 'not ready', '-3': 'malformed input',
       '-4': 'wrong pair or duplicate key', '-5': 'invalid candidate or proof', '-6': 'track not authorized',
       '-7': 'media context or authentication failed', '-8': 'output too small', '-9': 'replayed frame',
-      '-10': 'invalid signature', '-11': 'sequence exhausted' };
+      '-10': 'invalid signature', '-11': 'sequence exhausted',
+      '-12': 'unsupported or unimplemented call cipher suite' };
     return new Error(`Room ${operation} failed (${code}: ${names[String(code)] || 'unknown'}).`);
   }
 
@@ -596,7 +597,8 @@
             const callErrors = { '-1': 'Call media decrypt input was invalid.', '-2': 'Call media state is unavailable.',
               '-3': 'Call media frame is malformed or exceeds its bound.', '-4': 'Call media frame replayed or arrived outside the replay window.',
               '-5': 'Call ID, track, device, or direction did not match this session.',
-              '-6': 'Call media authentication failed.', '-7': 'Call media output buffer is too small.' };
+              '-6': 'Call media authentication failed.', '-7': 'Call media output buffer is too small.',
+              '-8': 'Call media frame cipher suite does not match this session.' };
             throw new Error(callErrors[String(written)] || `Call media decrypt failed (${written}).`);
           }
           return copy(outputPtr, written);

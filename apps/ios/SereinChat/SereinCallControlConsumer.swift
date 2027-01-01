@@ -36,7 +36,7 @@ struct SereinVerifiedCallSetupControl {
 final class SereinCallControlConsumer {
     typealias IdentityResolver = (UUID, UUID) throws -> SereinPinnedCallDevice?
 
-    private static let maxWireBytes = 65_536 + 256
+    private static let maxWireBytes = 65_536
     private static let maxReplayGuards = 64
 
     private let localDeviceID: UUID
@@ -102,9 +102,13 @@ final class SereinCallControlConsumer {
         }
         guard SereinCoreBridge.isCallSetupKind(envelope.kind) else { throw RatchetError.operationFailed }
         let setup = try SereinCoreBridge.decodeCallSetupBody(kind: envelope.kind, body: envelope.body)
-        guard (envelope.kind == 1 && (setup.phase == 1 || setup.phase == 2))
+        guard (envelope.kind == 1 && (setup.phase == 1 || setup.phase == 2)
+                    && (setup.phase != 1 || setup.payload.count == 64
+                        || (setup.payload.count == 65 && setup.payload[64] != 0 && (setup.payload[64] & ~3) == 0)))
                 || (envelope.kind == 2 && setup.phase == 1)
-                || (envelope.kind == 12 && setup.phase == 1 && setup.payload.count == 2)
+                || (envelope.kind == 12 && setup.phase == 1 && setup.payload.count == 2
+                    && (setup.payload[0] == 1 || setup.payload[0] == 2)
+                    && (1...4).contains(setup.payload[1]))
                 || (envelope.kind == 11 && (setup.phase == 1 || setup.phase == 2) && setup.payload.count <= 200)
                 || (envelope.kind == 9 && setup.phase == 1
                     && setup.payload.count == SereinCallRejoinDriver.payloadBytes

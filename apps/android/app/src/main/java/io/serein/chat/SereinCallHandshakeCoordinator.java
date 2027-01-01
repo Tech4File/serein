@@ -31,6 +31,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
     private int videoProfile;
     private int mediaProfile;
     private final int localVideoCapabilities;
+    private int peerVideoCapabilities;
     private final int localPlatform;
     private final int peerPlatform;
     private final boolean initiator;
@@ -157,7 +158,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
                 throw new SecurityException("Duplicate or malformed peer public shares.");
             peerLayer1 = Arrays.copyOfRange(control.payload, 0, 32);
             peerLayer2 = Arrays.copyOfRange(control.payload, 32, 64);
-            int peerVideoCapabilities = control.payload.length == 65 ? control.payload[64] & 255 : 0;
+            peerVideoCapabilities = control.payload.length == 65 ? control.payload[64] & 255 : 0;
             int negotiated = SereinCoreNative.callMediaProfiles(localPlatform, peerPlatform,
                     localVideoCapabilities, peerVideoCapabilities);
             // Both endpoints derive the same audio-only profile when the video masks
@@ -243,6 +244,7 @@ final class SereinCallHandshakeCoordinator implements AutoCloseable {
         return !closed && ready ? established : null;
     }
     synchronized int videoProfile() { return isReady() ? videoProfile : 0; }
+    synchronized int peerVideoCapabilities() { return peerVideoCapabilities; }
     synchronized int cipherSuite() { return cipherSuite; }
     synchronized boolean isReady() { return !closed && ready; }
     synchronized long membershipEpoch() { return membershipEpoch; }

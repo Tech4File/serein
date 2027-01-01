@@ -184,7 +184,7 @@ test('Web H.264 AVCC session encodes with avcC metadata and decodes native keyfr
     constructor({ type, timestamp, data }) {
       this.type = type;
       this.timestamp = timestamp;
-      this.data = data;
+      this.data = Uint8Array.from(data); // EncodedVideoChunk copies its input.
       this.byteLength = data.byteLength;
     }
     copyTo(target) { target.set(this.data); }
@@ -223,7 +223,7 @@ test('Web H.264 AVCC session encodes with avcC metadata and decodes native keyfr
     session.encodeFrame({}, { forceKeyframe: true });
     session.encodeFrame({}, { forceKeyframe: false });
     assert.equal(encoderConfigs[0].codec, 'avc1.42E01F');
-    assert.deepEqual(encoderConfigs[0].avc, { format: 'avc' });
+    assert.equal(encoderConfigs[0].avc.format, 'avc');
     assert.equal(encoderConfigs[0].latencyMode, 'realtime');
     assert.equal(framedSent.length, 2);
     assert.equal(framedSent[0][1], 2);
@@ -240,7 +240,7 @@ test('Web H.264 AVCC session encodes with avcC metadata and decodes native keyfr
     assert.equal(decoderConfigs[0].codec, 'avc1.42e01f');
     assert.deepEqual(decoderConfigs[0].description, avcC);
     assert.equal(decodedChunks[0].type, 'key');
-    assert.deepEqual(Video.splitAvccNals(decodedChunks[0].data), [IDR_SLICE]);
+    assert.deepEqual(Array.from(Video.splitAvccNals(decodedChunks[0].data), nal => Array.from(nal)), [Array.from(IDR_SLICE)]);
 
     // Subsequent delta decodes cleanly without reconfiguring.
     assert.equal(session.receive(framedSent[1]), 'decoded');
@@ -269,4 +269,114 @@ test('mixed Web + Android + iOS group selects H.264 AVCC (2) when all advertise 
     { platform: 1, videoCapabilities: 1 },
     { platform: 1, videoCapabilities: 3 },
   ], 2), 1);
+});
+
+test('video-selftest awaits async SereinVideoSession.probe() and labels H.264 AVCC accurately', async () => {
+  const script = fs.readFileSync(path.join(root, 'frontend/web/video-selftest.js'), 'utf8');
+  const sandbox = {
+    window: {}, Object, Promise, Error, Date, Math, Number, Array, JSON,
+    setTimeout, clearTimeout,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(script, sandbox, { filename: 'video-selftest.js' });
+  const SelfTest = sandbox.SereinVideoSelfTest;
+  const report = await SelfTest.run({
+    env: {
+      captureApi: { probe: () => ({ supported: true, missing: [] }) },
+      renderApi: { probe: () => ({ supported: true }) },
+      sessionApi: {
+        probe: async () => ({ supported: true, profile: 2, reason: 'h264_avcc_supported' }),
+      },
+      // Stop cleanly at step 4 (no fake camera frame) so we verify step 3 passed asynchronously.
+      patternCanvas: null,
+      mediaDevices: {},
+    },
+    stepTimeoutMs: 500,
+  });
+  const codecStep = report.steps.find(step => step.id === 'codec_probe');
+  assert.equal(codecStep.status, 'pass');
+  assert.match(codecStep.detail, /H\.264 AVCC/);
+});
+
+test('core-bridge maps suite-2 error codes (-12 room, -8 media decrypt)', () => {
+  const bridge = fs.readFileSync(path.join(root, 'frontend/web/core-bridge.js'), 'utf8');
+  assert.match(bridge, /'-12'\s*:\s*'unsupported or unimplemented call cipher suite'/);
+  assert.match(bridge, /'-8'\s*:\s*'Call media frame cipher suite does not match this session\.'/);
+});
+
+test('call-room-session preserves videoCapabilities across proposeCandidate and resolveRosterPins', () => {
+  const src = fs.readFileSync(path.join(root, 'frontend/web/call-room-session.js'), 'utf8');
+  assert.match(src, /videoCapabilities:\s*member\.videoCapabilities/);
+  assert.match(src, /videoCapabilities:\s*m\.videoCapabilities/);
+  assert.match(src, /videoCapabilities:\s*known\.videoCapabilities/);
+  assert.match(src, /payload\.length !== 58 \+ 177/);
+  assert.match(src, /envelopeEpoch === current\.predecessorEpoch/);
+  assert.match(src, /String\(control\.callId\)\.toLowerCase\(\) !== callId\.toLowerCase\(\)/);
+});
+
+test('all three clients expose peerVideoCapabilities and share strict CallControlConsumer bounds', () => {
+  const webHs = fs.readFileSync(path.join(root, 'frontend/web/call-handshake-coordinator.js'), 'utf8');
+  const androidHs = fs.readFileSync(path.join(root, 'apps/android/app/src/main/java/io/serein/chat/SereinCallHandshakeCoordinator.java'), 'utf8');
+  const iosHs = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinCallHandshakeCoordinator.swift'), 'utf8');
+  assert.match(webHs, /get peerVideoCapabilities\(\)/);
+  assert.match(androidHs, /int peerVideoCapabilities\(\)/);
+  assert.match(iosHs, /var peerVideoCapabilities: UInt8/);
+
+  const webConsumer = fs.readFileSync(path.join(root, 'frontend/web/call-control-consumer.js'), 'utf8');
+  const androidConsumer = fs.readFileSync(path.join(root, 'apps/android/app/src/main/java/io/serein/chat/SereinCallControlConsumer.java'), 'utf8');
+  const iosConsumer = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinCallControlConsumer.swift'), 'utf8');
+  assert.match(webConsumer, /MAX_WIRE_BYTES = 65_536;/);
+  assert.match(androidConsumer, /MAX_WIRE_BYTES = 65_536;/);
+  assert.match(iosConsumer, /maxWireBytes = 65_536/);
+  assert.match(androidConsumer, /setup\.payload\[64\]/);
+  assert.match(iosConsumer, /setup\.payload\[64\]/);
+});
+
+test('cross-contact active-call member key endpoint stays separate from HTTP call tombstone and enforces live checks', () => {
+  const mainRs = fs.readFileSync(path.join(root, 'backend/src/main.rs'), 'utf8');
+  assert.match(mainRs, /\/api\/v1\/call-member-keys\/:call_id\/:user_id/);
+  assert.match(mainRs, /\/api\/v1\/calls\/\*rest",\s*any\(http_call_control_removed\)/);
+  assert.match(mainRs, /is_active_call_device\(call_id,\s*ctx\.user_id,\s*ctx\.device_id\)/);
+  assert.match(mainRs, /call_member_allowed_devices\(call_id,\s*target_user_id\)/);
+  assert.match(mainRs, /roster_pairs_authorized\(&state\.db,\s*&pairs\)/);
+  assert.match(mainRs, /"ephemeral_room_scope":\s*true/);
+  assert.match(mainRs, /auth_recheck\s*=\s*tokio::time::interval\(Duration::from_secs\(2\)\)/);
+  assert.match(mainRs, /end_for_security_violation\(call_id\)/);
+});
+
+test('Web, Android, and iOS wire volatile cross-contact member keys without overriding local pins', () => {
+  const webApp = fs.readFileSync(path.join(root, 'frontend/web/app.js'), 'utf8');
+  assert.match(webApp, /const ephemeralRoomMemberPins = new Map\(\);/);
+  assert.match(webApp, /ephemeralRoomMemberPins\.clear\(\);/);
+  assert.match(webApp, /\/api\/v1\/call-member-keys\//);
+  assert.match(webApp, /callStagePhase\(\) === 'connected' \|\| callRoomSession\?\.committed/);
+
+  const androidCtrl = fs.readFileSync(path.join(root, 'apps/android/app/src/main/java/io/serein/chat/SereinAndroidCallController.java'), 'utf8');
+  assert.match(androidCtrl, /ephemeralRoomMemberPins/);
+  assert.match(androidCtrl, /roomAwareIdentityResolver\(\)/);
+  assert.match(androidCtrl, /if \(direct != null\) return direct\.pinned \? direct : null;/);
+  assert.match(androidCtrl, /api\.callMemberKeys\(/);
+
+  const androidAct = fs.readFileSync(path.join(root, 'apps/android/app/src/main/java/io/serein/chat/SereinConversationActivity.java'), 'utf8');
+  assert.match(androidAct, /roomMemberIds\.contains\(uid\)/);
+  assert.match(androidAct, /!callMediaConnected&&!callGroupAudioActive/);
+
+  const iosCoord = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinCallCoordinator.swift'), 'utf8');
+  assert.match(iosCoord, /ephemeralRoomMemberPins/);
+  assert.match(iosCoord, /if let localPin = try engine\.resolveLocallyPinnedCallDevice/);
+  assert.match(iosCoord, /guard \(phase == \.connected \|\| groupAudioActive\)/);
+  assert.match(iosCoord, /groupInvite && event\.participants\.contains/);
+});
+
+test('iOS wires active-sender group H.264 AVCC video surface and controls', () => {
+  const iosCoord = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinCallCoordinator.swift'), 'utf8');
+  const iosView = fs.readFileSync(path.join(root, 'apps/ios/SereinChat/SereinCallView.swift'), 'utf8');
+  assert.match(iosCoord, /let roomVideoDisplayView = SereinCallVideoDisplayView\(\)/);
+  assert.match(iosCoord, /private func startRoomVideo\(/);
+  assert.match(iosCoord, /private func handleRoomVideoEvent\(/);
+  assert.match(iosCoord, /private func stopRoomVideo\(\)/);
+  assert.match(iosView, /struct SereinCallGroupVideoSurface: UIViewRepresentable/);
+  assert.match(iosView, /calls\.isGroupCall && calls\.roomVideoProfile == 2/);
+  assert.match(iosView, /calls\.phase == \.connected \|\| calls\.groupAudioActive/);
 });

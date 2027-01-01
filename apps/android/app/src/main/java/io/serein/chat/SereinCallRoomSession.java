@@ -141,8 +141,48 @@ final class SereinCallRoomSession implements AutoCloseable {
     private boolean closed;
     private final Map<String, SereinCoreNative.RoomPacketReassembler> reassemblers = new HashMap<>();
     private final Map<String, Long> nextObjectIds = new HashMap<>();
+    private static final class EarlyEnvelope {
+        final long envelopeEpoch;
+        final long targetEpoch;
+        final byte[] commitment;
+        final byte[] sealed;
+
+        EarlyEnvelope(long envelopeEpoch, long targetEpoch, byte[] commitment, byte[] sealed) {
+            this.envelopeEpoch = envelopeEpoch;
+            this.targetEpoch = targetEpoch;
+            this.commitment = commitment;
+            this.sealed = sealed;
+        }
+
+        void wipe() {
+            Arrays.fill(commitment, (byte) 0);
+            Arrays.fill(sealed, (byte) 0);
+        }
+    }
+
     private final Map<UUID, byte[]> pendingEnvelopes = new HashMap<>();
+    private final Map<UUID, EarlyEnvelope> pendingEarlyEnvelopes = new HashMap<>();
+    private static final class EarlyReady {
+        final long envelopeEpoch;
+        final long targetEpoch;
+        final byte[] commitment;
+        final byte[] signature;
+
+        EarlyReady(long envelopeEpoch, long targetEpoch, byte[] commitment, byte[] signature) {
+            this.envelopeEpoch = envelopeEpoch;
+            this.targetEpoch = targetEpoch;
+            this.commitment = commitment;
+            this.signature = signature;
+        }
+
+        void wipe() {
+            Arrays.fill(commitment, (byte) 0);
+            Arrays.fill(signature, (byte) 0);
+        }
+    }
+
     private final Map<UUID, byte[]> pendingReadies = new HashMap<>();
+    private final Map<UUID, EarlyReady> pendingEarlyReadies = new HashMap<>();
     private final Map<UUID, List<SereinCallControlConsumer.VerifiedControl>> pendingPairs = new HashMap<>();
 
     SereinCallRoomSession(UUID callId, UUID localAccountId, UUID localDeviceId,
@@ -280,19 +320,59 @@ final class SereinCallRoomSession implements AutoCloseable {
                 else if (kind == 2) videoProfile = profile;
             }
             stageLocal(body, predEpoch, predCommit, targetEpoch, resolved, joinedBefore, audioProfile, videoProfile);
+            // Retain only early key envelopes matching this exact staged epoch and commitment.
+            java.util.Iterator<Map.Entry<UUID, EarlyEnvelope>> earlyIt = pendingEarlyEnvelopes.entrySet().iterator();
+            while (earlyIt.hasNext()) {
+                Map.Entry<UUID, EarlyEnvelope> e = earlyIt.next();
+                EarlyEnvelope early = e.getValue();
+                earlyIt.remove();
+                if (stage != null && early.envelopeEpoch == stage.predecessorEpoch
+                        && early.targetEpoch == stage.targetEpoch
+                        && constantEquals(early.commitment, stage.commitment)) {
+                    Arrays.fill(early.commitment, (byte) 0);
+                    pendingEnvelopes.put(e.getKey(), early.sealed);
+                } else {
+                    early.wipe();
+                }
+            }
             startPairHandshakes(relayNonce);
             applyPendingReadies();
             return;
         }
         if (phase == PHASE_KEY_ENVELOPE) {
+            if (body == null || body.length != 58 + 177)
+                throw new SecurityException("Room key envelope wire length invalid.");
             byte[] meta = SereinCoreNative.callRoomKeyEnvelopeInspect(body);
             if (meta == null || meta.length != 56) throw new SecurityException("Room key envelope invalid.");
-            if (stage != null && envelopeEpoch != stage.predecessorEpoch)
-                throw new SecurityException("Room key envelope epoch mismatch.");
+            long targetEpoch = readLong(meta, 0);
+            byte[] commitment = Arrays.copyOfRange(meta, 8, 40);
             UUID sender = bytesToUuid(meta, 40);
-            if (!sender.equals(senderDeviceId)) throw new SecurityException("Room key envelope sender mismatch.");
-            byte[] sealed = Arrays.copyOfRange(body, body.length - 177, body.length);
-            pendingEnvelopes.put(senderDeviceId, sealed);
+            if (!sender.equals(senderDeviceId)) {
+                Arrays.fill(commitment, (byte) 0);
+                throw new SecurityException("Room key envelope sender mismatch.");
+            }
+            byte[] sealed = Arrays.copyOfRange(body, 58, 58 + 177);
+            if (stage == null) {
+                if (pendingEarlyEnvelopes.size() < 8 || pendingEarlyEnvelopes.containsKey(senderDeviceId)) {
+                    EarlyEnvelope prev = pendingEarlyEnvelopes.put(senderDeviceId,
+                            new EarlyEnvelope(envelopeEpoch, targetEpoch, commitment, sealed));
+                    if (prev != null) prev.wipe();
+                } else {
+                    Arrays.fill(commitment, (byte) 0);
+                    Arrays.fill(sealed, (byte) 0);
+                }
+                return;
+            }
+            boolean match = envelopeEpoch == stage.predecessorEpoch
+                    && targetEpoch == stage.targetEpoch
+                    && constantEquals(commitment, stage.commitment);
+            Arrays.fill(commitment, (byte) 0);
+            if (!match) {
+                Arrays.fill(sealed, (byte) 0);
+                throw new SecurityException("Room key envelope does not match staged candidate.");
+            }
+            byte[] prev = pendingEnvelopes.put(senderDeviceId, sealed);
+            if (prev != null) Arrays.fill(prev, (byte) 0);
             maybeInstallEnvelope(senderDeviceId);
             maybeSendReady();
             return;
@@ -303,7 +383,17 @@ final class SereinCallRoomSession implements AutoCloseable {
             long targetEpoch = readLong(meta, 0);
             byte[] commit = Arrays.copyOfRange(meta, 8, 40);
             byte[] sig = Arrays.copyOfRange(meta, 40, 104);
-            if (stage == null) { pendingReadies.put(senderDeviceId, sig); return; }
+            if (stage == null) {
+                if (pendingEarlyReadies.size() < 8 || pendingEarlyReadies.containsKey(senderDeviceId)) {
+                    EarlyReady prev = pendingEarlyReadies.put(senderDeviceId,
+                            new EarlyReady(envelopeEpoch, targetEpoch, commit, sig));
+                    if (prev != null) prev.wipe();
+                } else {
+                    Arrays.fill(commit, (byte) 0);
+                    Arrays.fill(sig, (byte) 0);
+                }
+                return;
+            }
             if (envelopeEpoch != stage.predecessorEpoch || targetEpoch != stage.targetEpoch
                     || !constantEquals(commit, stage.commitment)) {
                 throw new SecurityException("Room readiness proof does not match staged candidate.");
@@ -335,6 +425,8 @@ final class SereinCallRoomSession implements AutoCloseable {
 
     synchronized boolean acceptPairControl(SereinCallControlConsumer.VerifiedControl control) throws Exception {
         requireOpen();
+        if (control == null || !callId.equals(control.callId))
+            throw new SecurityException("Room pair control does not match this call.");
         if (stage == null) {
             List<SereinCallControlConsumer.VerifiedControl> list = pendingPairs.computeIfAbsent(control.senderDeviceId, k -> new ArrayList<>());
             if (list.size() < 8) list.add(control);
@@ -533,6 +625,20 @@ final class SereinCallRoomSession implements AutoCloseable {
         if (current == null) return;
         current.readies.putAll(pendingReadies);
         pendingReadies.clear();
+        java.util.Iterator<Map.Entry<UUID, EarlyReady>> it = pendingEarlyReadies.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<UUID, EarlyReady> e = it.next();
+            EarlyReady early = e.getValue();
+            it.remove();
+            if (early.envelopeEpoch == current.predecessorEpoch
+                    && early.targetEpoch == current.targetEpoch
+                    && constantEquals(early.commitment, current.commitment)) {
+                Arrays.fill(early.commitment, (byte) 0);
+                current.readies.put(e.getKey(), early.signature);
+            } else {
+                early.wipe();
+            }
+        }
         maybeCommit();
     }
 
@@ -584,12 +690,12 @@ final class SereinCallRoomSession implements AutoCloseable {
         List<Member> out = new ArrayList<>();
         for (Member m : members) {
             if (localDeviceId.equals(m.deviceId)) {
-                out.add(new Member(localAccountId, localDeviceId, localPlatform, localSigningSec1, localSigningFp));
+                out.add(new Member(localAccountId, localDeviceId, localPlatform, m.videoCapabilities, localSigningSec1, localSigningFp));
             } else {
                 SereinCallControlConsumer.PinnedDevice pinned = callbacks.resolvePinned(m.userId, m.deviceId);
                 if (pinned == null || !pinned.pinned || pinned.signingPublicSec1 == null || pinned.signingFingerprint == null)
                     throw new SecurityException("Room participant device is not locally pinned.");
-                out.add(new Member(m.userId, m.deviceId, m.platform, pinned.signingPublicSec1, pinned.signingFingerprint));
+                out.add(new Member(m.userId, m.deviceId, m.platform, m.videoCapabilities, pinned.signingPublicSec1, pinned.signingFingerprint));
             }
         }
         return out;
@@ -601,8 +707,14 @@ final class SereinCallRoomSession implements AutoCloseable {
         stage.pairs.clear();
         Arrays.fill(stage.predecessorCommitment, (byte) 0);
         Arrays.fill(stage.commitment, (byte) 0);
+        for (byte[] env : pendingEnvelopes.values()) Arrays.fill(env, (byte) 0);
         pendingEnvelopes.clear();
+        for (EarlyEnvelope early : pendingEarlyEnvelopes.values()) early.wipe();
+        pendingEarlyEnvelopes.clear();
+        for (byte[] sig : pendingReadies.values()) Arrays.fill(sig, (byte) 0);
         pendingReadies.clear();
+        for (EarlyReady early : pendingEarlyReadies.values()) early.wipe();
+        pendingEarlyReadies.clear();
         pendingPairs.clear();
         localReadySent = false;
         commitSent = false;

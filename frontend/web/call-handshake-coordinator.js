@@ -232,6 +232,7 @@
       get establishedHandshake() { return !closed && mediaReady ? established : null; },
       get mediaReady() { return !closed && mediaReady; },
       get cipherSuite() { return cipherSuite; },
+      get peerVideoCapabilities() { return peerVideoCapabilities; },
       get audioProfile() { return mediaProfile & 255; },
       get videoProfile() { return mediaProfile >>> 8; }, close });
   }

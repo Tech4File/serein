@@ -97,7 +97,7 @@ test('browser media capture starts only after pinned endpoint confirmation and d
   const webCss = read('frontend/web/style.css');
   const webAudio = read('frontend/web/call-audio-session.js');
   assert.match(readme, /Calling:\*\* Under active development/);
-  assert.match(readme, /Web calls are intentionally unavailable/);
+  assert.match(readme, /not a verified live cross-platform feature/);
   assert.match(androidManifest, /android\.permission\.RECORD_AUDIO/);
   // The camera is a video-call requirement declared without being required at install time;
   // an audio call never requests it (see call-permissions.test.cjs for the full table).

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 import Foundation
 import Combine
 import CryptoKit
@@ -56,6 +57,9 @@ final class SereinCallCoordinator: ObservableObject {
     @Published private(set) var roomParticipants: [SereinCallParticipant] = []
     @Published private(set) var roomAudioProfile: UInt16 = 2
     @Published private(set) var roomVideoProfile: UInt16 = 0
+    @Published private(set) var roomVideoVisible = false
+    @Published private(set) var roomVideoActiveSenderName = ""
+    let roomVideoDisplayView = SereinCallVideoDisplayView()
     @Published private(set) var groupAddStatus = ""
     @Published private(set) var hubMemberJoined = false
     // The hub may admit a peer before this actor completes the pinned handshake.
@@ -86,6 +90,8 @@ final class SereinCallCoordinator: ObservableObject {
     private var invitedDeviceIDs: Set<UUID> = []
 
     var groupAudioActive: Bool { isGroupCall && roomAudioStarted }
+    /// True only when group camera toggle is actually wired to a live H.264 AVCC room track.
+    var groupCameraAvailable: Bool { isGroupCall && roomVideoProfile == 2 && roomVideoCodec != nil }
 
     func setMutedFromCallKit(_ value: Bool) {
         if let audio, phase == .connected {
@@ -172,6 +178,23 @@ final class SereinCallCoordinator: ObservableObject {
     private var roomPlaybackGeneration: UInt64 = 0
     private var roomTrackTimeoutTask: Task<Void, Never>?
     private var roomMemberNames: [String: String] = [:]
+    private var peerVideoCaps: [String: UInt8] = [:]
+    /// Volatile, call-scoped signing keys for cross-contact group co-participants
+    /// fetched from `/api/v1/call-member-keys/{callID}/{userID}`. Never persisted,
+    /// never overrides a local direct-contact pin, and cleared on teardown.
+    private var ephemeralRoomMemberPins: [String: SereinPinnedCallDevice] = [:]
+    private var groupInvitePrefetchingID: UUID?
+    private var roomVideoCodec: SereinCallVideoCodec?
+    private var roomVideoGate: SereinCoreBridge.VideoReceiver?
+    private var roomVideoAlias: UInt64 = 0
+    private var roomVideoPublishReady = false
+    private var roomVideoSubscribeAliases: [UInt64: UUID] = [:]
+    private var roomVideoNextObjectID: UInt64 = 1
+    private var roomVideoActiveSender: UUID?
+    private var roomVideoSending = false
+    private var roomVideoRenderingAllowed = true
+    private var roomVideoLastRendered: TimeInterval = 0
+    private var roomVideoGeneration: UInt64 = 0
     private var connectedAt: Date?
     private var deferredControls: [SereinVerifiedCallSetupControl] = []
     private var readiness: SereinCoreBridge.MediaReadiness?
@@ -276,7 +299,7 @@ final class SereinCallCoordinator: ObservableObject {
     /// Per backend `CallControlKind::AddMember`, `recipientDeviceID` on the signed envelope
     /// must be one of the invited contact's eligible devices (never an existing peer's device).
     func addMember(contact: SereinContact) async {
-        guard phase == .connected, let callID, let control = sessionControl,
+        guard (phase == .connected || groupAudioActive), let callID, let control = sessionControl,
               let targetUserID = UUID(uuidString: contact.user_id) else {
             groupAddStatus = "Wait until the current call is connected before adding someone."
             return
@@ -305,7 +328,14 @@ final class SereinCallCoordinator: ObservableObject {
     }
     /// Picture-in-Picture is offered only while a decoded remote frame is rendering.
     func startPictureInPicture() { video?.startPictureInPicture() }
-    func setVideoRenderingAllowed(_ allowed: Bool) { video?.setRenderingAllowed(allowed) }
+    func setVideoRenderingAllowed(_ allowed: Bool) {
+        video?.setRenderingAllowed(allowed)
+        roomVideoRenderingAllowed = allowed
+        if !allowed {
+            roomVideoDisplayView.displayLayer.flushAndRemoveImage()
+            roomVideoVisible = false
+        }
+    }
 
     func startCall(mediaMode: UInt8) async {
         guard phase == .idle else { return }
@@ -555,8 +585,12 @@ final class SereinCallCoordinator: ObservableObject {
                 roomRelayNonce = event.relayNonce
             }
             if isGroupInvitee {
-                do { try ensureRoomSession(for: event) }
-                catch { fail(generation, message: "Group room initialization failed: \(Self.describe(error))") }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.prefetchEphemeralRoomPins(for: event)
+                    do { try self.ensureRoomSession(for: event) }
+                    catch { self.fail(self.generation, message: "Group room initialization failed: \(Self.describe(error))") }
+                }
                 return
             }
             if (phase == .connected || phase == .reconnecting || isGroupCall || roomSession != nil),
@@ -577,13 +611,21 @@ final class SereinCallCoordinator: ObservableObject {
                 membershipEpoch = event.membershipEpoch
                 hubMemberJoined = true
                 if isGroupInvitee {
-                    do { try ensureRoomSession(for: event) }
-                    catch { fail(generation, message: "Group room initialization failed: \(Self.describe(error))") }
-                    statusText = "Joined the hub room; awaiting sender-key epoch transition…"
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.prefetchEphemeralRoomPins(for: event)
+                        do { try self.ensureRoomSession(for: event) }
+                        catch { self.fail(self.generation, message: "Group room initialization failed: \(Self.describe(error))") }
+                        self.statusText = "Joined the hub room; awaiting sender-key epoch transition…"
+                    }
                     return
                 }
                 if event.membershipEpoch > previousEpoch || roomSession != nil {
-                    startGroupRoomUpgradeIfLeader(for: event)
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.prefetchEphemeralRoomPins(for: event)
+                        self.startGroupRoomUpgradeIfLeader(for: event)
+                    }
                 }
                 return
             }
@@ -691,7 +733,8 @@ final class SereinCallCoordinator: ObservableObject {
     /// event, never a room teardown while two joined devices (including this
     /// device) remain in the hub's post-event roster.
     private func establishedRoomContinues(_ event: SereinCallHubEvent) -> Bool {
-        guard event.callID == callID, phase == .connected || phase == .reconnecting,
+        let committedRoom = isGroupCall && activeRoomCommit != nil
+        guard event.callID == callID, committedRoom || phase == .connected || phase == .reconnecting,
               let localUser = engine?.callLocalUserID, let localDeviceID else { return false }
         let joined = event.participants.filter { $0.joined }
         return joined.count >= 2 && joined.contains { $0.userID == localUser && $0.deviceID == localDeviceID }
@@ -752,10 +795,14 @@ final class SereinCallCoordinator: ObservableObject {
         guard SereinCallKitRinger.activeCoordinator == nil else { return }
         guard event.callerDeviceID != localDeviceID,
               event.participants.contains(where: { $0.userID == localUserID && $0.deviceID == localDeviceID }) else { return }
-        guard event.callerUserID == engine.callPeerUserID else { return }
+        // A group invitation may come from a caller who is not the currently open chat's peer,
+        // as long as the open chat peer is in the invited group's roster or is the caller.
+        let groupInvite = event.isGroup
+        let peerInRoster = event.callerUserID == engine.callPeerUserID
+            || (groupInvite && event.participants.contains(where: { $0.userID == engine.callPeerUserID }))
+        guard peerInRoster else { return }
         // A group invitation still rings and offers Answer + Decline; joining stays
         // audio-only PCM16 until pinned sender-key room verification succeeds.
-        let groupInvite = event.isGroup
         let videoInvite = event.mediaMode == "video" && Self.nativeVideoAvailable && !groupInvite
         guard let connection = controller, connection.state == .transportReady else {
             statusText = "An incoming call arrived without an authenticated session."
@@ -765,7 +812,18 @@ final class SereinCallCoordinator: ObservableObject {
             let signingKey = try engine.callSigningKey()
             sessionControl = try connection.makeSessionControl(signingKey: signingKey, localDeviceID: localDeviceID)
             consumer = try makeConsumer(engine: engine, peerUserID: event.callerUserID,
-                                        devices: [event.callerDeviceID], localDeviceID: localDeviceID)
+                                        devices: [event.callerDeviceID], localDeviceID: localDeviceID,
+                                        allowEphemeralRoom: groupInvite)
+        } catch CallError.unpinnedPeer where groupInvite && groupInvitePrefetchingID != event.callID {
+            groupInvitePrefetchingID = event.callID
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.prefetchEphemeralRoomPins(callID: event.callID,
+                    members: [(event.callerUserID, event.callerDeviceID)])
+                self.groupInvitePrefetchingID = nil
+                self.receiveInvite(event)
+            }
+            return
         } catch {
             statusText = "Incoming call could not be authenticated: \(Self.describe(error))"
             return
@@ -861,7 +919,7 @@ final class SereinCallCoordinator: ObservableObject {
             mediaMode = event.mediaModeByte
             if mediaMode == 1 { cameraConsent = false; cameraEnabled = false }
             let videoCapabilities: UInt8 = mediaMode == 2 && cameraConsent && Self.nativeVideoAvailable
-                && (platform == 2 || platform == 3) ? 2 : 0
+                && (platform == 1 || platform == 2 || platform == 3) ? 2 : 0
             let profile = SereinCoreBridge.callMediaProfiles(localPlatform: SereinCoreBridge.CallPlatform.ios.rawValue,
                 peerPlatform: platform)
             let coordinator = try SereinCallHandshakeCoordinator(
@@ -904,6 +962,10 @@ final class SereinCallCoordinator: ObservableObject {
             membershipEpoch: event.membershipEpoch, senderUserID: senderUser.uuidString.lowercased(),
             senderDeviceID: sender.uuidString.lowercased(), controlPayloadBase64URL: payloadText)
         guard sender != localDeviceID else { return }
+        if (isGroupCall || isGroupInvitee || roomSession != nil),
+           (try? resolveRoomMemberPin(engine: engine, userID: senderUser, deviceID: sender)) == nil {
+            await prefetchEphemeralRoomPins(callID: event.callID, members: [(senderUser, sender)])
+        }
         do {
             let verified = try consumer.consume(routed)
             guard let verified else { return }
@@ -976,6 +1038,9 @@ final class SereinCallCoordinator: ObservableObject {
             try control.sendSetupControl(outbound)
         }
         if result.mediaReady {
+            if let peerDeviceID {
+                peerVideoCaps[peerDeviceID.uuidString.lowercased()] = coordinator.peerVideoCapabilities
+            }
             try confirmEndpointKeys()
         }
     }
@@ -1172,9 +1237,15 @@ final class SereinCallCoordinator: ObservableObject {
     }
 
     func toggleCamera() {
-        guard let video, phase == .connected, cameraConsent else { return }
-        cameraEnabled.toggle()
-        video.setCameraEnabled(cameraEnabled)
+        if let video, phase == .connected, cameraConsent {
+            cameraEnabled.toggle()
+            video.setCameraEnabled(cameraEnabled)
+            return
+        }
+        if isGroupCall, roomVideoProfile == 2, let roomVideoCodec, cameraConsent {
+            cameraEnabled.toggle()
+            roomVideoCodec.setCameraEnabled(cameraEnabled && roomVideoPublishReady)
+        }
     }
 
     private func stopVideo() {
@@ -1253,7 +1324,7 @@ final class SereinCallCoordinator: ObservableObject {
                     accountID: localUserID, deviceID: localDeviceID,
                     signingPublicSEC1: sec1, signingFingerprint: Data(SHA256.hash(data: sec1))))
             } else {
-                guard let pin = try engine.resolveLocallyPinnedCallDevice(userID: entry.userID, deviceID: devID),
+                guard let pin = try resolveRoomMemberPin(engine: engine, userID: entry.userID, deviceID: devID),
                       pin.isPinned else {
                     throw CallError.unpinnedPeer
                 }
@@ -1268,8 +1339,9 @@ final class SereinCallCoordinator: ObservableObject {
             callID: callID, localUserID: localUserID, localDeviceID: localDeviceID,
             relayNonce: relayNonce, localSigningKey: signingKey,
             initialEpoch: initialEpoch, initialRoster: members,
-            resolvePin: { [weak engine] user, device in
-                try engine?.resolveLocallyPinnedCallDevice(userID: user, deviceID: device)
+            resolvePin: { [weak self, weak engine] user, device in
+                guard let self, let engine else { return nil }
+                return try self.resolveRoomMemberPin(engine: engine, userID: user, deviceID: device)
             },
             onCommit: { [weak self] info in
                 Task { @MainActor in self?.handleRoomCommitted(info) }
@@ -1317,7 +1389,7 @@ final class SereinCallCoordinator: ObservableObject {
                         accountID: localUserID, deviceID: localDeviceID,
                         signingPublicSEC1: sec1, signingFingerprint: Data(SHA256.hash(data: sec1))))
                 } else {
-                    guard let pin = try engine.resolveLocallyPinnedCallDevice(userID: entry.userID, deviceID: devID),
+                    guard let pin = try resolveRoomMemberPin(engine: engine, userID: entry.userID, deviceID: devID),
                           pin.isPinned else {
                         groupAddStatus = "Could not verify pinned device key for invited member; existing call continues."
                         return
@@ -1327,8 +1399,17 @@ final class SereinCallCoordinator: ObservableObject {
                         signingPublicSEC1: pin.signingPublicSEC1, signingFingerprint: pin.signingFingerprint))
                 }
             }
-            // Any room containing iOS uses PCM16 (profile 2); group video remains disabled on Release iOS.
-            try roomSession.proposeCandidate(members: members, audioProfile: 2, videoProfile: 0, control: control)
+            // Any room containing iOS uses PCM16 (profile 2). Propose H.264 AVCC (2) only when
+            // this device can run native H.264 and every non-local member either advertised bit 2
+            // or is an explicit native peer without a cap-0 override.
+            let localCanGroupVideo = mediaMode == 2 && cameraConsent && Self.nativeVideoAvailable
+            let peersCanH264 = sorted.allSatisfy { entry in
+                guard let devID = entry.deviceID, devID != localDeviceID else { return true }
+                guard let cap = peerVideoCaps[devID.uuidString.lowercased()] else { return false }
+                return (cap & 2) != 0
+            }
+            let proposedVideoProfile: UInt16 = (localCanGroupVideo && peersCanH264) ? 2 : 0
+            try roomSession.proposeCandidate(members: members, audioProfile: 2, videoProfile: proposedVideoProfile, control: control)
         } catch {
             groupAddStatus = "Group room staging failed (\(Self.describe(error))); existing call continues."
             statusText = groupAddStatus
@@ -1360,8 +1441,13 @@ final class SereinCallCoordinator: ObservableObject {
         stopRoomAudio()
         activeRoomCommit = info
         groupAddStatus = "Group room active (\(info.roster.count) participants, epoch \(info.epoch))."
-        statusText = "Group sender keys committed for epoch \(info.epoch). Starting encrypted PCM16 room audio…"
+        statusText = info.videoProfile == 2 && Self.nativeVideoAvailable
+            ? "Group sender keys committed for epoch \(info.epoch). Starting encrypted PCM16 audio and H.264 AVCC video…"
+            : "Group sender keys committed for epoch \(info.epoch). Starting encrypted PCM16 room audio…"
         startRoomAudioTracks(info)
+        if info.videoProfile == 2 && Self.nativeVideoAvailable {
+            startRoomVideo(info)
+        }
     }
 
     private func startRoomAudioTracks(_ info: SereinCallRoomSession.CommitInfo) {
@@ -1524,9 +1610,13 @@ final class SereinCallCoordinator: ObservableObject {
 
     private func handleRoomMediaEvent(_ event: [String: Any]) -> Bool {
         guard let roomSession,
-              (event["media_kind"] as? NSNumber)?.uint8Value == 1,
-              (event["codec_profile"] as? NSNumber)?.uint16Value == 2,
+              let mediaKind = (event["media_kind"] as? NSNumber)?.uint8Value,
+              let codecProfile = (event["codec_profile"] as? NSNumber)?.uint16Value,
               let kind = event["kind"] as? String else { return false }
+        if mediaKind == 2 && codecProfile == 2 {
+            return handleRoomVideoEvent(event, kind: kind, roomSession: roomSession)
+        }
+        guard mediaKind == 1, codecProfile == 2 else { return false }
         let eventEpoch = (event["membership_epoch"] as? NSNumber)?.uint64Value
             ?? (event["group_id"] as? NSNumber)?.uint64Value ?? 0
         switch kind {
@@ -1623,7 +1713,239 @@ final class SereinCallCoordinator: ObservableObject {
         statusText = "Group audio observed locally for epoch \(membershipEpoch); peer receipt and group-wide readiness are not confirmed."
     }
 
+    private func startRoomVideo(_ info: SereinCallRoomSession.CommitInfo) {
+        guard let controller, let callID, let localDeviceID, roomVideoCodec == nil else { return }
+        stopRoomVideo()
+        roomVideoGeneration &+= 1
+        let videoGen = roomVideoGeneration
+        let epoch = info.epoch
+        let alias = 100 &+ ((epoch % 500) &* 4) &+ 1
+        roomVideoAlias = alias
+        roomVideoPublishReady = false
+        roomVideoSubscribeAliases.removeAll()
+        roomVideoNextObjectID = 1
+        roomVideoActiveSender = nil
+        roomVideoActiveSenderName = ""
+        roomVideoDisplayView.displayLayer.videoGravity = .resizeAspect
+        do {
+            let gate = try SereinCoreBridge.VideoReceiver(profile: .h264AVCC)
+            let encodeMailbox = DispatchSemaphore(value: 1)
+            let renderMailbox = DispatchSemaphore(value: 1)
+            let codec = SereinCallVideoCodec(
+                onEncoded: { [weak self] frame, timestamp in
+                    guard encodeMailbox.wait(timeout: .now()) == .success else { return }
+                    Task { @MainActor [weak self] in
+                        defer { encodeMailbox.signal() }
+                        self?.sendRoomVideoFrame(frame, timestamp: timestamp, generation: videoGen)
+                    }
+                },
+                onDecoded: { [weak self] image in
+                    guard renderMailbox.wait(timeout: .now()) == .success else { return }
+                    Task { @MainActor [weak self] in
+                        defer { renderMailbox.signal() }
+                        self?.renderRoomVideoFrame(image, generation: videoGen)
+                    }
+                },
+                onDecoderReset: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.roomVideoGeneration == videoGen else { return }
+                        try? self.roomVideoGate?.noteDecodeFailure()
+                        self.roomVideoDisplayView.displayLayer.flushAndRemoveImage()
+                        self.roomVideoVisible = false
+                    }
+                },
+                onCameraStopped: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.roomVideoGeneration == videoGen else { return }
+                        self.cameraEnabled = false
+                        self.videoStatus = "Group camera unavailable. Audio continues."
+                    }
+                })
+            roomVideoGate = gate
+            roomVideoCodec = codec
+            let peers = info.roster.map(\.deviceID).filter { $0 != localDeviceID }
+            let callGeneration = generation
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await controller.requestRoomTrack(operation: 1, callID: callID, membershipEpoch: epoch,
+                        trackDeviceID: localDeviceID, mediaKind: 2, codecProfile: 2, trackAlias: alias)
+                    for peer in peers {
+                        guard self.generation == callGeneration, self.roomVideoGeneration == videoGen,
+                              self.membershipEpoch == epoch else { return }
+                        try await controller.requestRoomTrack(operation: 2, callID: callID, membershipEpoch: epoch,
+                            trackDeviceID: peer, mediaKind: 2, codecProfile: 2, trackAlias: 0)
+                    }
+                } catch {
+                    guard self.generation == callGeneration, self.roomVideoGeneration == videoGen else { return }
+                    self.stopRoomVideo()
+                    self.videoStatus = "Group video track setup failed. Audio continues."
+                }
+            }
+            videoStatus = "Waiting for an authenticated decoded group video frame…"
+        } catch {
+            stopRoomVideo()
+            videoStatus = "Group video unavailable. Audio continues."
+        }
+    }
+
+    private func sendRoomVideoFrame(_ frame: Data, timestamp: UInt64, generation videoGen: UInt64) {
+        guard roomVideoGeneration == videoGen, roomVideoPublishReady, cameraEnabled, cameraConsent,
+              !roomVideoSending, roomSession != nil, controller != nil else { return }
+        roomVideoSending = true
+        var clear = Data(capacity: 13 + frame.count)
+        var time = timestamp.bigEndian
+        var duration = UInt32(66_667).bigEndian
+        withUnsafeBytes(of: &time) { clear.append(contentsOf: $0) }
+        withUnsafeBytes(of: &duration) { clear.append(contentsOf: $0) }
+        clear.append(1)
+        clear.append(frame)
+        let alias = roomVideoAlias
+        Task { [weak self] in
+            defer { clear.resetBytes(in: 0..<clear.count) }
+            guard let self else { return }
+            defer { self.roomVideoSending = false }
+            guard self.roomVideoGeneration == videoGen, let roomSession = self.roomSession,
+                  let controller = self.controller else { return }
+            do {
+                let first = self.roomVideoNextObjectID
+                let objects = try roomSession.sealAndFrame(mediaKind: 2, codecProfile: 2,
+                    plaintext: clear, firstObjectID: first)
+                guard !objects.isEmpty, objects.count <= 90,
+                      first <= (UInt64(1) << 62) - UInt64(objects.count) else { return }
+                var nextID = first
+                let epoch = roomSession.currentEpoch
+                for obj in objects {
+                    guard self.roomVideoGeneration == videoGen, self.roomVideoPublishReady,
+                          self.cameraEnabled else { return }
+                    guard obj.objectID == nextID else { return }
+                    try await controller.sendMediaObject(trackAlias: alias, membershipEpoch: epoch,
+                                                         objectID: obj.objectID, encryptedFragment: obj.payload)
+                    nextID += 1
+                }
+                self.roomVideoNextObjectID = nextID
+            } catch {
+                self.roomVideoCodec?.requestKeyframe()
+            }
+        }
+    }
+
+    private func handleRoomVideoEvent(_ event: [String: Any], kind: String,
+                                      roomSession: SereinCallRoomSession) -> Bool {
+        let eventEpoch = (event["membership_epoch"] as? NSNumber)?.uint64Value
+            ?? (event["group_id"] as? NSNumber)?.uint64Value ?? 0
+        switch kind {
+        case "publish_ok":
+            guard eventEpoch == roomSession.currentEpoch,
+                  (event["track_alias"] as? NSNumber)?.uint64Value == roomVideoAlias else { return false }
+            roomVideoPublishReady = true
+            roomVideoCodec?.setCameraEnabled(cameraEnabled && cameraConsent)
+            videoStatus = "Group H.264 AVCC video track authorized (active-sender stage)."
+            return true
+        case "subscribe_ok":
+            guard eventEpoch == roomSession.currentEpoch,
+                  let alias = (event["track_alias"] as? NSNumber)?.uint64Value, alias > 0,
+                  let senderText = event["sender_device_id"] as? String ?? event["track_device_id"] as? String,
+                  let sender = UUID(uuidString: senderText) else { return false }
+            roomVideoSubscribeAliases[alias] = sender
+            return true
+        case "object":
+            guard roomVideoRenderingAllowed, eventEpoch == roomSession.currentEpoch,
+                  let alias = (event["track_alias"] as? NSNumber)?.uint64Value,
+                  let sender = roomVideoSubscribeAliases[alias],
+                  let objectID = (event["object_id"] as? NSNumber)?.uint64Value,
+                  let payloadText = event["payload_b64"] as? String,
+                  let codec = roomVideoCodec, let gate = roomVideoGate else { return true }
+            do {
+                var packet = try Self.decodeCanonicalBase64URL(payloadText)
+                defer { packet.resetBytes(in: 0..<packet.count) }
+                guard var clear = try roomSession.receiveObject(senderDeviceID: sender, objectID: objectID,
+                    mediaKind: 2, codecProfile: 2, payload: packet) else { return true }
+                defer { clear.resetBytes(in: 0..<clear.count) }
+                guard clear.count > 16, clear.count <= 13 + 3 + SereinCallVideoCodec.maxAU else { return true }
+                let header = [UInt8](clear.prefix(13))
+                let timestamp = header[0..<8].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                let duration = header[8..<12].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+                guard timestamp <= (UInt64(1) << 53) - 1, (1...200_000).contains(duration), header[12] == 1 else {
+                    return true
+                }
+                var framed = Data(clear.dropFirst(13))
+                defer { framed.resetBytes(in: 0..<framed.count) }
+                let isKey = framed.count > 3 && (framed[framed.startIndex + 2] & 1) == 1
+                if roomVideoActiveSender != sender {
+                    guard isKey else { return true }
+                    codec.discardDecoderState()
+                    roomVideoActiveSender = sender
+                    if let member = roomParticipants.first(where: { $0.deviceID == sender }) {
+                        roomVideoActiveSenderName = displayName(for: member.userID)
+                    } else {
+                        roomVideoActiveSenderName = "Participant"
+                    }
+                }
+                if let vf = try gate.accept(framed),
+                   !codec.decode(vf.payload, idr: vf.keyframe, timestamp: timestamp) {
+                    codec.discardDecoderState()
+                }
+            } catch {
+                // Isolate bad packet/sender frame instead of collapsing the whole room.
+            }
+            return true
+        case "request_error":
+            if let reason = event["reason"] as? String {
+                videoStatus = "Group video track rejected: \(reason)"
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func renderRoomVideoFrame(_ image: CVPixelBuffer, generation videoGen: UInt64) {
+        guard roomVideoGeneration == videoGen, roomVideoRenderingAllowed else { return }
+        var format: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image, formatDescriptionOut: &format) == noErr,
+              let format else { return }
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: SereinCallVideoCodec.fps),
+                                        presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image, formatDescription: format,
+                  sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let first = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            let immediate = NSNumber(value: true)
+            withExtendedLifetime(immediate) {
+                CFDictionarySetValue(first, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                     Unmanaged.passUnretained(immediate).toOpaque())
+            }
+        }
+        let layer = roomVideoDisplayView.displayLayer
+        if layer.status == .failed { layer.flush() }
+        guard layer.isReadyForMoreMediaData else { return }
+        layer.enqueue(sample)
+        roomVideoLastRendered = ProcessInfo.processInfo.systemUptime
+        if !roomVideoVisible { roomVideoVisible = true }
+    }
+
+    private func stopRoomVideo() {
+        roomVideoGeneration &+= 1
+        roomVideoPublishReady = false
+        roomVideoSending = false
+        roomVideoSubscribeAliases.removeAll()
+        roomVideoActiveSender = nil
+        roomVideoActiveSenderName = ""
+        roomVideoAlias = 0
+        roomVideoNextObjectID = 1
+        roomVideoVisible = false
+        roomVideoCodec?.close()
+        roomVideoCodec = nil
+        roomVideoGate?.close()
+        roomVideoGate = nil
+        roomVideoDisplayView.displayLayer.flushAndRemoveImage()
+    }
+
     private func stopRoomAudio() {
+        stopRoomVideo()
         roomTrackGeneration &+= 1
         roomAudioStarted = false
         roomDraining = false
@@ -1950,27 +2272,83 @@ final class SereinCallCoordinator: ObservableObject {
     }
 
     /// Builds the verified-control consumer from a call-scoped snapshot of the
-    /// conversation's locally pinned signing identities. Nothing is resolved from
-    /// the network, and an unpinned or mismatched signer fails closed.
+    /// conversation's locally pinned signing identities. Direct contacts always
+    /// require a matching local pin; for cross-contact group calls, co-participants
+    /// introduced inside the active room may use volatile call-scoped keys fetched
+    /// from `/api/v1/call-member-keys/{callID}/{userID}` (never persisted).
     private func makeConsumer(engine: SereinChatEngine, peerUserID: UUID, devices: [UUID],
-                              localDeviceID: UUID) throws -> SereinCallControlConsumer {
+                              localDeviceID: UUID, allowEphemeralRoom: Bool = false) throws -> SereinCallControlConsumer {
         var pins: [String: SereinPinnedCallDevice] = [:]
         for device in devices {
-            if let pinned = try engine.resolvePinnedCallDevice(userID: peerUserID, deviceID: device), pinned.isPinned {
+            if let pinned = try? engine.resolvePinnedCallDevice(userID: peerUserID, deviceID: device), pinned.isPinned {
                 pins[device.uuidString.lowercased()] = pinned
+            } else if allowEphemeralRoom,
+                      let roomPin = ephemeralRoomMemberPins[device.uuidString.lowercased()],
+                      roomPin.userID == peerUserID, roomPin.isPinned {
+                pins[device.uuidString.lowercased()] = roomPin
             }
         }
         guard !pins.isEmpty else { throw CallError.unpinnedPeer }
         return SereinCallControlConsumer(localDeviceID: localDeviceID) { [weak self, weak engine] user, device in
             let key = device.uuidString.lowercased()
             if let pinned = pins[key], pinned.userID == user, pinned.isPinned { return pinned }
-            // Group room controls from already-rostered members must still match local pins.
-            if let self, self.roomParticipants.contains(where: { $0.userID == user && $0.deviceID == device }),
-               let localPin = try engine?.resolveLocallyPinnedCallDevice(userID: user, deviceID: device),
-               localPin.isPinned {
-                return localPin
+            if let self, let engine,
+               self.roomParticipants.contains(where: { $0.userID == user && $0.deviceID == device }),
+               let roomPin = try self.resolveRoomMemberPin(engine: engine, userID: user, deviceID: device),
+               roomPin.isPinned {
+                return roomPin
             }
             return nil
+        }
+    }
+
+    private func resolveRoomMemberPin(engine: SereinChatEngine, userID: UUID, deviceID: UUID) throws -> SereinPinnedCallDevice? {
+        if let localPin = try engine.resolveLocallyPinnedCallDevice(userID: userID, deviceID: deviceID) {
+            return localPin.isPinned ? localPin : nil
+        }
+        if let ephemeral = ephemeralRoomMemberPins[deviceID.uuidString.lowercased()],
+           ephemeral.userID == userID, ephemeral.isPinned {
+            return ephemeral
+        }
+        return nil
+    }
+
+    private func prefetchEphemeralRoomPins(for event: SereinCallHubEvent) async {
+        let pairs = event.participants.compactMap { p -> (UUID, UUID)? in
+            guard let devID = p.deviceID else { return nil }
+            return (p.userID, devID)
+        }
+        await prefetchEphemeralRoomPins(callID: event.callID, members: pairs)
+    }
+
+    private func prefetchEphemeralRoomPins(callID: UUID, members: [(UUID, UUID)]) async {
+        guard let api, let engine else { return }
+        let localID = engine.callLocalDeviceID
+        var fetchedUsers = Set<String>()
+        for (userID, deviceID) in members where deviceID != localID {
+            let key = deviceID.uuidString.lowercased()
+            if (try? engine.resolveLocallyPinnedCallDevice(userID: userID, deviceID: deviceID)?.isPinned) == true {
+                continue
+            }
+            if ephemeralRoomMemberPins[key] != nil { continue }
+            let userKey = userID.uuidString.lowercased()
+            guard fetchedUsers.insert(userKey).inserted else { continue }
+            guard let payload = try? await api.callMemberKeys(callID: callID.uuidString.lowercased(), userID: userKey),
+                  let devices = payload["devices"] as? [[String: Any]] else { continue }
+            for row in devices {
+                guard let idText = row["device_id"] as? String, let rowDevID = UUID(uuidString: idText),
+                      let jwk = row["signing_public_key"] as? [String: Any],
+                      jwk["kty"] as? String == "EC", jwk["crv"] as? String == "P-256",
+                      let xText = jwk["x"] as? String, let yText = jwk["y"] as? String,
+                      let x = SereinDeviceCrypto.base64URLDecode(xText),
+                      let y = SereinDeviceCrypto.base64URLDecode(yText),
+                      x.count == 32, y.count == 32 else { continue }
+                let sec1 = Data([4]) + x + y
+                let fp = Data(SHA256.hash(data: sec1))
+                ephemeralRoomMemberPins[rowDevID.uuidString.lowercased()] = SereinPinnedCallDevice(
+                    userID: userID, deviceID: rowDevID, signingPublicSEC1: sec1,
+                    signingFingerprint: fp, isPinned: true)
+            }
         }
     }
 
@@ -2027,6 +2405,9 @@ final class SereinCallCoordinator: ObservableObject {
         roomVideoProfile = 0
         groupAddStatus = ""
         roomMemberNames.removeAll()
+        peerVideoCaps.removeAll()
+        ephemeralRoomMemberPins.removeAll()
+        groupInvitePrefetchingID = nil
         cameraConsent = false
         cameraEnabled = false
         videoStatus = ""

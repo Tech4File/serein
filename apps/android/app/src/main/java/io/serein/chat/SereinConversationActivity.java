@@ -653,23 +653,25 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         boolean visible=(callMediaConnected||callGroupAudioActive)&&activeControlCallId!=null;
         if(callActionRow!=null)callActionRow.setVisibility(visible?View.VISIBLE:View.GONE);
         if(callCameraButton!=null){
-            callCameraButton.setVisibility(callMediaConnected&&activeCallMediaMode==2?View.VISIBLE:View.GONE);
+            boolean videoControlActive=(callMediaConnected||callGroupAudioActive)&&activeCallMediaMode==2;
+            callCameraButton.setVisibility(videoControlActive?View.VISIBLE:View.GONE);
             callCameraButton.setText(callCameraEnabled?"Camera off":"Camera on");
             callCameraButton.setContentDescription(callCameraEnabled?"Stop sending camera frames":"Start sending camera frames");
         }
         if(muteCallButton!=null){muteCallButton.setText(callMuted?"Unmute":"Mute");muteCallButton.setContentDescription(callMuted?"Unmute microphone":"Mute microphone");muteCallButton.setEnabled(visible);}
         if(speakerCallButton!=null){speakerCallButton.setText(callSpeakerphoneEnabled?"Earpiece":"Speaker");speakerCallButton.setContentDescription(callSpeakerphoneEnabled?"Route call audio away from speakerphone":"Route call audio to speakerphone");speakerCallButton.setEnabled(callMediaConnected);}
-        if(addPersonCallButton!=null){addPersonCallButton.setEnabled(callMediaConnected&&callController!=null);addPersonCallButton.setVisibility(callMediaConnected?View.VISIBLE:View.GONE);}
+        if(addPersonCallButton!=null){addPersonCallButton.setEnabled(visible&&callController!=null);addPersonCallButton.setVisibility(visible?View.VISIBLE:View.GONE);}
         if(endCallButton!=null){endCallButton.setEnabled(activeControlCallId!=null);endCallButton.setVisibility(activeControlCallId!=null?View.VISIBLE:View.GONE);}
     }
     private void showAddPersonPicker(){
-        if(callController==null||activeControlCallId==null||!callMediaConnected){toast("Connect the call before adding someone.");return;}
+        if(callController==null||activeControlCallId==null||(!callMediaConnected&&!callGroupAudioActive)){toast("Connect the call before adding someone.");return;}
         api.contacts((result,error)->runOnUiThread(()->{
             if(isFinishing()||isDestroyed())return;
             if(error!=null||!(result instanceof JSONArray)){toast("Could not load accepted contacts.");return;}
             JSONArray rows=(JSONArray)result;
             String selfUser=engine==null?"":engine.localUserId();
             String currentPeer=contact==null?"":contact.optString("user_id","");
+            java.util.Set<String> roomMemberIds=callController.currentRoomParticipantUserIds();
             LinearLayout list=SereinUi.column(this);list.setPadding(dp(14),dp(10),dp(14),dp(10));
             final Dialog picker=new Dialog(this);
             picker.setTitle("Add person to call");
@@ -680,7 +682,7 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
                 String uid=row.optString("user_id","");
                 if(uid.isEmpty()||uid.equals(selfUser))continue;
                 String name=row.optString("display_name",row.optString("username","Contact"));
-                boolean inCall=uid.equals(currentPeer);
+                boolean inCall=uid.equals(currentPeer)||roomMemberIds.contains(uid);
                 JSONArray devs=row.optJSONArray("devices");
                 java.util.List<String> devIds=new java.util.ArrayList<>();
                 for(int d=0;devs!=null&&d<devs.length();d++){

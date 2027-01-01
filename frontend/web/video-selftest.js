@@ -158,16 +158,16 @@
 
     // 3 — codec surface, before touching the camera.
     var codecProbe = null;
-    await step('codec_probe', function () {
+    await step('codec_probe', async function () {
       var api = requireApi(env.sessionApi, 'SereinVideoSession');
       if (typeof api.probe !== 'function') throw new Error('SereinVideoSession.probe is missing');
-      codecProbe = api.probe({
+      codecProbe = await api.probe({
         VideoEncoderCtor: env.VideoEncoderCtor,
         VideoDecoderCtor: env.VideoDecoderCtor,
         EncodedVideoChunkCtor: env.EncodedVideoChunkCtor
       });
-      if (!codecProbe.supported) throw new Error(codecProbe.reason || 'webcodecs unavailable');
-      return { detail: 'VP8 encode + decode available' };
+      if (!codecProbe || !codecProbe.supported) throw new Error((codecProbe && codecProbe.reason) || 'webcodecs unavailable');
+      return { detail: codecProbe.profile === 2 ? 'H.264 AVCC encode + decode available' : 'VP8 encode + decode available' };
     });
 
     // 4 — one real frame from the camera.

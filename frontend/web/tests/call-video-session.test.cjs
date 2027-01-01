@@ -231,7 +231,7 @@ test('the module states that video is still unavailable', async () => {
   assert.equal(status.capabilities.video_media,
     'unavailable_no_verified_video_call_web_codec_source_only_accept_intent_downgrades_video_to_audio');
   assert.equal(status.capabilities.video_web_codec,
-    'webcodecs_vp8_encode_decode_behind_shared_gate_unverified_hardware');
+    'webcodecs_vp8_and_h264_avcc_encode_decode_behind_shared_gate_unverified_hardware');
   assert.equal(module.PROFILE.width, 640);
   assert.equal(module.PROFILE.framesPerSecond, 15);
 });

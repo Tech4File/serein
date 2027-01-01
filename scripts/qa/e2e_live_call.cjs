@@ -49,7 +49,7 @@ const { webcrypto } = require('node:crypto');
 // The API must also trust that origin (ALLOWED_WEB_ORIGINS). start.sh sets it; if you run the
 // API by hand add SEREIN_ORIGIN to ALLOWED_WEB_ORIGINS or the first ticket comes back
 // "request origin is not allowed" and no call can begin.
-const ROOT = process.env.SEREIN_ROOT || '/home/user/serein';
+const ROOT = process.env.SEREIN_ROOT || path.resolve(__dirname, '../..');
 const WEB = path.join(ROOT, 'frontend/web');
 const COMPANION = process.env.SEREIN_COMPANION
   || path.join(ROOT, 'target/debug/serein_call_companion');

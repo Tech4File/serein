@@ -57,8 +57,10 @@ pub const ROOM_SEALED_KEYS_BYTES: usize = 1 + 8 + 16 + 32 + 2 * ROOM_SEALED_LAYE
 pub const ROOM_MAX_DEVICES: usize = 8;
 /// Signature envelope around one encrypted group frame.
 pub const ROOM_FRAME_VERSION: u8 = 1;
-/// Reserved group-frame version for suite v2 (AES-256-GCM + ChaCha20-Poly1305).
-/// Rejected with [`RoomKeyError::UnsupportedSuite`]; never reinterpreted as v1.
+/// Outer group-frame envelope version marker for suite v2 frames.
+/// Inner room frame headers carry `ROOM_FRAME_HEADER_SUITE_V2_VERSION` (`2`);
+/// outer signature envelopes remain `ROOM_FRAME_VERSION` (`1`) and reject v2
+/// markers with [`RoomKeyError::UnsupportedSuite`].
 pub const ROOM_FRAME_SUITE_V2_VERSION: u8 = 2;
 /// Maximum DER P-256 signature accepted on a group frame.
 pub const ROOM_SIGNATURE_MAX_BYTES: usize = 72;

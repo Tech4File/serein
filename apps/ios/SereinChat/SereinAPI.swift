@@ -664,6 +664,11 @@ private final class SereinNotificationDelegate: NSObject, UNUserNotificationCent
         let data = try await request("/api/v1/contacts/\(contactID)/device-keys")
         return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
     }
+    /// Volatile active-call-scoped public signing-key lookup for cross-contact group peers.
+    func callMemberKeys(callID: String, userID: String) async throws -> [String: Any] {
+        let data = try await request("/api/v1/call-member-keys/\(callID)/\(userID)")
+        return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+    }
     func ownDeviceKeyDirectory() async throws -> [String:Any] { let data=try await request("/api/v1/device-keys");return try JSONSerialization.jsonObject(with:data) as? [String:Any] ?? [:] }
     func createHistorySyncRequest() async throws -> [String:Any] { let data=try await request("/api/v1/history-sync/requests",method:"POST",values:[:]);return try JSONSerialization.jsonObject(with:data) as? [String:Any] ?? [:] }
     func historySyncRequests() async throws -> [[String:Any]] { let data=try await request("/api/v1/history-sync/requests");return try JSONSerialization.jsonObject(with:data) as? [[String:Any]] ?? [] }

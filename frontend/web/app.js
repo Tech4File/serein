@@ -1234,6 +1234,7 @@
     return (current?.platform || state.device?.platform || 'web').toLowerCase();
   }
   const peerCallPlatforms = new Map();
+  const peerCallVideoCaps = new Map();
   function platformCodeFor(value) {
     const text = String(value || '').trim().toLowerCase();
     if (text === 'ios' || text === 'ipados') return 3;
@@ -1444,8 +1445,18 @@
       const bytes = typeof raw?.payload_b64 === 'string' ? Uint8Array.from(atob(raw.payload_b64.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)) : null;
       if (!bytes) return null;
       const declared = await globalThis.SereinCore.decodeCallMediaObject(bytes);
-      if (declared.callId?.length !== 16 || typeof declared.membershipEpoch !== 'bigint') return null;
-      if (activeCallState && declared.membershipEpoch !== BigInt(activeCallState.membershipEpoch || 1)) return null;
+      if (declared.callId?.length !== 16 || declared.senderDeviceId?.length !== 16 || typeof declared.membershipEpoch !== 'bigint') return null;
+      const call = activeCallState;
+      if (call) {
+        if (declared.membershipEpoch !== BigInt(call.membershipEpoch || 1)) return null;
+        const expectedCall = callUuidBytes(call.callId);
+        if (expectedCall.some((byte, idx) => byte !== declared.callId[idx])) return null;
+        const peerId = callPeerDeviceId(call);
+        if (peerId) {
+          const expectedSender = callUuidBytes(peerId);
+          if (expectedSender.some((byte, idx) => byte !== declared.senderDeviceId[idx])) return null;
+        }
+      }
       return declared.mediaKind === MEDIA_KIND_VIDEO ? MEDIA_KIND_VIDEO : declared.mediaKind === MEDIA_KIND_AUDIO ? MEDIA_KIND_AUDIO : null;
     } catch { return null; }
   }
@@ -1533,7 +1544,7 @@
     const dialog = $('addPersonDialog');
     const root = $('addPersonPicker');
     if (!window.SereinAddPerson || !dialog || !root) { toast('Adding people to a call is not available in this build.'); return; }
-    const groupCallsAvailable = !!(activeCallState && callStagePhase() === 'connected' && !activeCallState.ending
+    const groupCallsAvailable = !!(activeCallState && (callStagePhase() === 'connected' || callRoomSession?.committed) && !activeCallState.ending
       && window.SereinCore?.roomCallAvailable && window.SereinCallRoomSession?.create);
     if (!addPersonPicker) addPersonPicker = window.SereinAddPerson.createPicker({
       document, root,
@@ -1555,7 +1566,7 @@
     const call = activeCallState;
     const who = (state.contacts || []).find(contact => String(contact.id) === String(targetUserId));
     const name = who?.name || who?.username || 'That contact';
-    if (!call || call.ending || callLifecycle?.phase !== 'connected' || !callSessionControl) {
+    if (!call || call.ending || (callLifecycle?.phase !== 'connected' && !callRoomSession?.committed) || !callSessionControl) {
       toast(`${name} was not invited: connect the call first.`);
       return;
     }
@@ -1613,7 +1624,7 @@
         const ok = await callRoomMedia.setCameraEnabled(next);
         paintCallDock();
         $('callControlStatus').textContent = next
-          ? (ok ? 'Group camera on (VP8 sender-key room).' : 'Camera could not start for this group room.')
+          ? (ok ? `Group camera on (${callRoomMedia.videoProfile === 2 ? 'H.264 AVCC' : 'VP8'} sender-key room).` : 'Camera could not start for this group room.')
           : 'Group camera off. Incoming room video can continue.';
         return;
       }
@@ -1660,11 +1671,17 @@
       renderCallVideoStage();
     }
   }
+  // Volatile active-call-scoped signing keys for cross-contact group co-participants
+  // (e.g., Alice calls Bob and Bob invites Sai, where Sai is Bob's contact and not Alice's).
+  // Never persisted to IndexedDB/localStorage and never overrides an existing local pin.
+  const ephemeralRoomMemberPins = new Map();
   function clearCallHandshake(callId = callHandshakeCallId) {
     if (callId && callHandshakeCallId && callId !== callHandshakeCallId) return;
     const current = callHandshakeCoordinator, finishedId = callHandshakeCallId;
     callHandshakeCoordinator = null; callHandshakeCallId = null;
     if (current) current.close();
+    peerCallVideoCaps.clear();
+    ephemeralRoomMemberPins.clear();
     stopRoomMediaPlane();
     if (callRoomSession) { try { callRoomSession.close(); } catch { } callRoomSession = null; }
     if (callRoomRelayNonce) { callRoomRelayNonce.fill(0); callRoomRelayNonce = null; }
@@ -1735,9 +1752,28 @@
     callRoomRelayNonce?.fill(0);
     callRoomRelayNonce = nonce.slice();
     try {
+      let localVideoCaps;
+      if (call.mediaMode === 2 && typeof window.SereinVideoSession?.probeCapabilities === 'function') {
+        const probed = await window.SereinVideoSession.probeCapabilities();
+        if (Number.isInteger(probed?.capabilities)) localVideoCaps = probed.capabilities;
+      }
+      const capFor = deviceId => {
+        const key = String(deviceId || '').toLowerCase();
+        if (key === state.device.id.toLowerCase()) return localVideoCaps;
+        return peerCallVideoCaps.has(key) ? peerCallVideoCaps.get(key) : undefined;
+      };
+      const withMeta = p => {
+        const caps = capFor(p.device_id);
+        return {
+          userId: p.user_id,
+          deviceId: p.device_id,
+          platform: platformForParticipant(p.user_id, p.device_id),
+          ...(Number.isInteger(caps) ? { videoCapabilities: caps } : {}),
+        };
+      };
       const session = ensureCallRoomSession(call, callSessionControl);
-      const joinedWithPlatform = joined.map(p => ({ userId: p.user_id, deviceId: p.device_id, platform: platformForParticipant(p.user_id, p.device_id) }));
-      const acceptedWithPlatform = accepted.map(p => ({ userId: p.user_id, deviceId: p.device_id, platform: platformForParticipant(p.user_id, p.device_id) }));
+      const joinedWithPlatform = joined.map(withMeta);
+      const acceptedWithPlatform = accepted.map(withMeta);
       const isJoinedLocal = joinedWithPlatform.some(p => p.deviceId.toLowerCase() === state.device.id.toLowerCase());
       if (!isJoinedLocal) return;
       await session.proposeCandidate({
@@ -1800,6 +1836,7 @@
     try { media.videoStop?.(); } catch { }
     for (const dec of media.videoDecoders.values()) { try { dec.close(); } catch { } }
     media.videoDecoders.clear();
+    media.videoAvcc?.clear();
     try { void media.audioContext?.close(); } catch { }
     for (const node of media.videoCanvases.values()) { try { node.remove(); } catch { } }
     media.videoCanvases.clear();
@@ -1811,7 +1848,7 @@
         || activeCallState !== call || call.ending) return;
     stopRoomMediaPlane();
     const audioProfile = snapshot.audioProfile === 2 ? 2 : 1;
-    const videoProfile = snapshot.videoProfile === 1 ? 1 : 0;
+    const videoProfile = snapshot.videoProfile === 2 ? 2 : (snapshot.videoProfile === 1 ? 1 : 0);
     const localId = state.device.id.toLowerCase();
     const peers = snapshot.roster.filter(m => m.deviceId.toLowerCase() !== localId);
     const baseAlias = 100 + ((snapshot.epoch % 500) * 4);
@@ -1839,6 +1876,7 @@
       rxTimestamp: new Map(),
       videoCanvases: new Map(),
       videoDecoders: new Map(),
+      videoAvcc: new Map(),
       videoStop: null,
       handleTrackEvent(ev) {
         const w = media.waiters.get(ev.stream_id);
@@ -1869,7 +1907,7 @@
         });
       },
       async setCameraEnabled(enabled) {
-        if (media.closed || media.videoProfile !== 1) return false;
+        if (media.closed || (media.videoProfile !== 1 && media.videoProfile !== 2)) return false;
         if (!enabled) {
           try { media.videoStop?.(); } catch { }
           media.videoStop = null;
@@ -1880,30 +1918,52 @@
         }
         if (media.cameraEnabled) return true;
         if (!window.SereinVideoCapture?.probe?.().supported || typeof VideoEncoder !== 'function') return false;
+        const isH264 = media.videoProfile === 2;
+        const VideoMod = window.SereinVideoSession;
+        if (isH264 && (!VideoMod?.normalizeH264KeyframePayload || !VideoMod?.normalizeH264DeltaPayload)) return false;
         try {
-          await media.requestRoomTrack('publish', state.device.id, 'video', 1, media.videoTrackAlias);
+          await media.requestRoomTrack('publish', state.device.id, 'video', media.videoProfile, media.videoTrackAlias);
           const localCanvas = $('callVideoLocalCanvas'), localTile = $('callVideoLocalTile'), localLabel = $('callVideoLocalLabel');
           const localCtx = localCanvas?.getContext?.('2d') || null;
+          let cachedAvcc = null;
           const encoder = new VideoEncoder({
-            output: chunk => {
+            output: (chunk, metadata) => {
               if (media.closed || !media.cameraEnabled) return;
+              const isKey = (metadata && metadata.type) === 'key' || chunk.type === 'key';
               const raw = new Uint8Array(chunk.byteLength);
               chunk.copyTo(raw);
+              let payload = raw;
               let framed;
               try {
-                framed = window.SereinCore.frameVideoPayload(raw, { keyframe: chunk.type === 'key', profile: 1 });
+                if (isH264) {
+                  const desc = metadata?.decoderConfig?.description;
+                  const descBytes = desc instanceof Uint8Array ? desc : (desc ? new Uint8Array(desc) : null);
+                  if (descBytes && descBytes.length >= 7) cachedAvcc = descBytes.slice();
+                  payload = isKey
+                    ? VideoMod.normalizeH264KeyframePayload(raw, descBytes || cachedAvcc)
+                    : VideoMod.normalizeH264DeltaPayload(raw);
+                  if (!payload) return;
+                }
+                framed = window.SereinCore.frameVideoPayload(payload, { keyframe: isKey, profile: media.videoProfile });
                 void session.sealAndSendMedia({
                   mediaKind: 2,
-                  codecProfile: 1,
+                  codecProfile: media.videoProfile,
                   plaintext: framed,
                   trackAlias: media.videoTrackAlias,
                   sendPacket: pkt => transport.sendMediaPacket(pkt),
                 }).catch(() => { });
-              } catch { } finally { raw.fill(0); framed?.fill(0); }
+              } catch { } finally {
+                raw.fill(0);
+                if (payload && payload !== raw) payload.fill(0);
+                framed?.fill(0);
+              }
             },
             error: () => { media.cameraEnabled = false; paintCallDock(); },
           });
-          encoder.configure({ codec: 'vp8', width: 640, height: 360, bitrate: 450_000, framerate: 15 });
+          encoder.configure(isH264
+            ? { codec: 'avc1.42E01F', avc: { format: 'avc' }, width: 640, height: 360, bitrate: 450_000, framerate: 15, latencyMode: 'realtime' }
+            : { codec: 'vp8', width: 640, height: 360, bitrate: 450_000, framerate: 15 });
+          const keyInterval = isH264 ? 15 : 30;
           let frameCount = 0;
           const capture = await window.SereinVideoCapture.startCapture({
             width: 640, height: 360, frameRate: 15,
@@ -1919,7 +1979,7 @@
                   if (localLabel) localLabel.textContent = 'Your camera';
                 }
                 if (encoder.encodeQueueSize < 3) {
-                  encoder.encode(frame, { keyFrame: frameCount % 30 === 0 });
+                  encoder.encode(frame, { keyFrame: frameCount % keyInterval === 0 });
                   frameCount += 1;
                 }
               } catch { } finally { try { frame.close(); } catch { } }
@@ -1945,8 +2005,8 @@
       await media.requestRoomTrack('publish', state.device.id, 'audio', audioProfile, media.audioTrackAlias);
       for (const peer of peers) {
         await media.requestRoomTrack('subscribe', peer.deviceId, 'audio', audioProfile, null);
-        if (videoProfile === 1) {
-          await media.requestRoomTrack('subscribe', peer.deviceId, 'video', 1, null).catch(() => { });
+        if (videoProfile === 1 || videoProfile === 2) {
+          await media.requestRoomTrack('subscribe', peer.deviceId, 'video', videoProfile, null).catch(() => { });
         }
       }
       if (media.closed || callRoomMedia !== media) return;
@@ -2033,10 +2093,10 @@
       refreshWebCallControls();
       paintCallDock();
       renderCallVideoStage();
-      if (call.mediaMode === 2 && videoProfile === 1) {
+      if (call.mediaMode === 2 && (videoProfile === 1 || videoProfile === 2)) {
         void media.setCameraEnabled(true);
       } else if (call.mediaMode === 2 && videoProfile === 0) {
-        toast('Mixed Web and native group call: video is disabled because Web uses VP8 and native clients use H.264.');
+        toast('Group video is unavailable because participants do not share a common supported video codec; continuing with audio.');
       }
     } catch (error) {
       stopRoomMediaPlane();
@@ -2107,42 +2167,70 @@
             decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: ts, duration: 20000, data: opened.plaintext }));
           }
         }
-      } else if (opened.mediaKind === 2 && opened.codecProfile === 1 && typeof VideoDecoder === 'function') {
+      } else if (opened.mediaKind === 2 && (opened.codecProfile === 1 || opened.codecProfile === 2) && typeof VideoDecoder === 'function') {
         const inner = opened.plaintext;
         if (inner.length < 4) return;
-        const keyframe = inner[1] === 1;
-        const payloadVp8 = inner.subarray(3);
+        const isH264 = opened.codecProfile === 2;
+        const keyframe = (inner[2] & 1) === 1;
+        const wirePayload = inner.subarray(3);
+        let chunkData = wirePayload;
+        let h264Init = null;
+        if (isH264) {
+          const VideoMod = window.SereinVideoSession;
+          if (!VideoMod?.extractH264DecoderInput) return;
+          h264Init = VideoMod.extractH264DecoderInput(wirePayload, keyframe);
+          if (!h264Init) return;
+          chunkData = h264Init.pictureData;
+        }
         let decoder = media.videoDecoders.get(senderId);
-        if (!decoder) {
-          decoder = new VideoDecoder({
-            output: frame => {
-              if (media.closed) { try { frame.close(); } catch { } return; }
-              let canvas = media.videoCanvases.get(senderId);
-              if (!canvas) {
-                canvas = document.createElement('canvas');
-                canvas.className = 'call-video-group-canvas';
-                canvas.dataset.sender = senderId;
-                const mount = $('callVideoStageTiles') || $('callVideoStage');
-                mount?.appendChild(canvas);
-                media.videoCanvases.set(senderId, canvas);
-                const stage = $('callVideoStage');
-                if (stage) stage.hidden = false;
-              }
-              if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-                canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
-              }
-              try { canvas.getContext('2d')?.drawImage(frame, 0, 0, canvas.width, canvas.height); } catch { }
-              try { frame.close(); } catch { }
-              callMediaEvidence?.noteDecodedFrame(MEDIA_KIND_VIDEO);
-            },
-            error: () => { },
-          });
+        const ensureGroupVideoCanvas = frame => {
+          if (media.closed) { try { frame.close(); } catch { } return; }
+          let canvas = media.videoCanvases.get(senderId);
+          if (!canvas) {
+            canvas = document.createElement('canvas');
+            canvas.className = 'call-video-group-canvas';
+            canvas.dataset.sender = senderId;
+            const mount = $('callVideoStageTiles') || $('callVideoStage');
+            mount?.appendChild(canvas);
+            media.videoCanvases.set(senderId, canvas);
+            const stage = $('callVideoStage');
+            if (stage) stage.hidden = false;
+          }
+          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+            canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
+          }
+          try { canvas.getContext('2d')?.drawImage(frame, 0, 0, canvas.width, canvas.height); } catch { }
+          try { frame.close(); } catch { }
+          callMediaEvidence?.noteDecodedFrame(MEDIA_KIND_VIDEO);
+        };
+        if (isH264) {
+          const decoderKey = `avcc:${senderId}`;
+          const prevAvcc = media.videoAvcc?.get?.(decoderKey) || null;
+          const sameAvcc = !!(h264Init.avcC && prevAvcc && prevAvcc.length === h264Init.avcC.length
+            && prevAvcc.every((byte, idx) => byte === h264Init.avcC[idx]));
+          if (!decoder) {
+            if (!keyframe || !h264Init.avcC) return;
+            decoder = new VideoDecoder({ output: ensureGroupVideoCanvas, error: () => { media.videoAvcc?.delete?.(decoderKey); } });
+            decoder.configure({ codec: h264Init.codec || 'avc1.42E01F', description: h264Init.avcC, optimizeForLatency: true });
+            media.videoDecoders.set(senderId, decoder);
+            if (!media.videoAvcc) media.videoAvcc = new Map();
+            media.videoAvcc.set(decoderKey, h264Init.avcC.slice());
+          } else if (keyframe && h264Init.avcC && !sameAvcc) {
+            try { decoder.configure({ codec: h264Init.codec || 'avc1.42E01F', description: h264Init.avcC, optimizeForLatency: true }); } catch { return; }
+            media.videoAvcc.set(decoderKey, h264Init.avcC.slice());
+          }
+        } else if (!decoder) {
+          decoder = new VideoDecoder({ output: ensureGroupVideoCanvas, error: () => { } });
           decoder.configure({ codec: 'vp8' });
           media.videoDecoders.set(senderId, decoder);
         }
         const ts = media.rxTimestamp.get(`v:${senderId}`) || 0;
         media.rxTimestamp.set(`v:${senderId}`, ts + 66000);
-        decoder.decode(new EncodedVideoChunk({ type: keyframe ? 'key' : 'delta', timestamp: ts, data: payloadVp8 }));
+        try {
+          decoder.decode(new EncodedVideoChunk({ type: keyframe ? 'key' : 'delta', timestamp: ts, data: chunkData }));
+        } finally {
+          if (isH264 && chunkData && chunkData !== wirePayload) chunkData.fill(0);
+        }
       }
     } finally {
       opened.plaintext.fill(0);
@@ -2179,7 +2267,37 @@
   async function resolvePinnedCallDevice(userId, deviceId) {
     let contact = state.contacts.find(item => item.id === userId && !item.deleted && !item.blocked && !item.historyOnly);
     if (!contact) { await refreshContacts(); contact = state.contacts.find(item => item.id === userId && !item.deleted && !item.blocked && !item.historyOnly); }
-    if (!contact || !contact.devices.some(device => device.id === deviceId)) throw new Error('Call peer device is no longer in the active contact directory.');
+    if (!contact) {
+      // Cross-contact group call co-participant: only allowed while this call is active
+      // and the backend confirms both roster membership and zero mutual block.
+      const callId = activeCallState?.callId;
+      const inActiveRoster = !!callId && (activeCallState?.isGroupInvitee
+        || callRosterInCallIds().includes(String(userId))
+        || Boolean(callRoomSession?.staging || callRoomSession?.committed));
+      if (!inActiveRoster) throw new Error('Call peer device is no longer in the active contact directory.');
+      const cacheKey = `${callId}:${String(deviceId).toLowerCase()}`;
+      const existingPin = await getLocalMeta(`trusted-peer:${userId}:${deviceId}`);
+      let cached = ephemeralRoomMemberPins.get(cacheKey);
+      if (!cached) {
+        const body = await api(`/api/v1/call-member-keys/${encodeURIComponent(callId)}/${encodeURIComponent(userId)}`);
+        const row = (Array.isArray(body?.devices) ? body.devices : [])
+          .find(item => String(item?.device_id || '').toLowerCase() === String(deviceId).toLowerCase());
+        const jwk = row?.signing_public_key;
+        if (!jwk || jwk.kty !== 'EC' || jwk.crv !== 'P-256' || !jwk.x || !jwk.y)
+          throw new Error('Active call member signing key is unavailable.');
+        if (existingPin?.signingPublicKey && !sameSigningJwk(existingPin.signingPublicKey, jwk))
+          throw new Error('Call peer signing identity does not match the locally pinned key.');
+        const signingPublicSec1 = window.SereinDeviceCrypto.signingPublicKeySec1(jwk);
+        const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', signingPublicSec1));
+        const platform = peerCallPlatforms.get(String(deviceId)) || row.platform;
+        cached = { userId, deviceId, platform, signingPublicSec1, signingFingerprint: digest, signingPublicJwk: jwk, trust: 'ephemeral_room' };
+        ephemeralRoomMemberPins.set(cacheKey, cached);
+      } else if (existingPin?.signingPublicKey && !sameSigningJwk(existingPin.signingPublicKey, cached.signingPublicJwk)) {
+        throw new Error('Call peer signing identity does not match the locally pinned key.');
+      }
+      return cached;
+    }
+    if (!contact.devices.some(device => device.id === deviceId)) throw new Error('Call peer device is no longer in the active contact directory.');
     const derived = await deriveCandidateConversationKeys(contact);
     const peer = derived.devices.find(item => item.deviceId === deviceId);
     const pin = await getLocalMeta(`trusted-peer:${userId}:${deviceId}`);
@@ -2213,6 +2331,7 @@
     }
     if ((message?.kind === 'key_share' || message?.kind === 'key_confirmation')
       && (callRoomSession?.staging || activeCallState?.isGroupInvitee)) {
+      if (!activeCallState || message.callId !== activeCallState.callId) return;
       await callRoomSession?.acceptPairControl(message);
       return;
     }
@@ -2276,6 +2395,10 @@
     if (result.mediaReady && callHandshakeCoordinator === handshake && activeCallState === call && !call.ending) {
       call.audioProfile = handshake.audioProfile;
       call.videoProfile = handshake.videoProfile;
+      const verifiedPeerId = callPeerDeviceId(call);
+      if (verifiedPeerId && Number.isInteger(handshake.peerVideoCapabilities)) {
+        peerCallVideoCaps.set(String(verifiedPeerId).toLowerCase(), handshake.peerVideoCapabilities);
+      }
       const epoch = activeCallState?.membershipEpoch || 1;
       const winner = activeCallState?.isCaller ? activeCallState?.recipientDeviceId : state.device?.id;
       if (winner && !callLifecycleGate(lifecycle => {
@@ -2322,18 +2445,26 @@
       if (nonce.length !== 32) throw new Error('Hub call nonce has an invalid length.');
       const localPlatform = platformCodeFor(localDevicePlatform()), peerPlatform = platformCodeFor(peer.platform);
       if (activeCallState !== call || call.ending || callHandshakeCoordinator) return;
-      // This offer/answer intent advertises VP8 only. The coordinator verifies the actual signed
-      // mask before signing the packed profile; H.264 remains disabled until a codec exists.
-      const vp8 = call.mediaMode === 2 && localPlatform === 1 && peerPlatform === 1 ? 1 : 0;
+      // Probe both VP8 (bit 1) and H.264 Constrained Baseline AVCC (bit 2) via WebCodecs;
+      // the coordinator verifies the peer's signed mask before sealing the negotiated profile.
+      let localVideoCaps = 0;
+      if (call.mediaMode === 2) {
+        if (typeof window.SereinVideoSession?.probeCapabilities === 'function') {
+          const probed = await window.SereinVideoSession.probeCapabilities();
+          localVideoCaps = Number.isInteger(probed?.capabilities) ? probed.capabilities : 0;
+        } else if (localPlatform === 1 && peerPlatform === 1) {
+          localVideoCaps = (await window.SereinVideoSession?.probe?.())?.supported ? 1 : 0;
+        }
+      }
       const profiles = await window.SereinCore.callMediaProfiles({
         localPlatform, peerPlatform,
-        localVideoCapabilities: vp8, peerVideoCapabilities: vp8
+        localVideoCapabilities: localVideoCaps, peerVideoCapabilities: localVideoCaps
       });
       if (activeCallState !== call || call.ending || callHandshakeCoordinator) return;
       const coordinator = window.SereinCallHandshakeCoordinator.create({
         core: window.SereinCore, deviceCrypto: window.SereinDeviceCrypto, callId: call.callId,
         membershipEpoch: event.membership_epoch, relayNonce: nonce, mediaMode: call.mediaMode,
-        mediaProfile: profiles.packed, localVideoCapabilities: vp8, localPlatform, peerPlatform,
+        mediaProfile: profiles.packed, localVideoCapabilities: localVideoCaps, localPlatform, peerPlatform,
         initiator: !!call.isCaller, localDeviceId: state.device.id, peerDeviceId,
         localSigningKeyPair: { privateKey: state.deviceKeyPair.signingPrivateKey, publicJwk: state.deviceKeyPair.signingPublicJwk },
         peerSigningPublicJwk: peer.signingPublicJwk,
@@ -3086,7 +3217,7 @@
           ? `Group call with ${event.participants.length - 1} other members (${event.media_mode === 'video' ? 'video requested' : 'audio'})`
           : `Group call with ${event.participants.length - 1} other members · rebuilt room WASM required`)
         : event.media_mode === 'video'
-          ? 'Video call request · answer with audio or video (VP8)'
+          ? 'Video call request · answer with audio or video'
           : 'Audio call request';
       $('incomingCallStatus').textContent = groupInvite && !roomCapable
         ? 'Group calls need the rebuilt shared WASM core with room exports. Declining affects only your invitation and never ends an established call.'
@@ -3122,6 +3253,12 @@
       return;
     }
     if (event.kind === 'call_refused') {
+      // A refused AddMember (target busy in another call) must never tear down an established call.
+      if (callEventKeepsEstablishedRoom(event, activeCallState)) {
+        callRoomSession?.abortStage();
+        setActiveCallStatus('INVITEE BUSY · CALL CONTINUES', 'That account is already in another call on one of its devices. The existing call continues.');
+        return;
+      }
       // The hub refused to place the call because one of the two accounts is already
       // inside another call. Anything the caller's UI showed as "calling" is a lie.
       const busyAccount = event.sender_user_id || null;
@@ -3293,17 +3430,24 @@
    * only when fewer than two joined devices (including this device) remain.
    */
   function callEventKeepsEstablishedRoom(event, call) {
-    if (!call || !event || !['declined', 'expired', 'setup_failed', 'participant_left'].includes(event.kind))
+    if (!call || !event || event.call_id !== call.callId
+      || !['declined', 'expired', 'setup_failed', 'participant_left', 'call_refused'].includes(event.kind))
       return false;
-    if (!(callLifecycle?.phase === 'connected' || callLifecycle?.phase === 'reconnecting')) return false;
+    const committedRoom = !!(callRoomSession?.committed);
+    if (!committedRoom && !(callLifecycle?.phase === 'connected' || callLifecycle?.phase === 'reconnecting')) return false;
     const joined = Array.isArray(event.participants) ? event.participants.filter(participant => participant?.joined === true) : [];
     return joined.length >= 2 && joined.some(participant =>
       participant.user_id === state.user?.id && participant.device_id === state.device?.id);
   }
   async function probeWebCallVideo() {
-    return !!window.SereinVideoCall?.startVideoCall && typeof window.EncodedVideoChunk === 'function'
-      && !!window.SereinVideoCapture?.probe?.().supported && !!window.SereinVideoRender?.probe?.().supported
-      && !!(await window.SereinVideoSession?.probe?.())?.supported;
+    if (!window.SereinVideoCall?.startVideoCall || typeof window.EncodedVideoChunk !== 'function'
+      || !window.SereinVideoCapture?.probe?.().supported || !window.SereinVideoRender?.probe?.().supported)
+      return false;
+    if (typeof window.SereinVideoSession?.probeCapabilities === 'function') {
+      const caps = await window.SereinVideoSession.probeCapabilities();
+      return !!(caps && caps.capabilities > 0);
+    }
+    return !!(await window.SereinVideoSession?.probe?.())?.supported;
   }
   async function requestCallMicrophone(dialog) {
     pendingMicrophonePrompt?.abort();
@@ -3333,7 +3477,7 @@
     button.disabled = true;
     status.textContent = 'Opening an authenticated WebTransport session…';
     try {
-      if (mode === 2 && !await probeWebCallVideo()) throw new Error('This browser does not support the required VP8 camera and rendering path. No call was started.');
+      if (mode === 2 && !await probeWebCallVideo()) throw new Error('This browser does not support a compatible WebCodecs camera and rendering path. No call was started.');
       await ensureCallSession();
       if (activeCallState || callPreviewState !== view || callReadinessMode !== mode || !$('callReadinessDialog').open) { button.disabled = false; return; }
       if (!window.SereinCallPermissions?.requestCapture) throw new Error('The browser permission module is unavailable.');
@@ -3386,7 +3530,7 @@
     if (call.ending || call.mediaMode !== 2 || !call.endpointSetupVerified || callLifecycle?.phase !== 'connected'
       || !handshake?.mediaReady || !transport?.requestTrack || !control)
       return { started: false, reason: 'Confirmed video keys, hub admission and connected audio are required.' };
-    if (call.videoProfile !== 1) return { started: false, reason: 'The negotiated profile has no browser codec path.' };
+    if (call.videoProfile !== 1 && call.videoProfile !== 2) return { started: false, reason: 'The negotiated profile has no browser codec path.' };
     if (callVideoStarting || callVideoMediaChannel) return { started: true };
     const Video = window.SereinVideoCall;
     if (!Video || typeof Video.startVideoCall !== 'function')

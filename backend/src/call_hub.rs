@@ -1610,14 +1610,53 @@ impl CallHub {
             .collect()
     }
 
+    /// Active volatile call IDs for continuous server-side authorization rechecks.
+    pub fn active_call_ids(&self) -> Vec<Uuid> {
+        let Ok(mut state) = self.state.lock() else {
+            return Vec::new();
+        };
+        expire(&mut state, Instant::now());
+        state.calls.keys().copied().collect()
+    }
+
+    /// True only while `(user_id, device_id)` is currently authorized on `call_id`
+    /// (caller device or an invited/accepted/joined member's allowed device).
+    pub fn is_active_call_device(&self, call_id: Uuid, user_id: Uuid, device_id: Uuid) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        expire(&mut state, Instant::now());
+        state
+            .calls
+            .get(&call_id)
+            .and_then(|call| call.members.get(&user_id))
+            .is_some_and(|member| {
+                member.joined_device == Some(device_id)
+                    || member.accepted_device == Some(device_id)
+                    || member.allowed_devices.contains(&device_id)
+            })
+    }
+
+    /// Allowed device IDs for `target_user_id` inside active `call_id`, if present.
+    pub fn call_member_allowed_devices(
+        &self,
+        call_id: Uuid,
+        target_user_id: Uuid,
+    ) -> Option<Vec<Uuid>> {
+        let mut state = self.state.lock().ok()?;
+        expire(&mut state, Instant::now());
+        let member = state.calls.get(&call_id)?.members.get(&target_user_id)?;
+        Some(member.allowed_devices.iter().copied().collect())
+    }
+
     /// Deliberate room teardown after a security violation that cannot be
     /// contained — for example a joined device replaying another device's
-    /// identity, or a member device that no longer matches its signed session.
+    /// identity, a member device that no longer matches its signed session,
+    /// or a contact pair that was removed/blocked during a live call.
     /// The room is removed, every member is told it ended for security reasons,
     /// and the returned device IDs are the ones the transport layer must close.
     /// Nothing is written anywhere: the next call starts in a fresh room with
     /// freshly generated endpoint keys.
-    #[cfg(test)]
     pub fn end_for_security_violation(&self, call_id: Uuid) -> Result<Vec<Uuid>, HubError> {
         let now = Instant::now();
         let mut state = self.state.lock().map_err(|_| HubError::Capacity)?;
@@ -4252,7 +4291,7 @@ impl CallHub {
 pub fn parse_media_frame_header(header: &[u8]) -> Option<MediaFrameRoute> {
     if header.len() < CALL_MEDIA_HEADER_BYTES
         || &header[..4] != b"SCMF"
-        || header[4] != 1
+        || !matches!(header[4], 1 | 2)
         || !matches!(header[5], 1 | 2)
         || header[6] > 1
         || header[7..9] == [0, 0]
@@ -5047,6 +5086,50 @@ mod tests {
         malformed[4] = 0xff;
         assert_eq!(parse_media_frame_route(&malformed), None);
         assert_eq!(parse_media_frame_route(&[0; CALL_MEDIA_HEADER_BYTES]), None);
+
+        // Suite 2 (SCMF v2: AES-256-GCM + ChaCha20-Poly1305) frames must parse and route cleanly,
+        // while unknown SCMF versions (e.g. 3) are rejected.
+        let v2_ctx = CallMediaContext {
+            call_id: *call.as_bytes(),
+            sender_device_id: *caller_device.as_bytes(),
+            recipient_device_id: *peer_device.as_bytes(),
+            direction: 0,
+            media_kind: MediaKind::Audio,
+            codec_profile: 1,
+        };
+        let mut v2_sender = CallMediaSession::new_for_suite(
+            serein_core::call_suite::CALL_SUITE_V2_AES256GCM_CHACHA20POLY1305,
+            &[1; 32],
+            &[2; 32],
+            v2_ctx,
+        )
+        .unwrap();
+        let v2_frame = v2_sender.encrypt(b"suite2 encrypted audio frame").unwrap();
+        assert_eq!(v2_frame[4], 2);
+        assert_eq!(
+            parse_media_frame_route(&v2_frame),
+            Some(MediaFrameRoute {
+                call_id: call,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Audio,
+                sequence: 0,
+            })
+        );
+        assert!(hub
+            .relay_media_frame(RoutedMediaFrame {
+                call_id: call,
+                membership_epoch: 2,
+                sender_device_id: caller_device,
+                recipient_device_id: peer_device,
+                media_mode: MediaMode::Audio,
+                sequence: 0,
+                ciphertext: v2_frame,
+            })
+            .unwrap());
+        let mut v3_frame = test_media_frame(call, caller_device, peer_device, MediaMode::Audio, 0);
+        v3_frame[4] = 3;
+        assert_eq!(parse_media_frame_route(&v3_frame), None);
     }
 
     #[test]
@@ -9037,5 +9120,32 @@ mod tests {
         let state = hub.state.lock().unwrap();
         assert_eq!(state.replayed_control_count, 0);
         assert!(state.calls.get(&call).unwrap().room_stage.is_none());
+    }
+
+    #[test]
+    fn active_call_member_helpers_and_security_teardown_are_scoped() {
+        let hub = CallHub::default();
+        let alice = id(1);
+        let alice_dev = id(11);
+        let bob = id(2);
+        let bob_dev = id(22);
+        let outsider = id(9);
+        let outsider_dev = id(99);
+        let call = hub
+            .create(alice, alice_dev, vec![(bob, vec![bob_dev])], MediaMode::Audio)
+            .unwrap();
+        assert_eq!(hub.active_call_ids(), vec![call]);
+        assert!(hub.is_active_call_device(call, alice, alice_dev));
+        assert!(hub.is_active_call_device(call, bob, bob_dev));
+        assert!(!hub.is_active_call_device(call, outsider, outsider_dev));
+        assert_eq!(hub.call_member_allowed_devices(call, bob), Some(vec![bob_dev]));
+        assert_eq!(hub.call_member_allowed_devices(call, outsider), None);
+
+        let closed = hub.end_for_security_violation(call).unwrap();
+        assert!(closed.contains(&alice_dev));
+        assert!(closed.contains(&bob_dev));
+        assert!(hub.active_call_ids().is_empty());
+        assert!(!hub.is_active_call_device(call, alice, alice_dev));
+        assert_eq!(hub.call_member_allowed_devices(call, bob), None);
     }
 }

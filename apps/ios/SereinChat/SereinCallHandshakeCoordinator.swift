@@ -23,6 +23,7 @@ final class SereinCallHandshakeCoordinator {
     private let localPlatform: UInt8
     private let peerPlatform: UInt8
     private let localVideoCapabilities: UInt8
+    private(set) var peerVideoCapabilities: UInt8 = 0
     private let relayNonce: Data
     private let localSigningKey: P256.Signing.PrivateKey
     private let localSigningPublic: Data
@@ -104,6 +105,7 @@ final class SereinCallHandshakeCoordinator {
             guard peerLayer1 == nil, control.payload.count == 64 || control.payload.count == 65 else { throw RatchetError.operationFailed }
             peerLayer1 = control.payload.subdata(in: 0..<32); peerLayer2 = control.payload.subdata(in: 32..<64)
             let peerCapabilities = control.payload.count == 65 ? control.payload[64] : 0
+            peerVideoCapabilities = peerCapabilities
             let negotiated = SereinCoreBridge.callMediaProfiles(localPlatform: localPlatform, peerPlatform: peerPlatform,
                 localVideoCapabilities: localVideoCapabilities, peerVideoCapabilities: peerCapabilities)
             // A video offer has no video session when the signed masks have no

@@ -247,6 +247,10 @@ final class SereinApi {
     CompletableFuture<JSONObject> deviceKeyDirectory(String contactId) {
         return future("GET", "/api/v1/contacts/" + contactId + "/device-keys", null).thenApply(value -> (JSONObject) value);
     }
+    /** Volatile active-call-scoped public signing-key lookup for cross-contact group peers. */
+    CompletableFuture<JSONObject> callMemberKeys(String callId, String userId) {
+        return future("GET", "/api/v1/call-member-keys/" + callId + "/" + userId, null).thenApply(value -> (JSONObject) value);
+    }
     CompletableFuture<JSONObject> enrollDeviceKey(JSONObject publicKey, JSONObject layer2PublicKey, JSONObject signingPublicKey, String rotationProof, long rotationTimestamp, long keyEpoch, int ratchetVersion) {
         if (ratchetVersion != 2 && ratchetVersion != 3) throw new IllegalArgumentException("Unsupported ratchet capability.");
         JSONObject body = json("algorithm", "ECDH-P256");
