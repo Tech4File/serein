@@ -837,7 +837,11 @@ mod tests {
         // Malformed inputs fail closed instead of emitting a bogus Retry.
         assert!(encode_v1_retry_packet(&odcid, &client_scid, &server_cid, &[]).is_err());
         assert!(encode_v1_retry_packet(&[], &client_scid, &server_cid, &token).is_err());
-        assert!(encode_v1_retry_packet(&odcid, &[], &server_cid, &token).is_err());
+        // RFC 9000 permits an empty client Source Connection ID (used by Chrome/QUICHE),
+        // echoed back as an empty Retry Destination Connection ID.
+        let empty_scid_retry = encode_v1_retry_packet(&odcid, &[], &server_cid, &token).unwrap();
+        assert!(verify_v1_retry_integrity(&odcid, &empty_scid_retry).is_ok());
+        assert!(encode_v1_retry_packet(&odcid, &[0u8; 21], &server_cid, &token).is_err());
         assert!(encode_v1_retry_packet(&odcid, &client_scid, &[0u8; 21], &token).is_err());
         assert!(encode_v1_retry_packet(
             &odcid,
