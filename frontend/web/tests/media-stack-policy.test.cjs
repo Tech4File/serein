@@ -7,14 +7,14 @@ const read = relative => fs.readFileSync(path.join(root, relative), 'utf8');
 
 test('browser call direction is WebTransport without the native bridge, and remains unavailable', () => {
   const readme = read('README.md');
-  const plan = read('docs/WEB_CALL_TRANSPORT_PLAN.md');
+  const codespaces = read('CODESPACES.md');
   const html = read('frontend/web/index.html');
   const webTransport = read('frontend/web/web-call-transport.js');
   const backend = read('backend/src/quic_client.rs') + read('backend/src/quic_server.rs') + read('backend/src/quic_moq.rs');
   assert.match(readme, /WebTransport over QUIC\/HTTP\/3/);
   assert.match(readme, /Suite 2 adds the third-party `chacha20poly1305` crate/);
   assert.match(readme, /WebRTC and alternate call relays are prohibited and absent/);
-  assert.match(plan, /not working yet/);
+  assert.match(codespaces, /browser interoperability and live calls are unverified/);
   assert.match(html, /web-call-transport\.js/);
   assert.doesNotMatch(html, /native-call-transport\.js/);
   assert.match(webTransport, /ready: false/);
