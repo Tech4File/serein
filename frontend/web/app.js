@@ -1072,7 +1072,10 @@
     const end = $('callPreviewEnd');
     if (end) end.setAttribute('aria-label', activeCallState ? 'End call' : 'Close call');
     const close = $('callReadinessClose');
-    if (close) close.setAttribute('aria-label', activeCallState ? 'Minimize call' : 'Close call');
+    if (close) {
+      close.hidden = !!activeCallState;
+      close.setAttribute('aria-label', activeCallState ? 'Minimize call' : 'Close call');
+    }
     const answer = $('callStartControl');
     if (answer && !activeCallState) answer.textContent = 'Start call';
   }
@@ -1087,6 +1090,8 @@
     $('callActiveDock').hidden = !live;
     $('callPreviewMode').hidden = true;
     $('callPreviewMinimize').hidden = !live;
+    const closeBtn = $('callReadinessClose');
+    if (closeBtn) closeBtn.hidden = live;
     const roomReady = !!(window.SereinCore?.roomCallAvailable && window.SereinCallRoomSession?.create);
     const canAdd = !!(live && callStagePhase() === 'connected' && !activeCallState.ending && roomReady);
     $('callHeaderAddPerson').disabled = !canAdd;
@@ -1229,6 +1234,59 @@
     if (!incomingRingtone) return;
     try { incomingRingtone.stop(reason); } catch { }
   }
+  // Gentle classic dual-tone outgoing ringback (440 + 480 Hz, 1.2s on / 2.8s off,
+  // soft gain, 120s max cap). Only plays while waiting for the peer to answer.
+  let outgoingRingbackCtx = null;
+  let outgoingRingbackTimer = null;
+  let outgoingRingbackStopTimer = null;
+  function stopOutgoingRingback() {
+    if (outgoingRingbackTimer) { clearInterval(outgoingRingbackTimer); outgoingRingbackTimer = null; }
+    if (outgoingRingbackStopTimer) { clearTimeout(outgoingRingbackStopTimer); outgoingRingbackStopTimer = null; }
+    if (outgoingRingbackCtx) {
+      try { outgoingRingbackCtx.close().catch(() => { }); } catch { }
+      outgoingRingbackCtx = null;
+    }
+  }
+  function scheduleOutgoingRingbackBurst(ctx) {
+    if (!ctx || ctx.state !== 'running') return;
+    const start = ctx.currentTime + 0.04;
+    for (const freq of [440, 480]) {
+      try {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, start);
+        gain.gain.setValueAtTime(0, start);
+        gain.gain.linearRampToValueAtTime(0.032, start + 0.04);
+        gain.gain.setValueAtTime(0.032, start + 1.15);
+        gain.gain.linearRampToValueAtTime(0, start + 1.22);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 1.25);
+      } catch { /* ringback must never break the call flow */ }
+    }
+  }
+  function startOutgoingRingback() {
+    if (outgoingRingbackTimer) return;
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (typeof Ctor !== 'function') return;
+    try {
+      const ctx = new Ctor();
+      outgoingRingbackCtx = ctx;
+      const begin = () => {
+        if (outgoingRingbackCtx !== ctx || ctx.state !== 'running') return;
+        scheduleOutgoingRingbackBurst(ctx);
+        outgoingRingbackTimer = setInterval(() => scheduleOutgoingRingbackBurst(ctx), 4000);
+        outgoingRingbackStopTimer = setTimeout(() => stopOutgoingRingback(), 120_000);
+      };
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        ctx.resume().then(begin).catch(() => { });
+      } else {
+        begin();
+      }
+    } catch { stopOutgoingRingback(); }
+  }
   function localDevicePlatform() {
     const current = state.devices.find(device => device && device.current);
     return (current?.platform || state.device?.platform || 'web').toLowerCase();
@@ -1313,17 +1371,22 @@
   }
   function renderCallPreviewMinibar() {
     const bar = $('callPreviewMinimized');
+    if (!bar) return;
     const active = !!callPreviewState?.minimized && !!activeCallState && activeCallState.callId === callPreviewState.callId && activeCallState.requestSent !== false;
     bar.hidden = !active;
     if (!active) return;
     bar.setAttribute('aria-label', 'Minimized active call');
     const elapsed = callLifecycle?.connectedElapsedMs;
-    $('callPreviewMiniBadge').textContent = callStagePhase() === 'connected' ? 'Tap to return to call' : 'Call in progress';
-    $('callPreviewMiniTitle').textContent = `${callPreviewState.mediaKind === 2 ? 'Video call' : 'Audio call'} · ${callPreviewState.name}`;
-    $('callPreviewMiniDetail').textContent = `${activeCallState.status}${callStagePhase() === 'connected' && typeof elapsed === 'number' ? ` · ${formatCallDuration(elapsed)}` : ''}`;
-    $('callPreviewResume').textContent = 'Return to call';
-    $('callPreviewDismiss').textContent = 'End';
-    $('callPreviewDismiss').setAttribute('aria-label', 'End active call');
+    const miniBadge = $('callPreviewMiniBadge');
+    const miniTitle = $('callPreviewMiniTitle');
+    const miniDetail = $('callPreviewMiniDetail');
+    const miniResume = $('callPreviewResume');
+    const miniDismiss = $('callPreviewDismiss');
+    if (miniBadge) miniBadge.textContent = callStagePhase() === 'connected' ? 'Tap to return to call' : 'Call in progress';
+    if (miniTitle) miniTitle.textContent = `${callPreviewState.mediaKind === 2 ? 'Video call' : 'Audio call'} · ${callPreviewState.name}`;
+    if (miniDetail) miniDetail.textContent = `${activeCallState.status}${callStagePhase() === 'connected' && typeof elapsed === 'number' ? ` · ${formatCallDuration(elapsed)}` : ''}`;
+    if (miniResume) miniResume.textContent = 'Return to call';
+    if (miniDismiss) { miniDismiss.textContent = 'End'; miniDismiss.setAttribute('aria-label', 'End active call'); }
   }
   function setCallPreviewMode(mediaKind) {
     callReadinessMode = mediaKind;
@@ -2882,6 +2945,7 @@
   async function finishActiveCall(label, detail, reason = 'remote_end') {
     const call = activeCallState; if (!call || call.ending) return;
     call.ending = true;
+    stopOutgoingRingback();
     stopCallVideoPlane();
     stopRoomMediaPlane();
     stopCallDuration();
@@ -2906,6 +2970,7 @@
   async function failEndpointCallSetup(error) {
     const call = activeCallState; if (!call || call.ending) return;
     call.ending = true;
+    stopOutgoingRingback();
     stopCallVideoPlane();
     stopRoomMediaPlane();
     stopCallDuration();
@@ -3330,9 +3395,13 @@
     }
     if (!activeCallState || event.call_id !== activeCallState.callId) return;
     if (event.kind === 'calling') {
-      if (activeCallState.isCaller) callLifecycleGate(lifecycle => lifecycle.inviteDelivered(callPeerDeviceId(activeCallState)));
+      if (activeCallState.isCaller) {
+        callLifecycleGate(lifecycle => lifecycle.inviteDelivered(callPeerDeviceId(activeCallState)));
+        startOutgoingRingback();
+      }
       setActiveCallStatus('RINGING · INVITE DELIVERED', `The hub authorized this call and delivered the signed request to ${activeCallState.name}'s pinned device. Waiting for an answer; no audio is connected.`);
     } else if (event.kind === 'participant_connecting') {
+      stopOutgoingRingback();
       callDeadlines?.arm(event.call_id, 'setup');
       activeCallState.participants = event.participants;
       if (event.media_mode === 'audio' && activeCallState.mediaMode === 2) {
@@ -3511,6 +3580,7 @@
       if (!activeCallState || activeCallState.callId !== callId) return;
       activeCallState.requestSent = true;
       callDeadlines?.arm(callId, 'ringing');
+      startOutgoingRingback();
       $('callAudioStart').disabled = true; $('callAudioStart').textContent = 'Waiting for endpoint setup';
       $('callPreviewStatus').textContent = 'CALLING · WAITING FOR HUB';
       $('callPreviewModeNote').textContent = 'Signed call request sent through QUIC/MOQT. No camera, microphone, endpoint setup, or media is active.'; $('callPreviewAudio').disabled = true; $('callPreviewVideo').disabled = true;
@@ -3823,6 +3893,7 @@
     void stopCallPip();
     callPreviewState = null;
     destroyCallVideoStage();
+    stopOutgoingRingback();
     callStageGridPlan = null; callStagePageIndex = 0; callStageFollowSpeaker = true; callStagePinnedIds = [];
     if (callStageTracker && typeof callStageTracker.reset === 'function') callStageTracker.reset(callStageNow());
     callStageTracker = null; callRosterState = null;
@@ -3891,6 +3962,7 @@
     setCallPreviewMode(activeCallState?.mediaMode || mediaKind);
     setCallMorePanel(false);
     $('callPreviewEnd').setAttribute('aria-label', activeCallState ? 'End call' : 'Close call');
+    $('callReadinessClose').hidden = !!activeCallState;
     $('callReadinessClose').setAttribute('aria-label', activeCallState ? 'Minimize call' : 'Close call');
     paintCallStagePhase();
     paintCallDock();
