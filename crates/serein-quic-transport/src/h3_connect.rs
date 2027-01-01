@@ -25,6 +25,7 @@ pub struct ConnectRequest {
     stream_id: u64,
     reassembler: StreamReassembler,
     bytes: Vec<u8>,
+    trailing: Vec<u8>,
     decoded: bool,
     failed: bool,
     authority: String,
@@ -56,12 +57,19 @@ impl ConnectRequest {
             stream_id,
             reassembler: StreamReassembler::new(),
             bytes: Vec::new(),
+            trailing: Vec::new(),
             decoded: false,
             failed: false,
             authority: authority.to_owned(),
             path: path.to_owned(),
             origin: origin.to_owned(),
         })
+    }
+    /// Any ordered bytes received immediately after the HEADERS frame (e.g.
+    /// Chrome GREASE frames or WebTransport DATA capsules coalesced into the
+    /// same QUIC packet). Call once after `receive` returns `Some(_)`.
+    pub fn take_trailing(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.trailing)
     }
     /// Returns decoded fields only after a complete HEADERS block passes the
     /// strict exact-origin/authority/path shape check. Finite input may arrive in
@@ -143,14 +151,14 @@ impl ConnectRequest {
                 Ok(None)
             };
         }
-        // CONNECT stays open for session capsules. This implementation does not
-        // process capsules yet; never silently discard them or accept FIN as live.
-        if self.bytes.len() != total {
-            return Err(ConnectError::UnexpectedFrame);
-        }
         if self.reassembler.is_finished() {
             return Err(ConnectError::Ended);
         }
+        let trailing = if self.bytes.len() > total {
+            self.bytes.split_off(total)
+        } else {
+            Vec::new()
+        };
         let fields = qpack::decode(&self.bytes[a + b..total]).map_err(ConnectError::Compression)?;
         let refs = fields
             .iter()
@@ -160,6 +168,7 @@ impl ConnectRequest {
             .map_err(ConnectError::Fields)?;
         self.decoded = true;
         self.bytes.clear();
+        self.trailing = trailing;
         Ok(Some(fields))
     }
 }
@@ -232,5 +241,16 @@ mod tests {
             decoder().receive(0, 0, false, &[0, 0]),
             Err(ConnectError::UnexpectedFrame)
         ));
+    }
+    #[test]
+    fn preserves_trailing_frame_bytes_coalesced_after_headers() {
+        let mut bytes = headers("https://chat.example");
+        let trailing_frame = [0x00u8, 0x02, 0xaa, 0xbb];
+        bytes.extend_from_slice(&trailing_frame);
+        let mut request = decoder();
+        let fields = request.receive(0, 0, false, &bytes).unwrap().unwrap();
+        assert_eq!(fields[0].value, "CONNECT");
+        assert_eq!(request.take_trailing(), trailing_frame);
+        assert!(request.take_trailing().is_empty());
     }
 }

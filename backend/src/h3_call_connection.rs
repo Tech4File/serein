@@ -417,7 +417,25 @@ impl H3CallConnection {
         ])
         .map_err(|_| H3CallError::InvalidFrame)?;
         let setup_frame = bridge.setup(&setup).map_err(H3CallError::Bridge)?;
+        let trailing = self
+            .request
+            .as_mut()
+            .map(ConnectRequest::take_trailing)
+            .unwrap_or_default();
         self.bridge = Some(bridge);
+        if !trailing.is_empty() {
+            tracing::info!(len = trailing.len(), first_bytes = ?trailing.iter().take(16).copied().collect::<Vec<_>>(), "WebTransport CONNECT trailing frame bytes received");
+            if self.receive_session_data(&trailing)? {
+                self.failed = true;
+                return Ok(self
+                    .bridge
+                    .as_mut()
+                    .and_then(WebTransportCallBridge::close)
+                    .map(H3CallOutput::Event)
+                    .into_iter()
+                    .collect());
+            }
+        }
         Ok(vec![
             H3CallOutput::Send(Frame::Stream {
                 stream_id: id,
