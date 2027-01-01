@@ -3879,7 +3879,12 @@
       $('callPreviewStatus').textContent = 'CALL NOT STARTED';
       $('callControlStatus').textContent = mediaKind === 2
         ? 'Video calling needs WebCodecs and camera capture in this browser; the camera is requested only after answer and endpoint verification.'
-        : (window.SereinWebCallTransport?.availability?.().reason || 'Browser calling is unavailable.');
+        : (() => {
+            const avail = window.SereinWebCallTransport?.availability?.();
+            return avail?.ready
+              ? 'WebTransport ready; microphone access is requested only after you click Start call request.'
+              : (avail?.reason || 'Browser calling is unavailable.');
+          })();
       $('callStartControl').textContent = 'Start call request'; $('callStartControl').disabled = false;
       $('callPreviewAudio').disabled = false; $('callPreviewVideo').disabled = false;
     }

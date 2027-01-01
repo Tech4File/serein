@@ -519,7 +519,13 @@ impl Connection {
         let WireSession::Browser { endpoint, h3 } = &mut self.session else {
             return Err(());
         };
-        let mut result = endpoint.receive_datagram(datagram).map_err(|_| ())?;
+        let mut result = match endpoint.receive_datagram(datagram) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(?error, "WebTransport QUIC receive_datagram failed");
+                return Err(());
+            }
+        };
         if !endpoint.is_ready() {
             return Ok(result.outbound);
         }
@@ -529,25 +535,45 @@ impl Connection {
             // The 1000-byte H3 budget already includes the association prefix.
             // Our QUIC DATAGRAM encoder adds a one-byte type and a two-byte length.
             let required = quic::webtransport_datagram::MAX_WEBTRANSPORT_DATAGRAM_BYTES as u64 + 3;
-            let mut driver = H3CallConnection::new(
+            let max_dgram = endpoint.peer_max_datagram_frame_size();
+            let mut driver = match H3CallConnection::new(
                 webtransport_dispatch_id(cid),
                 self.peer,
                 route.authority.clone(),
                 route.path.clone(),
                 route.origin.clone(),
-                endpoint.peer_max_datagram_frame_size() >= required,
-            )
-            .map_err(|_| ())?;
-            for frame in driver.start().map_err(|_| ())? {
+                max_dgram >= required,
+            ) {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::warn!(?error, max_dgram, required, "WebTransport H3CallConnection::new failed");
+                    return Err(());
+                }
+            };
+            let start_frames = match driver.start() {
+                Ok(frames) => frames,
+                Err(error) => {
+                    tracing::warn!(?error, "WebTransport H3 start failed");
+                    return Err(());
+                }
+            };
+            for frame in start_frames {
                 result
                     .outbound
                     .extend(encode_webtransport_frame(endpoint, frame)?);
             }
+            tracing::info!(max_dgram, "WebTransport QUIC handshake ready; sent H3 SETTINGS");
             *h3 = Some(Box::new(driver));
         }
         let driver = h3.as_mut().ok_or(())?;
         for frame in result.application_frames {
-            let output = driver.receive(frame).map_err(|_| ())?;
+            let output = match driver.receive(frame) {
+                Ok(actions) => actions,
+                Err(error) => {
+                    tracing::warn!(?error, "WebTransport H3 receive failed");
+                    return Err(());
+                }
+            };
             if driver.is_closed() {
                 return Err(());
             } // owner emits a single close event
@@ -876,6 +902,9 @@ impl QuicUdpServer {
         events: &mpsc::Sender<QuicServerEvent>,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let Some(destination_cid) = destination_cid(datagram) else {
+            if self.webtransport.is_some() {
+                tracing::warn!(len = datagram.len(), "WebTransport dropped UDP datagram with unparseable DCID");
+            }
             return Vec::new();
         };
         let mut connection_id = self.routes.get(&destination_cid).cloned();
@@ -902,6 +931,7 @@ impl QuicUdpServer {
             // Experimental profile has one fixed UDP path. Do not allow a
             // packet from a different address to mutate session state.
             if connection.peer != peer {
+                tracing::warn!(?peer, expected = ?connection.peer, "WebTransport dropped datagram from unexpected peer address");
                 return Vec::new();
             }
             let outbound = connection.receive_webtransport(&connection_id, datagram, route, events);
@@ -1159,6 +1189,9 @@ impl QuicUdpServer {
             .as_micros()
             .min(u64::MAX as u128) as u64;
         if token.is_empty() {
+            if self.webtransport.is_some() {
+                tracing::info!(?peer, len = datagram.len(), "WebTransport Initial received (sending Retry)");
+            }
             // Only *unvalidated* Initials are rate limited per source address: a
             // token-carrying Initial has already proved the address by receiving
             // the Retry, and is bounded by the connection caps above instead.
