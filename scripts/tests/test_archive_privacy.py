@@ -1,4 +1,7 @@
 """Release archive must not disclose local agent/workspace locations."""
+import subprocess
+import sys
+import tempfile
 import unittest
 import zipfile
 from pathlib import Path
@@ -8,8 +11,15 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class ArchivePrivacyTests(unittest.TestCase):
     def test_text_entries_do_not_disclose_local_workspace_paths(self):
-        archive = ROOT / 'serein-source.zip'
-        self.assertTrue(archive.is_file())
+        # Git checkouts intentionally omit ZIPs. Generate a real temporary archive
+        # so the privacy gate runs in CI as well as in a source handoff.
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / 'source.zip'
+            subprocess.run([sys.executable, str(ROOT / 'scripts/create_source_archive.py'), str(archive)],
+                           cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+            self.check_archive(archive)
+
+    def check_archive(self, archive):
         # Assemble markers to avoid reproducing them verbatim in the archive.
         needles = [b'/home/' + b'user/' + name for name in (b'agent', b'serein')]
         needles += [b'agent/' + name for name in (b'AGENT.md', b'CURRENT_STATE.md', b'CALL_')]

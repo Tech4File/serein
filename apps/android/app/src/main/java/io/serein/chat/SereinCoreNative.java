@@ -229,6 +229,7 @@ final class SereinCoreNative {
         private long handle;
         private CallHandshakeTranscript(long value) { handle = value; }
         synchronized long requireOpen() { if (handle == 0) throw new IllegalStateException("Call transcript is closed."); return handle; }
+        synchronized int cipherSuite() { return nativeCallTranscriptSuite(requireOpen()); }
         synchronized byte[] canonicalBytes() {
             byte[] result = nativeCopyCallTranscript(requireOpen());
             if (result == null || result.length < 200 || result.length > 4096) throw new IllegalStateException("Shared core returned malformed canonical call transcript bytes.");
@@ -261,6 +262,7 @@ final class SereinCoreNative {
         private long handle;
         private EstablishedCallHandshake(long value) { handle = value; }
         private synchronized long requireOpen() { if (handle == 0) throw new IllegalStateException("Call handshake is closed."); return handle; }
+        synchronized int cipherSuite() { return nativeCallHandshakeSuite(requireOpen()); }
         synchronized byte[] makeKeyConfirmation() {
             byte[] result = nativeMakeCallConfirmation(requireOpen());
             if (result == null || result.length != 64) throw new IllegalStateException("Call key confirmation could not be created.");
@@ -289,6 +291,7 @@ final class SereinCoreNative {
         private long handle;
         private CallMediaHandle(long value) { handle = value; }
         private void requireOpen() { if (handle == 0) throw new IllegalStateException("Call media handle is closed."); }
+        synchronized int cipherSuite() { requireOpen(); return nativeCallMediaSuite(handle); }
         /** Shared-core reconnect proof bound to this direction/track and a fresh nonce. */
         synchronized byte[] rejoinTag(byte[] nonce) {
             requireOpen();
@@ -782,6 +785,7 @@ final class SereinCoreNative {
         private long handle;
         private CallRoomRuntime(long value) { handle = value; }
         private void open() { if (handle == 0) throw new IllegalStateException("Room media runtime is closed."); }
+        synchronized int cipherSuite() { open(); return nativeCallRoomSuite(handle); }
         synchronized long epoch() { open(); return readLong(nativeCallRoomTip(handle), 0); }
         synchronized byte[] commitment() { open(); byte[] packed = nativeCallRoomTip(handle); return java.util.Arrays.copyOfRange(packed, 8, 40); }
         synchronized byte[] stage(byte[] candidateBody, byte[] pinBlock, byte[] layer1Private, byte[] layer2Private) {
@@ -958,6 +962,8 @@ final class SereinCoreNative {
     private static native long nativeCreateCallTranscriptForRoomWithSuite(byte[] callId, long epoch, byte[] relayNonce, int mediaProfile, int cipherSuite, byte[] commitment,
             byte[] initiatorDevice, byte[] initiatorLayer1, byte[] initiatorLayer2, byte[] initiatorSigning,
             byte[] responderDevice, byte[] responderLayer1, byte[] responderLayer2, byte[] responderSigning);
+    private static native int nativeCallTranscriptSuite(long handle);
+    private static native int nativeCallHandshakeSuite(long handle);
     private static native int nativeCallMediaSuite(long handle);
     private static native int nativeCallRoomSuite(long handle);
     private static native long nativeNewCallRoomWithSuite(byte[] callId, byte[] localDeviceId, long epoch,

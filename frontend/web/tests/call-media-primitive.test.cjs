@@ -208,6 +208,11 @@ test('WASM two-party handshake verifies transcript signatures, confirms both lay
     responderLayer1Public: responder.publicKeys.layer1, responderLayer2Public: responder.publicKeys.layer2,
     responderSigningPublicSec1: responderSigner,
   });
+  assert.equal(transcript.cipherSuite(), 2);
+  const room = await core.createCallRoomRuntime({ callId: random(16), localDeviceId: initiatorId, epoch: 1, commitment: random(32), cipherSuite: 2 });
+  assert.equal(room.cipherSuite(), 2);
+  room.close();
+  assert.throws(() => room.cipherSuite(), /closed/i);
   const canonical = transcript.canonicalBytes();
   const initiatorSignature = await device.signCallHandshakeTranscript(initiatorSigning.privateKey, canonical);
   const responderSignature = await device.signCallHandshakeTranscript(responderSigning.privateKey, canonical);
@@ -233,6 +238,8 @@ test('WASM two-party handshake verifies transcript signatures, confirms both lay
   assert.throws(() => initiator.establish({ transcript, role: 0, localDeviceId: responderId, ...signatureSet }), /signed call transcript/i);
   const initiatorState = initiator.establish({ transcript, role: 0, localDeviceId: initiatorId, ...signatureSet });
   const responderState = responder.establish({ transcript, role: 1, localDeviceId: responderId, ...signatureSet });
+  assert.equal(initiatorState.cipherSuite(), 2);
+  assert.equal(responderState.cipherSuite(), 2);
   assert.throws(() => initiatorState.createMediaSession({ senderDeviceId: initiatorId, recipientDeviceId: responderId, direction: 0, mediaKind: 1 }), /confirm/i);
   const initiatorConfirmation = initiatorState.makeKeyConfirmation();
   const responderConfirmation = responderState.makeKeyConfirmation();
@@ -257,6 +264,8 @@ test('WASM two-party handshake verifies transcript signatures, confirms both lay
       const receiverState = pair.receiver === initiator ? initiatorState : responderState;
       const context = { senderDeviceId: pair.senderId, recipientDeviceId: pair.recipientId, direction: pair.direction, mediaKind: pair.mediaKind };
       const sender = senderState.createMediaSession(context), receiver = receiverState.createMediaSession(context);
+      assert.equal(sender.cipherSuite(), 2);
+      assert.equal(receiver.cipherSuite(), 2);
       sessions.push(sender, receiver);
       const clear = new Uint8Array(pair.mediaKind === 1 ? 256 : 2048).fill(pair.mediaKind === 1 ? 0x41 : 0x52);
       const wire = sender.encryptEncodedFrame(clear);

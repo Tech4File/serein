@@ -77,7 +77,11 @@
 
     async function acceptPeer({ phase, payload }) {
       if (closed) return false;
-      if (!attempt) { pendingPeerControl = { phase, payload: payload.slice() }; return false; }
+      if (!attempt) {
+        if (pendingPeerControl || phase !== 1) throw new Error('Unexpected or duplicate early media readiness control.');
+        pendingPeerControl = { phase, payload: payload.slice() };
+        return false;
+      }
       attempt.accept(phase, payload);
       if (phase === 1) {
         peerDeclared = true;
@@ -104,6 +108,10 @@
           });
           if (closed) { created.close(); throw new Error('Media readiness attempt is closed.'); }
           attempt = created;
+          // Media callbacks may arrive while the asynchronous core handle is being
+          // created. Replay the observed local state into that handle before a
+          // queued peer declaration can cause proofBody() to be requested.
+          if (localReady()) attempt.noteLocalReady(encoderStarted, decoderReady);
         } finally { nonce.fill(0); }
         await send(attempt.declareBody());
         if (closed) throw new Error('Media readiness attempt is closed.');
@@ -112,7 +120,7 @@
         if (pendingPeerControl) {
           const queued = pendingPeerControl;
           pendingPeerControl = null;
-          await acceptPeer(queued);
+          try { await acceptPeer(queued); } finally { queued.payload.fill(0); }
         }
         return attempt;
       })();
@@ -157,6 +165,7 @@
       close() {
         if (closed) return;
         closed = true;
+        pendingPeerControl?.payload.fill(0);
         pendingPeerControl = null;
         try { attempt?.close(); } catch { /* ignore */ }
         attempt = null;

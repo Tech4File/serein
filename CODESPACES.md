@@ -1,4 +1,4 @@
-> **Current calling status:** The Web client uses browser-native WebTransport over HTTP/3; the companion workflow described below is historical and is not required. A forwarded Codespaces HTTPS URL exposes TCP, not direct UDP/QUIC. Use a reachable QUIC relay to validate live calling separately from the source gates. The relay forwards encrypted media; it does not hold endpoint media keys. Web-to-native H.264 and group media are not enabled.
+> **Current calling status:** The Web client uses browser-native WebTransport over HTTP/3; the companion workflow described below is historical and is not required. An optional experimental backend WebTransport listener exists, but browser interoperability and live calls are unverified. A forwarded Codespaces HTTPS URL exposes TCP, not direct UDP/QUIC; a separately reachable and correctly configured UDP endpoint is necessary for external browser testing, but is not sufficient proof of a call. The relay is designed to route ciphertext without holding endpoint media keys. Group-wide readiness is incomplete and native release video remains disabled.
 
 # GitHub Codespaces development setup
 
@@ -87,8 +87,8 @@ Check readiness at any time — it names the failing step instead of timing out:
 bash scripts/codespaces-call-check.sh
 ```
 
-The same script runs the seven call modules, the WASM core, the companion binary and the
-listener through a pass/fail table.
+The script reports the local relay status, WebTransport status, module and WASM file presence,
+and configuration prerequisites. It does not run the browser modules or prove a browser call.
 
 ### Running the real two-account call proof
 
@@ -131,10 +131,10 @@ and tooling need, but a forwarded TCP port is not an inbound UDP endpoint. QUIC 
 without help the relay is reachable from inside the container only.
 
 A separately reachable UDP endpoint may address network reachability, but it cannot implement
-WebTransport or establish browser identity trust by itself. The following native-QUIC tunnel
+browser interoperability or establish browser identity trust by itself. The following native-QUIC tunnel
 notes are historical, not current Web setup instructions. Do not install a browser extension
-or companion for Web calling. Browser WebTransport support and certificate/origin binding must
-be implemented and verified on a reachable deployment. (Internal design planning notes are not
+or companion for Web calling. The experimental WebTransport listener and source-level certificate/origin
+binding must be configured and verified on a reachable deployment. (Internal design planning notes are not
 included in distributable source archives.)
 
 #### Provider comparison

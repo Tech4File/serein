@@ -2104,8 +2104,9 @@
     }
   }
   async function handleRoomMediaObject(raw) {
-    const session = callRoomSession, media = callRoomMedia;
-    if (!session?.committed || !media || media.closed || !activeCallState || activeCallState.ending) return;
+    const session = callRoomSession, media = callRoomMedia, call = activeCallState;
+    if (!session?.committed || !media || media.closed || !call || call.ending) return;
+    const epoch = call.membershipEpoch;
     if (typeof raw?.payload_b64 !== 'string' || !Number.isSafeInteger(raw.object_id)) return;
     const payload = Uint8Array.from(atob(raw.payload_b64.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
     const opened = await session.receiveMediaObject({ objectId: BigInt(raw.object_id), payload });
@@ -2113,6 +2114,10 @@
     const senderId = opened.senderDeviceId;
     const ctx = media.audioContext;
     try {
+      // A decrypt/reassembly await can finish after hangup or a room replacement.
+      // Drop the old frame rather than playing it into the next call or epoch.
+      if (activeCallState !== call || call.ending || call.membershipEpoch !== epoch
+        || callRoomSession !== session || callRoomMedia !== media || media.closed) return;
       if (opened.mediaKind === 1 && ctx) {
         if (opened.codecProfile === 2) {
           const frames = Math.floor(opened.plaintext.length / 2);
@@ -2237,6 +2242,7 @@
     }
   }
   async function onRoomCommitted(call, snapshot) {
+    if (activeCallState !== call || call.ending) return;
     call.membershipEpoch = snapshot.epoch;
     call.hubMemberJoined = true;
     call.endpointSetupVerified = true;
@@ -2245,6 +2251,8 @@
     call.participants = snapshot.roster.map(m => ({ user_id: m.userId, device_id: m.deviceId, joined: true }));
     callDeadlines?.cancel(call.callId);
     if (callAudioSession) { const audio = callAudioSession; callAudioSession = null; await audio.stop().catch(() => { }); }
+    // stop() may settle after hangup, another call, or a newer room commit.
+    if (activeCallState !== call || call.ending || call.membershipEpoch !== snapshot.epoch) return;
     stopCallVideoPlane();
     stopCallMediaReadiness();
     try { callSessionTransport?.clearCallTracks?.(call.callId); } catch { }

@@ -150,7 +150,7 @@ test('Android call actions send signed invitation and answer controls without cl
   assert.match(control, /transport\.sendCallControl\(wire\)/);
   assert.match(controller, /SereinCallNativeTransport\.connect/);
   assert.match(controller, /current\.poll\(10\)/);
-  assert.match(controller, /new SereinCallControlConsumer\(localDevice, engine\.callIdentityResolver\(\)\)/);
+  assert.match(controller, /new SereinCallControlConsumer\(localDevice, roomAwareIdentityResolver\(\)\)/);
   assert.match(controller, /new SereinCallHandshakeCoordinator\(/);
   assert.match(controller, /currentConsumer\.consume\(event\)/);
   assert.match(controller, /handshake\.start\(\)/);

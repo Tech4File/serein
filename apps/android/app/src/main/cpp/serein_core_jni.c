@@ -1606,6 +1606,18 @@ Java_io_serein_chat_SereinCoreNative_nativeCreateCallTranscriptForRoomWithSuite(
 }
 
 JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallTranscriptSuite(JNIEnv *env, jclass ignored, jlong raw_handle) {
+    (void)env; (void)ignored;
+    return raw_handle ? (jint)serein_core_call_handshake_transcript_suite((SereinCallHandshakeTranscript *)(uintptr_t)raw_handle) : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_serein_chat_SereinCoreNative_nativeCallHandshakeSuite(JNIEnv *env, jclass ignored, jlong raw_handle) {
+    (void)env; (void)ignored;
+    return raw_handle ? (jint)serein_core_call_handshake_suite((SereinEstablishedCallHandshake *)(uintptr_t)raw_handle) : 0;
+}
+
+JNIEXPORT jint JNICALL
 Java_io_serein_chat_SereinCoreNative_nativeCallMediaSuite(JNIEnv *env, jclass ignored, jlong raw_handle) {
     (void)env; (void)ignored;
     return raw_handle ? (jint)serein_core_call_media_suite((SereinCallMediaSession *)(uintptr_t)raw_handle) : 0;

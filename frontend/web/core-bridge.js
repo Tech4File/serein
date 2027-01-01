@@ -317,6 +317,7 @@
     let handle = rawHandle >>> 0;
     function open() { if (!handle) throw new Error('Room media runtime is closed.'); requireRoomCore(); }
     const api = Object.freeze({
+      cipherSuite() { open(); return exports.serein_core_call_room_suite(handle); },
       tip() {
         open();
         const epochPtr = alloc(8), commitmentPtr = alloc(32);
@@ -516,6 +517,7 @@
     const maxPlaintext = mediaKind === 1 ? 64 * 1024 : 2 * 1024 * 1024 - 69 - 32;
     function open() { if (!handle) throw new Error('Call media handle is closed.'); requireWasmRatchet(); }
     return Object.freeze({
+      cipherSuite() { open(); return exports.serein_core_call_media_suite(handle); },
       encryptEncodedFrame(frameValue) {
         open();
         const frame = bytes(frameValue, 'encoded media frame');
@@ -615,6 +617,10 @@
   function wrapHandshakeTranscript(rawHandle) {
     let handle = rawHandle >>> 0;
     const api = Object.freeze({
+      cipherSuite() {
+        if (!handle) throw new Error('Call transcript handle is closed.');
+        return exports.serein_core_call_handshake_transcript_suite(handle);
+      },
       canonicalBytes() {
         if (!handle) throw new Error('Call transcript handle is closed.');
         const length = exports.serein_core_call_handshake_transcript_len(handle) >>> 0;
@@ -638,6 +644,10 @@
     let handle = rawHandle >>> 0;
     let peerConfirmed = false;
     const api = Object.freeze({
+      cipherSuite() {
+        if (!handle) throw new Error('Call handshake handle is closed.');
+        return exports.serein_core_call_handshake_suite(handle);
+      },
       makeKeyConfirmation() {
         if (!handle) throw new Error('Call handshake handle is closed.');
         const outputPtr = alloc(64);

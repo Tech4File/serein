@@ -1440,7 +1440,7 @@ final class SereinCallCoordinator: ObservableObject {
         resetMediaReadiness()
         stopRoomAudio()
         activeRoomCommit = info
-        groupAddStatus = "Group room active (\(info.roster.count) participants, epoch \(info.epoch))."
+        groupAddStatus = "Group room keys committed (\(info.roster.count) participants, epoch \(info.epoch)); media readiness is not confirmed."
         statusText = info.videoProfile == 2 && Self.nativeVideoAvailable
             ? "Group sender keys committed for epoch \(info.epoch). Starting encrypted PCM16 audio and H.264 AVCC video…"
             : "Group sender keys committed for epoch \(info.epoch). Starting encrypted PCM16 room audio…"
@@ -1600,6 +1600,7 @@ final class SereinCallCoordinator: ObservableObject {
                         self.announceRoomConnectedIfReady()
                     }
                 } catch {
+                    guard self.roomAudioStarted, self.roomTrackGeneration == trackGeneration else { break }
                     self.groupAddStatus = "Group audio publish error: \(Self.describe(error))"
                     break
                 }

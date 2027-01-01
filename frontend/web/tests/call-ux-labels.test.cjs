@@ -55,7 +55,22 @@ test('an accepted call never advertises unimplemented media as pending work', ()
   assert.match(iosCoordinator, /nativeVideoAvailable/, 'iOS video gating must be explicit');
   assert.doesNotMatch(androidActivity, /Android video capture\/playback is not implemented/);
   assert.match(iosCoordinator, /guard mediaMode == 1 \|\| \(mediaMode == 2 && Self\.nativeVideoAvailable\)/);
-  // The browser H.264 codec is a separate unfinished milestone and must say so.
-  assert.match(webApp, /const vp8\s*=\s*call\.mediaMode\s*===\s*2\s*&&\s*localPlatform\s*===\s*1\s*&&\s*peerPlatform\s*===\s*1\s*\?\s*1\s*:\s*0;/);
-  assert.match(webApp, /if\s*\(call\.videoProfile\s*!==\s*1\)\s*return\s*\{\s*started:\s*false,/);
+  // Capabilities are probed and negotiated; video still needs actual media readiness.
+  assert.match(webApp, /SereinVideoSession\.probeCapabilities\(\)/);
+  assert.match(webApp, /localVideoCapabilities:\s*localVideoCaps/);
+});
+
+test('iOS does not call a committed room media-ready and ignores stale publish failures', () => {
+  assert.match(iosCoordinator, /Group room keys committed .*media readiness is not confirmed/);
+  assert.match(iosCoordinator, /guard self\.roomAudioStarted, self\.roomTrackGeneration == trackGeneration else \{ break \}\s+self\.groupAddStatus = "Group audio publish error/);
+});
+
+test('stale room commit and decoded-media continuations cannot affect a later call or epoch', () => {
+  const commit = webApp.slice(webApp.indexOf('  async function onRoomCommitted('), webApp.indexOf('  async function handleVerifiedCallSetupControl('));
+  const stop = commit.indexOf('await audio.stop()');
+  const check = commit.indexOf('activeCallState !== call || call.ending || call.membershipEpoch !== snapshot.epoch', stop);
+  assert.ok(stop >= 0 && check > stop, 'room commit must recheck identity and epoch after stopping audio');
+  const media = webApp.slice(webApp.indexOf('  async function handleRoomMediaObject('), webApp.indexOf('  async function onRoomCommitted('));
+  assert.match(media, /await session\.receiveMediaObject[\s\S]*activeCallState !== call[\s\S]*call\.membershipEpoch !== epoch[\s\S]*callRoomSession !== session/);
+  assert.match(media, /finally\s*\{\s*opened\.plaintext\.fill\(0\)/);
 });

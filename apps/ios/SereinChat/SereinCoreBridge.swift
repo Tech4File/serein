@@ -134,6 +134,10 @@ enum SereinCoreBridge {
             return try body(handle)
         }
 
+        func sharedCoreCipherSuite() throws -> UInt16 {
+            try withHandle { serein_core_call_handshake_transcript_suite($0) }
+        }
+
         func close() { lock.lock(); defer { lock.unlock() }; if let handle { serein_core_call_handshake_transcript_free(handle); self.handle = nil } }
         deinit { close() }
     }
@@ -197,6 +201,10 @@ enum SereinCoreBridge {
             lock.lock(); defer { lock.unlock() }
             guard let handle else { throw RatchetError.unavailable }
             return try body(handle)
+        }
+
+        func sharedCoreCipherSuite() throws -> UInt16 {
+            try withLiveHandle { serein_core_call_handshake_suite($0) }
         }
 
         func makeKeyConfirmation() throws -> Data {
@@ -566,6 +574,12 @@ enum SereinCoreBridge {
         private var handle: OpaquePointer?
         private let lock = NSLock()
         fileprivate init(handle: OpaquePointer) { self.handle = handle }
+
+        func sharedCoreCipherSuite() throws -> UInt16 {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            return serein_core_call_media_suite(handle)
+        }
 
         func encrypt(encodedFrame: Data) throws -> Data {
             lock.lock(); defer { lock.unlock() }
@@ -1032,6 +1046,12 @@ enum SereinCoreBridge {
                 serein_core_call_room_new_with_suite(p[0], p[1], epoch, p[2], cipherSuite)
             }
             guard handle != nil else { throw RatchetError.operationFailed }
+        }
+
+        func sharedCoreCipherSuite() throws -> UInt16 {
+            lock.lock(); defer { lock.unlock() }
+            guard let handle else { throw RatchetError.unavailable }
+            return serein_core_call_room_suite(handle)
         }
 
         func tip() throws -> (epoch: UInt64, commitment: Data) {

@@ -122,6 +122,33 @@ test('a peer control that arrives before begin() is queued, not lost', async () 
   b.close();
 });
 
+test('local media evidence observed before core creation is retained without fabricating peer evidence', async () => {
+  const core = loadCore(), Driver = loadDriver();
+  const { a, b, pump } = pair(core, Driver);
+  a.noteLocalMedia({ encoderStarted: true, decoderReady: true });
+  a.noteInboundFrameDecoded(1);
+  b.noteLocalMedia({ encoderStarted: true, decoderReady: true });
+  b.noteInboundFrameDecoded(1);
+  assert.equal(a.mutual, false);
+  assert.equal(b.mutual, false);
+  await a.begin(); await b.begin();
+  await pump();
+  assert.equal(a.mutual, true);
+  assert.equal(b.mutual, true);
+  a.close(); b.close();
+});
+
+test('only one early peer declaration may be queued', async () => {
+  const core = loadCore(), Driver = loadDriver();
+  const { a, b, sent } = pair(core, Driver);
+  await a.begin();
+  const decoded = await core.decodeCallSetupBody({ kind: 'media_ready', body: sent.shift().body });
+  await b.acceptPeer(decoded);
+  await assert.rejects(b.acceptPeer(decoded), /duplicate early/);
+  assert.equal(b.mutual, false);
+  a.close(); b.close();
+});
+
 test('the driver never fabricates readiness without the shared core', async () => {
   const Driver = loadDriver();
   assert.throws(() => Driver.create({ core: null }), /shared media-readiness core/i);

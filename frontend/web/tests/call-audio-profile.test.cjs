@@ -80,7 +80,7 @@ test('the Web client carries the negotiated profile into the handshake and the a
   assert.match(app, /peer\s*=\s*await resolvePinnedCallDevice\(peerUserId,\s*peerDeviceId\)/);
   assert.match(app, /peerPlatform\s*=\s*platformCodeFor\(peer\.platform\)/);
   assert.match(app, /await window\.SereinCore\.callMediaProfiles\(\{\s*localPlatform,\s*peerPlatform,/);
-  assert.match(app, /mediaProfile:\s*profiles\.packed,\s*localVideoCapabilities:\s*vp8,\s*localPlatform,\s*peerPlatform/);
+  assert.match(app, /mediaProfile:\s*profiles\.packed,\s*localVideoCapabilities:\s*localVideoCaps,\s*localPlatform,\s*peerPlatform/);
   assert.match(app, /call\.audioProfile\s*=\s*handshake\.audioProfile;\s*call\.videoProfile\s*=\s*handshake\.videoProfile;/);
   assert.equal((app.match(/const audioProfile\s*=\s*callHandshakeCoordinator\.audioProfile;/g) || []).length, 2);
   assert.match(app, /peerCallPlatforms\.set\(String\(device\.id\),\s*devicePlatform\)/);

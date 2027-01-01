@@ -12,7 +12,7 @@ test('browser call direction is WebTransport without the native bridge, and rema
   const webTransport = read('frontend/web/web-call-transport.js');
   const backend = read('backend/src/quic_client.rs') + read('backend/src/quic_server.rs') + read('backend/src/quic_moq.rs');
   assert.match(readme, /WebTransport over QUIC\/HTTP\/3/);
-  assert.match(readme, /no new third-party calling dependency/);
+  assert.match(readme, /Suite 2 adds the third-party `chacha20poly1305` crate/);
   assert.match(readme, /WebRTC and alternate call relays are prohibited and absent/);
   assert.match(plan, /not working yet/);
   assert.match(html, /web-call-transport\.js/);
@@ -29,7 +29,7 @@ test('calling reuses existing project dependencies without introducing third-par
     assert.doesNotMatch(read(file), /RTCPeerConnection|org\.webrtc|google-webrtc|libwebrtc|webrtc-rs/i,
       `${file} must not add a prohibited RTC stack`);
   }
-  assert.match(read('README.md'), /reuses the repository's existing QUIC, TLS, async-runtime, serialization, and crypto dependencies/);
+  assert.match(read('README.md'), /existing QUIC, TLS, async-runtime, serialization, and crypto dependencies/);
   assert.match(read('Cargo.lock'), /name = "rustls-platform-verifier"/);
   assert.match(read('backend/Cargo.toml'), /rustls|tokio|serein-quic-transport/);
 });

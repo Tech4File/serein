@@ -104,7 +104,7 @@ test('the audio profile rule is owned by the core and only wrapped by clients', 
   assert.match(iosEngine, /profile = max\(profile, SereinCoreBridge\.callAudioProfile\(localPlatform: local, peerPlatform: platformCode\(peer\)\)\)/);
   // The active Web call uses the shared selector for the pinned device, not a contact-wide aggregate.
   assert.match(webApp, /await window\.SereinCore\.callMediaProfiles\(\{\s*localPlatform,\s*peerPlatform,/);
-  assert.match(webApp, /mediaProfile:\s*profiles\.packed,\s*localVideoCapabilities:\s*vp8,\s*localPlatform,\s*peerPlatform/);
+  assert.match(webApp, /mediaProfile:\s*profiles\.packed,\s*localVideoCapabilities:\s*localVideoCaps,\s*localPlatform,\s*peerPlatform/);
   assert.match(webApp, /const audioProfile\s*=\s*callHandshakeCoordinator\.audioProfile;/);
   assert.match(webProfile, /global\.SereinCallProfile = Object\.freeze/);
   // The display/helper rule in JS still matches the core rule for every platform pair.
