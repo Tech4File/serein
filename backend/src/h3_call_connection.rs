@@ -802,7 +802,7 @@ mod tests {
     fn ignores_benign_quic_transport_frames_and_non_connect_reset() {
         let mut server = new_server();
         server.start().unwrap();
-        assert!(server.receive(settings()).unwrap().is_empty());
+        settings(&mut server);
         assert_eq!(server.receive(connect()).unwrap().len(), 2);
         // Normal RFC 9000 connection-level frames and non-CONNECT resets/StopSending
         // must not tear down an established WebTransport call session.
