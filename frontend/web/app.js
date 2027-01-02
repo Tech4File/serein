@@ -1472,7 +1472,10 @@
     const miniDismiss = $('callPreviewDismiss');
     if (miniBadge) miniBadge.textContent = callStagePhase() === 'connected' ? 'Tap to return to call' : 'Call in progress';
     if (miniTitle) miniTitle.textContent = `${callPreviewState.mediaKind === 2 ? 'Video call' : 'Audio call'} · ${callPreviewState.name}`;
-    if (miniDetail) miniDetail.textContent = `${shortCallHeaderLabel(activeCallState.status)}${callStagePhase() === 'connected' && typeof elapsed === 'number' ? ` · ${formatCallDuration(elapsed)}` : ''}`;
+    if (miniDetail) {
+      const miniLabel = typeof shortCallHeaderLabel === 'function' ? shortCallHeaderLabel(activeCallState.status) : activeCallState.status;
+      miniDetail.textContent = `${miniLabel}${callStagePhase() === 'connected' && typeof elapsed === 'number' ? ` · ${formatCallDuration(elapsed)}` : ''}`;
+    }
     if (miniResume) miniResume.textContent = 'Return to call';
     if (miniDismiss) { miniDismiss.textContent = 'End'; miniDismiss.setAttribute('aria-label', 'End active call'); }
   }
@@ -3275,13 +3278,8 @@
   function drawCallPipCard(context, canvas, remote, tile) {
     if (!activeCallState) return;
     if (callVideoMediaChannel && remote && tile && !tile.hidden && remote.width > 0 && remote.height > 0) {
-      const targetW = 480, targetH = 320;
-      if (canvas.width !== targetW || canvas.height !== targetH) { canvas.width = targetW; canvas.height = targetH; }
-      context.fillStyle = '#07110e';
-      context.fillRect(0, 0, targetW, targetH);
-      const scale = Math.min(targetW / remote.width, targetH / remote.height);
-      const drawW = remote.width * scale, drawH = remote.height * scale;
-      try { context.drawImage(remote, (targetW - drawW) / 2, (targetH - drawH) / 2, drawW, drawH); } catch { }
+      if (canvas.width !== remote.width || canvas.height !== remote.height) { canvas.width = remote.width; canvas.height = remote.height; }
+      try { context.drawImage(remote, 0, 0, canvas.width, canvas.height); } catch { }
       const elapsed = callLifecycle?.connectedElapsedMs;
       if (typeof elapsed === 'number') {
         const badge = formatCallDuration(elapsed);
