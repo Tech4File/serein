@@ -42,6 +42,7 @@ final class SereinCallVideoMedia: NSObject, AVPictureInPictureControllerDelegate
     private var nextObjectID: UInt64 = 1
     private var deadline: TimeInterval = 0
     private var lastRendered: TimeInterval = 0
+    private var lastCompletedFrameAt: TimeInterval = 0
     private var lastDemand: TimeInterval = 0
     private var captureGeneration: UInt64 = 0
     private var retries: [UInt8: Task<Void, Never>] = [:]
@@ -117,7 +118,14 @@ final class SereinCallVideoMedia: NSObject, AVPictureInPictureControllerDelegate
             if !self.authorized { self.fail() }
             while !Task.isCancelled, !self.closed {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if self.visible, ProcessInfo.processInfo.systemUptime - self.lastRendered > 3 { self.hideRemote() }
+                let now = ProcessInfo.processInfo.systemUptime
+                if self.visible, now - self.lastRendered > 6.5 {
+                    self.hideRemote()
+                    self.demandKeyframe()
+                } else if self.authorized, self.acceptsRemoteVideo,
+                          self.lastCompletedFrameAt > 0, now - self.lastCompletedFrameAt > 1.5 {
+                    self.demandKeyframe()
+                }
             }
         }
     }
@@ -264,6 +272,7 @@ final class SereinCallVideoMedia: NSObject, AVPictureInPictureControllerDelegate
                 senderID: peerDeviceID, mediaKind: Self.kind)
             defer { fragment.resetBytes(in: 0..<fragment.count) }
             guard var sealed = try packets.push(SereinCoreBridge.CallMediaObject(objectID: id, payload: fragment)) else { return }
+            lastCompletedFrameAt = ProcessInfo.processInfo.systemUptime
             defer { sealed.resetBytes(in: 0..<sealed.count) }
             var clear = try inbound.decrypt(wireFrame: sealed)
             defer { clear.resetBytes(in: 0..<clear.count) }
@@ -282,6 +291,8 @@ final class SereinCallVideoMedia: NSObject, AVPictureInPictureControllerDelegate
             demandKeyframe()
         } catch {
             // Drop stale, malformed or unauthenticated video without ending the encrypted audio leg.
+            try? gate.noteDecodeFailure()
+            demandKeyframe()
         }
     }
 
@@ -338,6 +349,7 @@ final class SereinCallVideoMedia: NSObject, AVPictureInPictureControllerDelegate
     func stop() {
         guard !closed else { return }
         closed = true; cameraWanted = false
+        lastCompletedFrameAt = 0
         watchdog?.cancel(); watchdog = nil
         retries.values.forEach { $0.cancel() }; retries.removeAll()
         pipStarting = false

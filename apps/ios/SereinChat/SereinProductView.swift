@@ -192,7 +192,7 @@ private struct SereinNativeAuthView: View {
                                     HStack {
                                         Button(resendButtonTitle) { Task { if let seconds = await api.resendVerification(identity: api.verificationEmail) { startResendCooldown(seconds) } } }.disabled(api.busy || verifyingOtp || resendSeconds > 0 || api.verificationEmail.isEmpty)
                                         Spacer()
-                                        Button("← Back to sign in") { api.cancelVerification(); registering = false; resendSeconds = 0; otpDigits = Array(repeating: "", count: 6) }.font(.system(size: 11, weight: .medium, relativeTo: .body))
+                                        Button("← Back to sign in") { api.cancelVerification(); registering = false; password = ""; passwordVisible = false; resendSeconds = 0; otpDigits = Array(repeating: "", count: 6) }.font(.system(size: 11, weight: .medium, relativeTo: .body))
                                     }.font(.system(size: 11, relativeTo: .body))
                                 }.onAppear { focusedOtp = 0 }
                             } else {
@@ -202,7 +202,7 @@ private struct SereinNativeAuthView: View {
                                     }.buttonStyle(SereinPrimaryButtonStyle()).disabled(api.sessionRestoreInProgress)
                                 }
                                 Button { showConnectionSettings = true } label: { HStack { Image(systemName: "network"); VStack(alignment: .leading) { Text("Server connection").font(.system(size: 11, weight: .semibold, relativeTo: .body)); Text(api.connectionStatus).font(.system(size: 10, relativeTo: .body)).foregroundStyle(.secondary) }; Spacer(); Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold, relativeTo: .body)) }.foregroundStyle(SereinPalette.green).padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 11)).overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.secondary.opacity(0.22), lineWidth: 1)) }.buttonStyle(.plain).accessibilityLabel("Server connection settings")
-                                HStack(spacing: 6) { modeButton("Sign in", active: !registering) { withAnimation(.easeInOut(duration: 0.2)) { registering = false } }; modeButton("Create account", active: registering) { withAnimation(.easeInOut(duration: 0.2)) { registering = true } } }
+                                HStack(spacing: 6) { modeButton("Sign in", active: !registering) { withAnimation(.easeInOut(duration: 0.2)) { registering = false; password = ""; passwordVisible = false } }; modeButton("Create account", active: registering) { withAnimation(.easeInOut(duration: 0.2)) { registering = true; password = ""; passwordVisible = false } } }
                                 if registering {
                                     input("Display name", text: $displayName, icon: "person")
                                     input("Username", text: $username, icon: "at")
@@ -1027,7 +1027,8 @@ private struct SereinNativeConversation: View {
             while !Task.isCancelled && !engine.archived {
                 await engine.poll(); cycles += 1
                 if cycles % 12 == 0 { try? await engine.refreshPeerKeys() }
-                if cycles % 6 == 0 { await engine.retryPendingIfNeeded(); await api.refreshContactPresence() }
+                if cycles % 3 == 0 { await api.refreshContactPresence() }
+                if cycles % 6 == 0 { await engine.retryPendingIfNeeded() }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }

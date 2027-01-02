@@ -1454,8 +1454,12 @@ Java_io_serein_chat_SereinCoreNative_nativeFrameRoomMediaObjects(JNIEnv *env, jc
     jbyteArray result = NULL; uint8_t *records = NULL, *objects = NULL; size_t cap = 0, object_cap = 0;
     if (!frame || !call || !sender || frame_len <= 120 || frame_len > 2 * 1024 * 1024 || first_id < 0
         || epoch <= 0 || media_kind < 1 || media_kind > 2 || codec_profile < 1 || codec_profile > 2) goto done;
-    size_t count = ((size_t)frame_len + 800u) / 800u + 2u;
-    cap = (size_t)frame_len + count * 128u; object_cap = cap + count * 64u;
+    size_t sig_len = (size_t)frame[1];
+    if (sig_len < 8u || sig_len > 72u || (size_t)frame_len <= 90u + sig_len) goto done;
+    size_t body = (size_t)frame_len - 2u - sig_len - 88u;
+    size_t count = (body + 718u) / 719u;
+    if (count == 0u || count > 65535u) goto done;
+    cap = body + count * (119u + sig_len); object_cap = cap + count * 48u;
     records = (uint8_t *)calloc(cap, 1); objects = (uint8_t *)calloc(object_cap, 1);
     if (!records || !objects) goto done;
     intptr_t n = serein_core_call_room_packetize(frame, (size_t)frame_len, (uint64_t)first_id, records, cap);
@@ -1499,10 +1503,16 @@ Java_io_serein_chat_SereinCoreNative_nativePushRoomPacket(JNIEnv *env, jclass ig
     SereinRoomPacketReassembler *handle = (SereinRoomPacketReassembler *)(uintptr_t)raw_handle;
     jsize packet_len = 0;
     uint8_t *packet = read_array(env, packet_array, -1, &packet_len);
-    if (!handle || !packet || packet_len <= 0 || packet_len > 900 || object_id < 0 || monotonic_ms < 0) {
+    if (!handle || !packet || packet_len < 21 || packet_len > 900 || object_id < 0 || monotonic_ms < 0
+        || packet[0] != 'S' || packet[1] != 'R' || packet[2] != 'G' || packet[3] != 'P') {
         wipe_free(packet, packet_len > 0 ? (size_t)packet_len : 0u); return NULL;
     }
-    const size_t capacity = 2u * 1024u * 1024u;
+    uint32_t declared = ((uint32_t)packet[16] << 24) | ((uint32_t)packet[17] << 16)
+        | ((uint32_t)packet[18] << 8) | (uint32_t)packet[19];
+    if (declared == 0u || declared > 2u * 1024u * 1024u) {
+        wipe_free(packet, (size_t)packet_len); return NULL;
+    }
+    const size_t capacity = (size_t)declared;
     uint8_t *frame = (uint8_t *)calloc(capacity, 1u);
     if (!frame) { wipe_free(packet, (size_t)packet_len); return NULL; }
     intptr_t written = serein_core_call_room_packet_reassembler_push(handle, packet, (size_t)packet_len,

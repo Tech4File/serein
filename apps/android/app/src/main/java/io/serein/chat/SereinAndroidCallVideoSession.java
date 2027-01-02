@@ -40,7 +40,7 @@ final class SereinAndroidCallVideoSession implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(), sendSlot = new AtomicBoolean(), demandSlot = new AtomicBoolean();
     private final AtomicBoolean publishRetry = new AtomicBoolean(), subscribeRetry = new AtomicBoolean();
     private volatile boolean started, publishReady, cameraWanted, hasSurface, visible;
-    private volatile long remoteAlias, deadline, lastRendered, captureGeneration;
+    private volatile long remoteAlias, deadline, lastRendered, lastCompletedFrameAt, captureGeneration;
     private long nextObjectId = 1, lastDemand;
 
     SereinAndroidCallVideoSession(Context context, SereinCallNativeTransport transport, SereinCallSessionControl controls,
@@ -86,7 +86,11 @@ final class SereinAndroidCallVideoSession implements AutoCloseable {
         schedule(() -> { requestTrack(1); requestTrack(2); }, 0);
         schedule(() -> { if (!authorized()) fail(); }, TRACK_WINDOW_MS);
         worker.scheduleWithFixedDelay(() -> {
-            if (visible && SystemClock.elapsedRealtime() - lastRendered > 3_000) hideRemote();
+            long now = SystemClock.elapsedRealtime();
+            if (visible && now - lastRendered > 6_500) { hideRemote(); demandKeyframe(); }
+            else if (authorized() && hasSurface && lastCompletedFrameAt > 0 && now - lastCompletedFrameAt > 1_500) {
+                demandKeyframe();
+            }
         }, 1, 1, TimeUnit.SECONDS);
     }
 
@@ -189,6 +193,7 @@ final class SereinAndroidCallVideoSession implements AutoCloseable {
             fragment = SereinCoreNative.extractCallMediaObject(object, KIND, callId, epoch, peerDevice);
             sealed = packets.push(new SereinCoreNative.CallMediaObject(id, fragment));
             if (sealed == null) return;
+            lastCompletedFrameAt = SystemClock.elapsedRealtime();
             clear = inbound.decryptEncodedFrame(sealed);
             if (clear.length <= TIMING_BYTES + 3 || clear.length > TIMING_BYTES + 3 + SereinAndroidVideoCodec.MAX_AU) return;
             ByteBuffer body = ByteBuffer.wrap(clear);
@@ -201,7 +206,11 @@ final class SereinAndroidCallVideoSession implements AutoCloseable {
                 finally { wipe(frame.payload); }
             }
             demandKeyframe();
-        } catch (RuntimeException rejected) { /* Drop stale, malformed or unauthenticated video without ending audio. */ }
+        } catch (RuntimeException rejected) {
+            /* Drop stale, malformed or unauthenticated video without ending audio. */
+            try { gate.noteDecodeFailure(); } catch (IllegalStateException ignored) { }
+            demandKeyframe();
+        }
         finally { wipe(object); wipe(fragment); wipe(sealed); wipe(clear); wipe(framed); }
     }
 

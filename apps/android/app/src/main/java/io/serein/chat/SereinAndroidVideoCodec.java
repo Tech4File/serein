@@ -89,9 +89,9 @@ final class SereinAndroidVideoCodec implements AutoCloseable {
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline);
         format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel3);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, 400_000);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, 220_000);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3);
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
             format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, FPS);
@@ -217,7 +217,10 @@ final class SereinAndroidVideoCodec implements AutoCloseable {
                 ByteBuffer output = encoder.getOutputBuffer(index);
                 if (output == null || encInfo.offset < 0 || encInfo.size > output.capacity() - encInfo.offset)
                     throw new IllegalStateException("Invalid camera encoder buffer.");
-                if (encInfo.size > MAX_AU) { forceSyncFrame(); continue; }
+                if (encInfo.size > MAX_AU) {
+                    if ((encInfo.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) == 0) forceSyncFrame();
+                    continue;
+                }
                 output.clear();
                 output.limit(encInfo.offset + encInfo.size);
                 output.position(encInfo.offset);
@@ -265,7 +268,7 @@ final class SereinAndroidVideoCodec implements AutoCloseable {
             if (idr) { vcl.add(0, txPps); vcl.add(0, txSps); }
             int bytes = 0;
             for (byte[] nal : vcl) bytes += 4 + nal.length;
-            if (bytes > MAX_AU || vcl.size() > 256) { forceSyncFrame(); return; }
+            if (bytes > MAX_AU || vcl.size() > 256) { if (!idr) forceSyncFrame(); return; }
             byte[] avcc = join(vcl, false);
             try {
                 byte[] frame = SereinCoreNative.encodeVideoFrame(PROFILE, idr, avcc);

@@ -76,6 +76,7 @@ final class SereinAndroidCallController implements AutoCloseable {
     private volatile UUID roomActiveVideoSender;
     private final java.util.concurrent.atomic.AtomicBoolean roomVideoSendSlot = new java.util.concurrent.atomic.AtomicBoolean();
     private final java.util.Map<UUID, Integer> peerVideoCaps = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong lastPeerRefreshMs = new java.util.concurrent.atomic.AtomicLong();
     /** Volatile active-call-scoped signing keys for cross-contact group co-participants. Never persisted. */
     private final java.util.Map<UUID, SereinCallControlConsumer.PinnedDevice> ephemeralRoomMemberPins = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<UUID, android.media.AudioTrack> roomTracks = new java.util.concurrent.ConcurrentHashMap<>();
@@ -173,6 +174,7 @@ final class SereinAndroidCallController implements AutoCloseable {
             requireMicrophonePermission();
             if (mediaMode != 1 && (mediaMode != 2 || !nativeVideoAvailable || !cameraGranted()))
                 throw new IllegalArgumentException("The native video profile and camera permission are required for this video call.");
+            try { engine.refreshPeers().get(5, TimeUnit.SECONDS); } catch (Exception ignored) { }
             List<String> eligible = new ArrayList<>();
             for (SereinChatEngine.Peer peer : engine.peers()) {
                 if (peer == null || !engine.contactId().equals(peer.userId) || !peer.trusted) continue;
@@ -206,12 +208,13 @@ final class SereinAndroidCallController implements AutoCloseable {
             requireMicrophonePermission();
             JSONArray parts = event.optJSONArray("participants");
             boolean group = parts != null && parts.length() > 2;
-            boolean video = withVideo && "video".equals(event.optString("media_mode"));
-            if (video && (!nativeVideoAvailable || !cameraGranted())) throw new SecurityException("Camera permission is required to answer with video.");
+            boolean keepVideoMode = !group && "video".equals(event.optString("media_mode")) && nativeVideoAvailable;
+            boolean startCamera = withVideo && keepVideoMode;
+            if (startCamera && !cameraGranted()) throw new SecurityException("Camera permission is required to answer with video.");
             synchronized (callLock) {
                 requireNoActiveCall();
-                activeCallId = callId; activePeerDeviceId = callerDevice; activeMediaMode = video ? 2 : 1;
-                cameraWanted = video; activeIsCaller = false; isGroupInvitee = group;
+                activeCallId = callId; activePeerDeviceId = callerDevice; activeMediaMode = keepVideoMode ? 2 : 1;
+                cameraWanted = startCamera; activeIsCaller = false; isGroupInvitee = group;
                 activeMembershipEpoch = event.getLong("membership_epoch");
                 lastParticipants = parts;
                 if (group) {
@@ -220,7 +223,7 @@ final class SereinAndroidCallController implements AutoCloseable {
                 }
                 pendingJoinedEpoch = 0; pendingJoinedEvent = null; hubMemberJoined = false; endpointKeysConfirmed = false; endpointReadyNotified = false;
             }
-            try { control.answerInvite(event, video); return null; }
+            try { control.answerInvite(event, keepVideoMode); return null; }
             catch (Exception failure) { clearCallState(callId); throw failure; }
         });
     }
@@ -801,7 +804,7 @@ final class SereinAndroidCallController implements AutoCloseable {
         if (parts == null) return;
         List<SereinCallRoomSession.Member> joined = new ArrayList<>();
         List<SereinCallRoomSession.Member> accepted = new ArrayList<>();
-        int localCaps = activeMediaMode == 2 && nativeVideoAvailable && cameraWanted
+        int localCaps = activeMediaMode == 2 && nativeVideoAvailable
                 ? SereinCoreNative.VIDEO_CAP_H264_AVCC : 0;
         String localId = engine.localDeviceId();
         for (int i = 0; i < parts.length(); i++) {
@@ -1428,6 +1431,10 @@ final class SereinAndroidCallController implements AutoCloseable {
         }
         if (!callerDevice.equals(localDevice) && activePeerDeviceId != null && !activePeerDeviceId.equals(peerDevice)) throw new SecurityException("Incoming call peer does not match its invitation device.");
         SereinChatEngine.Peer pinned = engine.pinnedCallPeer(peerUser.toString(), peerDevice.toString());
+        if (pinned == null || pinned.signingPublicJwk == null) {
+            try { engine.refreshPeers().get(5, TimeUnit.SECONDS); } catch (Exception ignored) { }
+            pinned = engine.pinnedCallPeer(peerUser.toString(), peerDevice.toString());
+        }
         if (pinned == null || pinned.signingPublicJwk == null) throw new SecurityException("Call peer is not a locally pinned device identity.");
         activePeerDeviceId = peerDevice;
         if (event.getLong("membership_epoch") != activeMembershipEpoch)
@@ -1455,7 +1462,7 @@ final class SereinAndroidCallController implements AutoCloseable {
             activeMediaMode = "video".equals(event.optString("media_mode")) ? 2 : 1;
             int localPlatform = SereinCallAudioProfile.platformCode(engine.localPlatform());
             int peerPlatform = SereinCallAudioProfile.platformCode(engine.peerPlatform(peerDevice.toString()));
-            int videoCapabilities = activeMediaMode == 2 && nativeVideoAvailable && cameraWanted
+            int videoCapabilities = activeMediaMode == 2 && nativeVideoAvailable
                     && peerPlatform >= 1 && peerPlatform <= 3
                     ? SereinCoreNative.VIDEO_CAP_H264_AVCC : 0;
             int packedProfile = SereinCoreNative.callMediaProfiles(localPlatform, peerPlatform, 0, 0);
@@ -1570,6 +1577,15 @@ final class SereinAndroidCallController implements AutoCloseable {
         return (userId, deviceId) -> {
             SereinCallControlConsumer.PinnedDevice direct = engine.callIdentityResolver().resolve(userId, deviceId);
             if (direct != null) return direct.pinned ? direct : null;
+            if (!isRoomActive() && Looper.myLooper() != Looper.getMainLooper()) {
+                long nowMs = android.os.SystemClock.elapsedRealtime();
+                long prevMs = lastPeerRefreshMs.get();
+                if ((prevMs == 0 || nowMs - prevMs >= 5_000L) && lastPeerRefreshMs.compareAndSet(prevMs, nowMs)) {
+                    try { engine.refreshPeers().get(5, TimeUnit.SECONDS); } catch (Exception ignored) { }
+                    direct = engine.callIdentityResolver().resolve(userId, deviceId);
+                    if (direct != null) return direct.pinned ? direct : null;
+                }
+            }
             SereinCallControlConsumer.PinnedIdentityResolver extra = extraRoomIdentityResolver;
             if (extra != null) {
                 SereinCallControlConsumer.PinnedDevice extraPin = extra.resolve(userId, deviceId);
@@ -1642,6 +1658,10 @@ final class SereinAndroidCallController implements AutoCloseable {
         if (oldLifecycle != null) oldLifecycle.close();
         if (oldRoom != null) oldRoom.close();
         if (old != null) old.close();
+    }
+
+    Long connectedElapsedMs() {
+        synchronized (callLock) { return callLifecycle == null ? null : callLifecycle.connectedElapsedMs(); }
     }
 
     private UUID currentCallId() { synchronized (callLock) { return activeCallId; } }

@@ -106,8 +106,8 @@ final class SereinCallVideoCodec: NSObject, AVCaptureVideoDataOutputSampleBuffer
             (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel as CFTypeRef),
             (kVTCompressionPropertyKey_AllowFrameReordering, NSNumber(value: false)),
             (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: Self.fps) as CFTypeRef),
-            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: 400_000) as CFTypeRef),
-            (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Self.fps) as CFTypeRef)
+            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: 220_000) as CFTypeRef),
+            (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 45) as CFTypeRef)
         ]
         for (key, value) in settings {
             guard VTSessionSetProperty(session, key: key, value: value) == noErr else {
@@ -181,7 +181,18 @@ final class SereinCallVideoCodec: NSObject, AVCaptureVideoDataOutputSampleBuffer
             forceIDR = true; return
         }
         let count = CMBlockBufferGetDataLength(block)
-        guard count > 0, count <= Self.maxAU else { forceIDR = true; return }
+        guard count > 0, count <= Self.maxAU else {
+            var isSync = true
+            if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false),
+               CFArrayGetCount(attachments) > 0 {
+                let first = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFDictionary.self)
+                if let notSync = CFDictionaryGetValue(first, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque()) {
+                    isSync = !CFBooleanGetValue(unsafeBitCast(notSync, to: CFBoolean.self))
+                }
+            }
+            if !isSync { forceIDR = true }
+            return
+        }
         var compressed = Data(count: count)
         defer { compressed.resetBytes(in: 0..<compressed.count) }
         let copied = compressed.withUnsafeMutableBytes { raw in
@@ -206,7 +217,7 @@ final class SereinCallVideoCodec: NSObject, AVCaptureVideoDataOutputSampleBuffer
                          parameterSetPointerOut: &pointer, parameterSetSizeOut: &length, parameterSetCountOut: nil,
                          nalUnitHeaderLengthOut: nil) == noErr, let pointer, (1...Self.maxAU).contains(length),
                       (pointer[0] & 31) == (index == 0 ? 7 : 8) else { throw SereinCoreBridge.RatchetError.invalidInput }
-                guard length <= Self.maxAU - payload.count - 4 else { forceIDR = true; return }
+                guard length <= Self.maxAU - payload.count - 4 else { return }
                 try Self.appendNAL(Data(bytes: pointer, count: length), to: &payload)
             }
         }
@@ -214,7 +225,7 @@ final class SereinCallVideoCodec: NSObject, AVCaptureVideoDataOutputSampleBuffer
             guard let byte = nal.first else { continue }
             switch byte & 31 {
             case 1, 5:
-                guard nal.count <= Self.maxAU - payload.count - 4 else { forceIDR = true; return }
+                guard nal.count <= Self.maxAU - payload.count - 4 else { if !idr { forceIDR = true }; return }
                 try Self.appendNAL(nal, to: &payload)
             case 6, 7, 8, 9, 12: continue
             default: throw SereinCoreBridge.RatchetError.invalidInput

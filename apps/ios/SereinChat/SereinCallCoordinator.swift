@@ -208,6 +208,9 @@ final class SereinCallCoordinator: ObservableObject {
     private var localUserID: UUID?
     private var peerDeviceID: UUID?
     private var deadlineTask: Task<Void, Never>?
+    private var inviteReconnectTask: Task<Void, Never>?
+    private var inviteReconnectAttempt = 0
+    private var peerRefreshRetriedCallID: UUID?
     private var generation = 0
 
     private static let ringDeadlineSeconds: UInt64 = 120
@@ -247,13 +250,42 @@ final class SereinCallCoordinator: ObservableObject {
     }
 
     /// Keeps one authenticated QUIC/MOQT session open while the conversation is
-    /// on screen so signed invites for it can arrive. Failure is silent here:
-    /// call actions remain unavailable and every action reports its own error.
+    /// on screen so signed invites for it can arrive. If the idle session fails,
+    /// reconnect with bounded exponential backoff while still attached.
     func listenForInvites() async {
-        guard let api else { return }
+        guard let api, engine != nil, !phase.isBusy else { return }
+        inviteReconnectTask?.cancel()
+        inviteReconnectTask = nil
         let connection = makeController(api: api)
-        guard connection.state != .transportReady else { return }
-        try? await connection.connectAndWait()
+        guard connection.state != .transportReady else {
+            inviteReconnectAttempt = 0
+            return
+        }
+        do {
+            try await connection.connectAndWait()
+            inviteReconnectAttempt = 0
+        } catch {
+            if !phase.isBusy, self.api != nil, self.engine != nil {
+                scheduleInviteReconnect()
+            }
+        }
+    }
+
+    private func scheduleInviteReconnect() {
+        guard inviteReconnectTask == nil, !phase.isBusy, api != nil, engine != nil else { return }
+        let attempt = inviteReconnectAttempt
+        inviteReconnectAttempt = min(attempt + 1, 8)
+        let delaySeconds = min(30, 3 << min(attempt, 4))
+        inviteReconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.inviteReconnectTask = nil
+            guard !self.phase.isBusy, self.api != nil, self.engine != nil else { return }
+            self.controller?.close()
+            self.controller = nil
+            self.transportState = .idle
+            await self.listenForInvites()
+        }
     }
 
     // MARK: - Outgoing
@@ -308,6 +340,7 @@ final class SereinCallCoordinator: ObservableObject {
             groupAddStatus = "\(contact.display_name) is already in this call."
             return
         }
+        try? await engine?.refreshPeerKeys()
         guard let targetDeviceID = contact.devices.compactMap({ device -> UUID? in
             guard let devUUID = UUID(uuidString: device.id) else { return nil }
             let pinned = (try? engine?.resolveLocallyPinnedCallDevice(userID: targetUserID, deviceID: devUUID)?.isPinned) == true
@@ -352,6 +385,7 @@ final class SereinCallCoordinator: ObservableObject {
             phase = .failed("Sign in again and open a fully keyed conversation before calling.")
             return
         }
+        try? await engine.refreshPeerKeys()
         let devices = engine.callEligiblePeerDeviceIDs
         guard !devices.isEmpty else {
             phase = .failed("No app-checked, locally pinned recipient device is available for a call.")
@@ -421,7 +455,6 @@ final class SereinCallCoordinator: ObservableObject {
             statusText = "Calling \(engine.peerDisplayName)…"
             if let invited = control.lastRecipientDeviceID {
                 peerDeviceID = invited
-                try? lifecycle?.inviteDelivered(deviceID: Self.uuidBytes(invited))
             }
             startDeadline(seconds: Self.ringDeadlineSeconds, generation: callGeneration) {
                 "No answer. The call was ended after \(Self.ringDeadlineSeconds) seconds."
@@ -440,16 +473,17 @@ final class SereinCallCoordinator: ObservableObject {
         let callGeneration = generation
         phase = .connecting
         statusText = "Checking call permissions…"
-        let videoRequested = !incomingIsGroup && invite.mediaModeByte == 2 && withVideo && Self.nativeVideoAvailable
-        let allowed = await Self.requestCallPermissions(video: videoRequested)
+        let keepVideoMode = !incomingIsGroup && invite.mediaModeByte == 2 && Self.nativeVideoAvailable
+        let startCamera = keepVideoMode && withVideo
+        let allowed = await Self.requestCallPermissions(video: startCamera)
         guard callGeneration == generation, phase == .connecting, incomingInvite?.callID == invite.callID else { return }
         guard allowed else {
             await declineIncoming(message: "Required permission was denied. No media was captured.")
             return
         }
-        cameraConsent = videoRequested
-        cameraEnabled = videoRequested
-        mediaMode = videoRequested ? 2 : 1
+        cameraConsent = startCamera
+        cameraEnabled = startCamera
+        mediaMode = keepVideoMode ? 2 : 1
         statusText = incomingIsGroup
             ? "Answering group call over the authenticated QUIC/MOQT session…"
             : "Answering over the authenticated QUIC/MOQT session…"
@@ -468,7 +502,7 @@ final class SereinCallCoordinator: ObservableObject {
                 roomRelayNonce = invite.relayNonce
                 roomParticipants = invite.participants
             }
-            try control.answerInvite(invite, acceptVideo: videoRequested)
+            try control.answerInvite(invite, acceptVideo: keepVideoMode)
             let callBytes = Self.uuidBytes(invite.callID)
             let localBytes = Self.uuidBytes(localDeviceID)
             if lifecycle == nil {
@@ -578,6 +612,9 @@ final class SereinCallCoordinator: ObservableObject {
         case "calling":
             guard isCaller, event.callID == callID else { return }
             inviteDelivered = true
+            if let invited = peerDeviceID {
+                try? lifecycle?.inviteDelivered(deviceID: Self.uuidBytes(invited))
+            }
             statusText = "Ringing on \(peerName)'s pinned device…"
         case "participant_connecting":
             if event.callID == callID {
@@ -814,6 +851,14 @@ final class SereinCallCoordinator: ObservableObject {
             consumer = try makeConsumer(engine: engine, peerUserID: event.callerUserID,
                                         devices: [event.callerDeviceID], localDeviceID: localDeviceID,
                                         allowEphemeralRoom: groupInvite)
+        } catch CallError.unpinnedPeer where !groupInvite && peerRefreshRetriedCallID != event.callID {
+            peerRefreshRetriedCallID = event.callID
+            Task { @MainActor [weak self] in
+                guard let self, let engine = self.engine else { return }
+                try? await engine.refreshPeerKeys()
+                self.receiveInvite(event)
+            }
+            return
         } catch CallError.unpinnedPeer where groupInvite && groupInvitePrefetchingID != event.callID {
             groupInvitePrefetchingID = event.callID
             Task { @MainActor [weak self] in
@@ -897,8 +942,12 @@ final class SereinCallCoordinator: ObservableObject {
         do {
             let peer = try resolvePeerDevice(event, localDeviceID: localDeviceID)
             let peerUser = isCaller ? (engine.callPeerUserID ?? event.callerUserID) : event.callerUserID
-            guard let pinned = try engine.resolvePinnedCallDevice(userID: peerUser, deviceID: peer),
-                  pinned.isPinned else {
+            var resolvedPin = try engine.resolvePinnedCallDevice(userID: peerUser, deviceID: peer)
+            if resolvedPin?.isPinned != true {
+                try? await engine.refreshPeerKeys()
+                resolvedPin = try engine.resolvePinnedCallDevice(userID: peerUser, deviceID: peer)
+            }
+            guard let pinned = resolvedPin, pinned.isPinned else {
                 throw CallError.unpinnedPeer
             }
             if handshake != nil { return }
@@ -918,7 +967,7 @@ final class SereinCallCoordinator: ObservableObject {
             let platform = SereinChatEngine.platformCode(peerPlatform)
             mediaMode = event.mediaModeByte
             if mediaMode == 1 { cameraConsent = false; cameraEnabled = false }
-            let videoCapabilities: UInt8 = mediaMode == 2 && cameraConsent && Self.nativeVideoAvailable
+            let videoCapabilities: UInt8 = mediaMode == 2 && Self.nativeVideoAvailable
                 && (platform == 1 || platform == 2 || platform == 3) ? 2 : 0
             let profile = SereinCoreBridge.callMediaProfiles(localPlatform: SereinCoreBridge.CallPlatform.ios.rawValue,
                 peerPlatform: platform)
@@ -1225,7 +1274,10 @@ final class SereinCallCoordinator: ObservableObject {
             let leg = try SereinCallVideoMedia(controller: controller, control: control, outbound: outbound, inbound: inbound,
                 callID: callID, epoch: membershipEpoch, localDeviceID: localDeviceID, peerDeviceID: peerDeviceID,
                 onRemoteVideo: { [weak self] visible in self?.remoteVideoVisible = visible },
-                onStatus: { [weak self] status in self?.videoStatus = status; self?.cameraEnabled = false })
+                onStatus: { [weak self] status in
+                    self?.videoStatus = status
+                    if status.hasPrefix("Camera unavailable") { self?.cameraEnabled = false }
+                })
             videoStatus = "Waiting for an authenticated decoded video frame…"
             video = leg
             leg.setCameraEnabled(cameraEnabled)
@@ -1237,12 +1289,40 @@ final class SereinCallCoordinator: ObservableObject {
     }
 
     func toggleCamera() {
-        if let video, phase == .connected, cameraConsent {
+        if let video, phase == .connected {
+            if !cameraConsent {
+                Task { @MainActor [weak self] in
+                    let granted = await Self.requestCallPermissions(video: true)
+                    guard let self, self.phase == .connected, self.video === video else { return }
+                    guard granted else {
+                        self.videoStatus = "Camera permission denied. Encrypted audio continues."
+                        return
+                    }
+                    self.cameraConsent = true
+                    self.cameraEnabled = true
+                    video.setCameraEnabled(true)
+                }
+                return
+            }
             cameraEnabled.toggle()
             video.setCameraEnabled(cameraEnabled)
             return
         }
-        if isGroupCall, roomVideoProfile == 2, let roomVideoCodec, cameraConsent {
+        if isGroupCall, roomVideoProfile == 2, let roomVideoCodec {
+            if !cameraConsent {
+                Task { @MainActor [weak self] in
+                    let granted = await Self.requestCallPermissions(video: true)
+                    guard let self, self.isGroupCall, self.roomVideoCodec === roomVideoCodec else { return }
+                    guard granted else {
+                        self.videoStatus = "Camera permission denied. Group audio continues."
+                        return
+                    }
+                    self.cameraConsent = true
+                    self.cameraEnabled = true
+                    roomVideoCodec.setCameraEnabled(self.roomVideoPublishReady)
+                }
+                return
+            }
             cameraEnabled.toggle()
             roomVideoCodec.setCameraEnabled(cameraEnabled && roomVideoPublishReady)
         }
@@ -1269,6 +1349,9 @@ final class SereinCallCoordinator: ObservableObject {
 
     var connectedElapsed: TimeInterval? {
         guard phase == .connected, let connectedAt else { return nil }
+        if let elapsedMs = lifecycle?.connectedElapsedMs {
+            return TimeInterval(elapsedMs) / 1000.0
+        }
         return Date().timeIntervalSince(connectedAt)
     }
 
@@ -2028,6 +2111,7 @@ final class SereinCallCoordinator: ObservableObject {
     /// Start the signed key proof over the still-healthy local control session.
     /// Safe to call twice: only one reconnect driver may exist per window.
     private func startPeerReconnectProof() {
+        let callGeneration = generation
         guard phase == .reconnecting, rejoinDriver == nil,
               let lifecycle, let control = sessionControl, let call = callID,
               let peer = peerDeviceID, let handshake, let controller,
@@ -2261,7 +2345,17 @@ final class SereinCallCoordinator: ObservableObject {
             self?.handleEventBatch(batch)
         }, onState: { [weak self] state in
             self?.transportState = state
-            guard case .failed(let message) = state, let self, self.phase.isBusy else { return }
+            if state == .transportReady {
+                self?.inviteReconnectAttempt = 0
+                self?.inviteReconnectTask?.cancel()
+                self?.inviteReconnectTask = nil
+                return
+            }
+            guard case .failed(let message) = state, let self else { return }
+            if !self.phase.isBusy {
+                if self.api != nil && self.engine != nil { self.scheduleInviteReconnect() }
+                return
+            }
             if self.mediaConnected {
                 self.beginReconnectGrace(message: message)
             } else {
@@ -2389,6 +2483,10 @@ final class SereinCallCoordinator: ObservableObject {
             SereinCallKitRinger.shared.stop(reason: .remoteEnded)
         }
         requestedCallKitVideo = nil
+        inviteReconnectTask?.cancel()
+        inviteReconnectTask = nil
+        inviteReconnectAttempt = 0
+        peerRefreshRetriedCallID = nil
         deadlineTask?.cancel()
         deadlineTask = nil
         deferredControls.removeAll()
@@ -2426,6 +2524,7 @@ final class SereinCallCoordinator: ObservableObject {
         pausedElapsed = 0
         handshake?.close()
         handshake = nil
+        try? lifecycle?.end(reason: 2)
         lifecycle?.close()
         lifecycle = nil
         sessionControl?.close()
