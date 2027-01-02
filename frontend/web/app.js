@@ -3894,8 +3894,12 @@
       if (pendingMicrophonePrompt === controller) pendingMicrophonePrompt = null;
     }
   }
-  async function startCallControl({ carryElapsedMs = 0, targetContactId = null } = {}) {
-    const selectedId = targetContactId || state.selected?.id;
+  let pendingCallSwitch = null;
+  async function startCallControl() {
+    const switchInfo = pendingCallSwitch;
+    pendingCallSwitch = null;
+    const carryElapsedMs = switchInfo?.carryElapsedMs || 0;
+    const selectedId = switchInfo?.targetContactId || state.selected?.id;
     let contact = state.contacts.find(item => item.id === selectedId);
     const button = $('callStartControl'), status = $('callControlStatus');
     if (!contact || contact.deleted || contact.blocked || contact.historyOnly) { status.textContent = 'Calls are available only in an active contact chat.'; return; }
@@ -4161,7 +4165,8 @@
     setCallPreviewMode(2);
     paintCallStagePhase();
     paintCallDock();
-    await startCallControl({ carryElapsedMs, targetContactId: call.contactId });
+    pendingCallSwitch = { carryElapsedMs, targetContactId: call.contactId };
+    try { await startCallControl(); } finally { pendingCallSwitch = null; }
   }
   async function endCallControl({ silent = false } = {}) {
     const call = activeCallState;
