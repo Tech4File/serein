@@ -2340,7 +2340,10 @@
   }
   async function resolvePinnedCallDevice(userId, deviceId) {
     let contact = state.contacts.find(item => item.id === userId && !item.deleted && !item.blocked && !item.historyOnly);
-    if (!contact) { await refreshContacts(); contact = state.contacts.find(item => item.id === userId && !item.deleted && !item.blocked && !item.historyOnly); }
+    if (!contact || !contact.devices.some(device => device.id === deviceId)) {
+      await refreshContacts();
+      contact = state.contacts.find(item => item.id === userId && !item.deleted && !item.blocked && !item.historyOnly);
+    }
     if (!contact) {
       // Cross-contact group call co-participant: only allowed while this call is active
       // and the backend confirms both roster membership and zero mutual block.
@@ -2981,6 +2984,7 @@
     releaseCallLifecycle('media_failed');
     callDeadlines?.cancel(call.callId);
     const description = String(error?.message || 'Endpoint key setup failed.');
+    console.warn('Call setup failed:', description);
     const audioWasActive = !!callAudioSession?.started;
     setActiveCallStatus(audioWasActive ? 'MEDIA AUTHENTICATION FAILED · NOT CONNECTED' : 'CALL SETUP FAILED · NOT CONNECTED',
       audioWasActive ? `${description} Audio capture and playback are stopping; the signed call session will be ended.` : `${description} No call media was started.`);
@@ -2993,7 +2997,7 @@
     const terminal = { contactId: call.contactId, mediaKind: call.mediaMode || 1 };
     activeCallState = null; renderCallPreviewMinibar(); $('callStartControl').textContent = 'Start call request'; $('callStartControl').disabled = false;
     $('callPreviewAudio').disabled = false; $('callPreviewVideo').disabled = false;
-    showCallTerminal({ title: 'CALL SETUP FAILED', reason: description, canRetry: true, brief: true, ...terminal });
+    showCallTerminal({ title: 'CALL SETUP FAILED', reason: description, canRetry: true, ...terminal });
   }
   function callUuidBytes(value) {
     const text = String(value || '').replaceAll('-', '');
@@ -3543,12 +3547,18 @@
     }
   }
   async function startCallControl() {
-    const contact = state.contacts.find(item => item.id === state.selected?.id);
+    const selectedId = state.selected?.id;
+    let contact = state.contacts.find(item => item.id === selectedId);
     const button = $('callStartControl'), status = $('callControlStatus');
     if (!contact || contact.deleted || contact.blocked || contact.historyOnly) { status.textContent = 'Calls are available only in an active contact chat.'; return; }
     if (activeCallState) { status.textContent = 'A call-control session is already active.'; return; }
     const transportAvailability = window.SereinWebCallTransport?.availability?.();
     if (!transportAvailability?.ready) { status.textContent = transportAvailability?.reason || 'Browser calling is unavailable. No call was started.'; return; }
+    // Refresh contacts before reading eligible devices so a contact who just signed in on
+    // another device is invited immediately without closing and reopening the chat.
+    try { await refreshContacts(); } catch { }
+    contact = state.contacts.find(item => item.id === selectedId) || contact;
+    if (contact.deleted || contact.blocked || contact.historyOnly) { status.textContent = 'Calls are available only in an active contact chat.'; return; }
     const devices = (Array.isArray(contact.devices) ? contact.devices : []).filter(device => device?.id && device.id !== state.device?.id).map(device => device.id);
     if (!devices.length) { status.textContent = 'No eligible signed-in device is listed for this contact. Ask them to sign in, then retry.'; return; }
     const mode = callReadinessMode;

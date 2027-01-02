@@ -1274,6 +1274,12 @@ async fn issue_quic_call_ticket(State(state): State<AppState>, headers: HeaderMa
                 && push_provider::unix_now() < listener.not_after
         })
     {
+        warn!(
+            received_origin = ?headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
+            expected_origin = ?state.webtransport.as_ref().map(|l| l.origin.as_str()),
+            expired = state.webtransport.as_ref().is_some_and(|l| push_provider::unix_now() >= l.not_after),
+            "rejected browser session-ticket request: origin mismatch or expired WebTransport cert"
+        );
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "browser calling is unavailable for this origin",

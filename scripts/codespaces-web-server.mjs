@@ -38,12 +38,12 @@ function proxy(req, res, pathname) {
   const headers = { ...req.headers, host: `127.0.0.1:${apiPort}` };
   // GitHub Codespaces' Dev Tunnels proxy (Kestrel) rewrites the public HTTPS Origin
   // header to http://localhost:<port> before forwarding into the container. Restore
-  // only the configured SEREIN_WEBTRANSPORT_ORIGIN on the public binding endpoint
-  // (never on arbitrary paths or arbitrary third-party origins). Backend production
-  // verification remains strict.
+  // only the configured SEREIN_WEBTRANSPORT_ORIGIN on the two WebTransport admission
+  // endpoints (never on arbitrary paths or arbitrary third-party origins). Backend
+  // production verification remains strict.
   if (
     webTransportOrigin
-    && pathname === '/.well-known/serein/webtransport-binding'
+    && (pathname === '/.well-known/serein/webtransport-binding' || pathname === '/api/v1/quic/session-ticket')
     && (headers.origin === `http://localhost:${port}` || headers.origin === `http://127.0.0.1:${port}`)
   ) {
     const forwardedHost = String(headers['x-forwarded-host'] || headers['x-original-host'] || '').split(',')[0].trim();

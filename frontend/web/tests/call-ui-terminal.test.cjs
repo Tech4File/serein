@@ -24,7 +24,7 @@ test('an ended call always leaves a truthful terminal screen with a retry path',
   assert.match(app, /function showCallTerminal\(/);
   assert.match(app, /showCallTerminal\(\{\s*title:\s*'CALL ENDED'/);
   assert.match(app, /showCallTerminal\(\{\s*title:\s*label,\s*reason:\s*detail,\s*canRetry:\s*true,\s*\.\.\.terminal\s*\}\)/);
-  assert.match(app, /showCallTerminal\(\{\s*title:\s*'CALL SETUP FAILED',\s*reason:\s*description,\s*canRetry:\s*true,\s*brief:\s*true/);
+  assert.match(app, /showCallTerminal\(\{\s*title:\s*'CALL SETUP FAILED',\s*reason:\s*description,\s*canRetry:\s*true,\s*\.\.\.terminal\s*\}\)/);
   assert.match(app, /title:\s*'RECONNECT FAILED · CALL ENDED'/);
   // A brief failure display still checks that the terminal is visible before closing it.
   assert.match(app, /if\s*\(brief\)\s*setTimeout\(\(\)\s*=>\s*\{\s*if\s*\(callTerminalState\s*&&\s*\$\('callTerminal'\)\s*&&\s*!\$\('callTerminal'\)\.hidden\)\s*\{\s*callTerminalState\s*=\s*null;\s*clearCallPreview\(\);\s*\}\s*\},\s*1800\);/);

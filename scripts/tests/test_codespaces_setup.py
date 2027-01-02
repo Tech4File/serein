@@ -189,6 +189,11 @@ class CodespacesSetupTests(unittest.TestCase):
             with urllib.request.urlopen(wt_rewritten, timeout=2) as response:
                 self.assertEqual(response.status, 201)
                 self.assertEqual(json.load(response)["origin"], "https://codespace-5173.app.github.dev")
+            ticket_rewritten = urllib.request.Request(base + "/api/v1/quic/session-ticket", data=b'{"transport":"webtransport"}',
+                        headers={"Origin": f"http://localhost:{web_port}", "Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(ticket_rewritten, timeout=2) as response:
+                self.assertEqual(response.status, 201)
+                self.assertEqual(json.load(response)["origin"], "https://codespace-5173.app.github.dev")
             wt_bad_fwd = urllib.request.Request(base + "/.well-known/serein/webtransport-binding", data=b'{"challenge":"test"}',
                         headers={"Origin": f"http://localhost:{web_port}", "X-Forwarded-Host": "evil.example", "Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(wt_bad_fwd, timeout=2) as response:
