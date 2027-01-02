@@ -729,7 +729,7 @@
     $('settingUsername').textContent = `@${state.user.username}`; $('settingVerification').textContent = state.user.email_verified ? 'Verified' : 'Not verified';
     $('connectionCurrentOrigin').textContent = configuredApiBase(); $('connectionCurrentStatus').textContent = connectionStatusSummary(); $('settingRelay').textContent = state.socket?.readyState === WebSocket.OPEN ? 'Connected · secure WebSocket' : 'Disconnected · reconnecting'; setConnected();
     await syncMessageDeletions().catch(error => console.warn('Message deletion sync will retry', error)); const results = await Promise.allSettled([refreshContacts(), refreshContactRequests(), refreshBlocks(), refreshDevices(), loadLocalTimeline()]);
-    const failed = results.find(result => result.status === 'rejected'); if (failed) toast(`Account loaded; some details could not be refreshed: ${failed.reason?.message || 'service unavailable'}`); connectMessaging().catch(error => console.warn('Message service connection failed', error)); clearInterval(state.deletionSyncTimer); state.deletionSyncTimer = setInterval(() => { if (document.visibilityState === 'visible') syncMessageDeletions().catch(error => console.warn('Deletion sync will retry', error)); }, 60000); setTimeout(showWhatsNewIfNeeded, 250);
+    const failed = results.find(result => result.status === 'rejected'); if (failed) toast(`Account loaded; some details could not be refreshed: ${failed.reason?.message || 'service unavailable'}`); connectMessaging().catch(error => console.warn('Message service connection failed', error)); clearInterval(state.deletionSyncTimer); let contactRefreshTick = 0; state.deletionSyncTimer = setInterval(() => { if (document.visibilityState === 'visible') { refreshContacts().catch(() => { }); if ((++contactRefreshTick % 4) === 0) syncMessageDeletions().catch(error => console.warn('Deletion sync will retry', error)); } }, 15000); setTimeout(showWhatsNewIfNeeded, 250);
     // Foreground invites arrive only on an authenticated call session. Opening it never prompts for media.
     if (window.SereinWebCallTransport?.availability?.().ready) void ensureCallSession().catch(() => { });
   }
@@ -1145,6 +1145,11 @@
       }
     }
     if (speaker) speaker.hidden = !live;
+    const shell = $('callReadinessDialog')?.querySelector('.call-preview-shell');
+    if (shell) {
+      const videoLive = !!(live && activeCallState?.mediaMode === 2 && (callVideoMediaChannel || callRoomMedia?.videoProfile));
+      shell.dataset.videoLive = String(videoLive);
+    }
     if ($('callPreviewMessageDock')) $('callPreviewMessageDock').hidden = live;
   }
   let callReconnectTimer = 0;
@@ -1365,6 +1370,8 @@
     }
     const secLine = $('callSecurityLabel')?.closest('.call-stage-security');
     if (secLine) secLine.hidden = true;
+    const shell = $('callReadinessDialog')?.querySelector('.call-preview-shell');
+    if (shell) shell.dataset.videoLive = 'false';
     setCallMorePanel(false);
     $('callPreviewMode')?.classList?.add('is-hidden');
     block.hidden = false;
@@ -1729,7 +1736,7 @@
       if (callVideoMediaChannel && callVideoMediaChannel.cameraEnabled) {
         // Turning the camera off keeps the receive side alive: the peer keeps its video and this
         // device simply stops sending. Closing the whole plane is the end-of-call path.
-        const stopped = callVideoMediaChannel.setCameraEnabled(false);
+        const stopped = await callVideoMediaChannel.setCameraEnabled(false);
         paintCallDock();
         if (stopped) {
           $('callVideoLocalTile').hidden = true;
@@ -1738,7 +1745,7 @@
         return;
       }
       if (callVideoMediaChannel && !callVideoMediaChannel.cameraEnabled) {
-        const resumed = callVideoMediaChannel.setCameraEnabled(true);
+        const resumed = await callVideoMediaChannel.setCameraEnabled(true);
         paintCallDock();
         $('callControlStatus').textContent = resumed ? 'Camera resumed.' : 'The local camera track is no longer available.';
         return;
@@ -3008,7 +3015,7 @@
     callRosterState = null;
     if (callVideoStageView) { callVideoStageView.destroy(); callVideoStageView = null; }
     const stageMount = $('callVideoStage'); if (stageMount) stageMount.hidden = true;
-    const terminal = { contactId: call.contactId, mediaKind: call.mediaMode || 1 };
+    const terminal = { contactId: call.contactId, mediaKind: call.requestedMediaMode || call.mediaMode || 1 };
     activeCallState = null; renderCallPreviewMinibar();
     $('callAudioStart').disabled = true; $('callAudioStart').textContent = 'Retry audio';
     $('callStartControl').textContent = 'Start call request'; $('callStartControl').disabled = false;
@@ -3041,7 +3048,7 @@
       if (call.isCaller) await callSessionControl?.endCall({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) });
       else await callSessionControl?.leaveCall({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) });
     } catch { }
-    const terminal = { contactId: call.contactId, mediaKind: call.mediaMode || 1 };
+    const terminal = { contactId: call.contactId, mediaKind: call.requestedMediaMode || call.mediaMode || 1 };
     activeCallState = null; renderCallPreviewMinibar(); $('callStartControl').textContent = 'Start call request'; $('callStartControl').disabled = false;
     $('callPreviewAudio').disabled = false; $('callPreviewVideo').disabled = false;
     showCallTerminal({ title: 'CALL SETUP FAILED', reason: description, canRetry: true, ...terminal });
@@ -3112,8 +3119,8 @@
     if (pip) {
       const supported = document.pictureInPictureEnabled === true && typeof HTMLCanvasElement.prototype.captureStream === 'function'
         && typeof HTMLVideoElement.prototype.requestPictureInPicture === 'function';
-      pip.disabled = !callPipOutput && (!supported || !connected || !callVideoMediaChannel || !remote || remote.hidden);
-      pip.title = supported ? 'Show decoded remote video in picture-in-picture.' : 'Picture-in-picture is not supported by this browser.';
+      pip.disabled = !callPipOutput && (!supported || !connected || !activeCallState);
+      pip.title = supported ? 'Show this call in picture-in-picture.' : 'Picture-in-picture is not supported by this browser.';
       pip.querySelector('small').textContent = document.pictureInPictureElement ? 'Exit PiP' : 'PiP';
     }
     if (speaker) {
@@ -3142,11 +3149,13 @@
     if (callPipOutput) { await stopCallPip(); return; }
     if (document.pictureInPictureElement) return;
     const remote = $('callVideoRemoteCanvas'), tile = $('callVideoRemoteTile');
-    if (!activeCallState || !callVideoMediaChannel || !remote || tile?.hidden) {
-      toast('Picture-in-picture is available after a remote video frame decodes.');
+    const hasRemoteVideo = !!(callVideoMediaChannel && remote && tile && !tile.hidden);
+    if (!activeCallState || callLifecycle?.phase !== 'connected') {
+      toast('Picture-in-picture is available once the call is connected.');
       return;
     }
-    if (document.pictureInPictureEnabled !== true || typeof remote.captureStream !== 'function'
+    const probeCanvas = remote || document.createElement('canvas');
+    if (document.pictureInPictureEnabled !== true || typeof probeCanvas.captureStream !== 'function'
       || typeof HTMLVideoElement.prototype.requestPictureInPicture !== 'function') {
       toast('Picture-in-picture is not supported by this browser.');
       return;
@@ -3154,16 +3163,39 @@
     const video = document.createElement('video');
     video.muted = true; video.playsInline = true; video.autoplay = true;
     const canvas = document.createElement('canvas');
-    canvas.width = remote.width; canvas.height = remote.height;
+    canvas.width = hasRemoteVideo ? remote.width : 360;
+    canvas.height = hasRemoteVideo ? remote.height : 240;
     const context = canvas.getContext('2d');
     if (!context) throw new Error('Picture-in-picture canvas is unavailable.');
     const draw = () => {
-      if (!callVideoMediaChannel || tile.hidden) return;
-      try { context.drawImage(remote, 0, 0, canvas.width, canvas.height); } catch { }
+      if (!activeCallState) return;
+      if (callVideoMediaChannel && remote && tile && !tile.hidden) {
+        if (canvas.width !== remote.width || canvas.height !== remote.height) { canvas.width = remote.width; canvas.height = remote.height; }
+        try { context.drawImage(remote, 0, 0, canvas.width, canvas.height); } catch { }
+        return;
+      }
+      // Audio-only (or peer camera off) PiP card matching the floating call card style.
+      context.fillStyle = '#0d1e18';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      const name = String(activeCallState.name || 'Contact');
+      const initials = name.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(p => p[0] || '').join('').toUpperCase() || 'S';
+      const cx = canvas.width / 2, cy = canvas.height / 2 - 18;
+      context.fillStyle = '#255c4a';
+      context.beginPath(); context.arc(cx, cy, 40, 0, Math.PI * 2); context.fill();
+      context.fillStyle = '#e9fff5';
+      context.font = 'bold 28px system-ui, sans-serif';
+      context.textAlign = 'center'; context.textBaseline = 'middle';
+      context.fillText(initials, cx, cy);
+      context.font = '600 18px system-ui, sans-serif';
+      context.fillText(name.slice(0, 22), cx, cy + 58);
+      const elapsed = callLifecycle?.connectedElapsedMs;
+      context.fillStyle = '#a8dfc6';
+      context.font = 'bold 15px system-ui, sans-serif';
+      context.fillText(typeof elapsed === 'number' ? formatCallDuration(elapsed) : 'Connected', cx, cy + 82);
     };
     draw();
     const stream = canvas.captureStream(15);
-    const output = { video, canvas, stream, timer: setInterval(draw, 66) };
+    const output = { video, canvas, stream, timer: setInterval(draw, hasRemoteVideo ? 66 : 500) };
     callPipOutput = output;
     video.addEventListener('leavepictureinpicture', () => {
       if (callPipOutput !== output) return;
@@ -3208,7 +3240,7 @@
     const call = activeCallState;
     if (call.mediaMode === 2 && !call.videoAutoStartAttempted) {
       call.videoAutoStartAttempted = true;
-      void startCallVideoPlane().then(result => {
+      void startCallVideoPlane({ startCameraOff: !!call.startWithCameraOff }).then(result => {
         if (!result.started && activeCallState === call && !call.ending && callLifecycle?.phase === 'connected') {
           $('callControlStatus').textContent = `Audio connected; video unavailable: ${result.reason}`;
           toast($('callControlStatus').textContent);
@@ -3654,7 +3686,7 @@
       callRosterState = null;
       if (callVideoStageView) { callVideoStageView.destroy(); callVideoStageView = null; }
       const stageMount = $('callVideoStage'); if (stageMount) stageMount.hidden = true;
-      activeCallState = { callId, contactId: contact.id, name: contact.name || contact.username, mediaMode: mode, recipientDeviceId, invitedDeviceIds: devices, isCaller: true, requestSent: false, membershipEpoch: 1, status: 'CALLING · REQUEST SENT' };
+      activeCallState = { callId, contactId: contact.id, name: contact.name || contact.username, mediaMode: mode, requestedMediaMode: mode, recipientDeviceId, invitedDeviceIds: devices, isCaller: true, requestSent: false, membershipEpoch: 1, status: 'CALLING · REQUEST SENT' };
       resetCallMediaEvidence();
       await ensureCallLifecycle(callId);
       callPreviewState = { ...(callPreviewState || {}), contactId: contact.id, name: contact.name || contact.username, mediaKind: mode, callId, minimized: false };
@@ -3683,7 +3715,7 @@
    * is the endpoint media negotiable, does this browser actually have capture, encoder and a
    * canvas. A failure returns a reason and never a half-built pipeline.
    */
-  async function startCallVideoPlane() {
+  async function startCallVideoPlane({ startCameraOff = false } = {}) {
     const call = activeCallState;
     if (!call) return { started: false, reason: 'There is no active call to carry video.' };
     const transport = callSessionTransport, handshake = callHandshakeCoordinator, control = callSessionControl;
@@ -3740,8 +3772,9 @@
         callRemoteVideoTimeout = setTimeout(() => {
           if (!isCurrent() || !remoteTile) return;
           remoteTile.hidden = true;
+          void channel?.requestKeyframe?.(2).catch?.(() => { });
           void stopCallPip();
-        }, 4000);
+        }, 6500);
       }
       if (typeof detail === 'string' && detail) $('callControlStatus').textContent = detail;
       // Capture-level failures reach the page only through this hook. Saying "camera off" here
@@ -3775,14 +3808,17 @@
         // The local preview draws only frames that were captured; if capture never starts,
         // nothing draws and the label keeps saying the camera is off.
         onLocalFrame: drawLocal,
+        startCameraOff,
       });
       if (!isCurrent()) throw new Error('Video setup was cancelled.');
       // Register before awaiting authorization so the poll loop can deliver both track replies.
       callVideoMediaChannel = channel;
+      paintCallDock();
       await channel.start();
       if (!isCurrent()) throw new Error('Video setup was cancelled.');
       if (stage) { stage.hidden = false; }
-      if (localLabel) localLabel.textContent = localFrames > 0 ? 'Your camera' : 'Starting camera…';
+      if (localLabel) localLabel.textContent = startCameraOff ? 'Your camera is off' : (localFrames > 0 ? 'Your camera' : 'Starting camera…');
+      if (localTile && startCameraOff) localTile.hidden = true;
       paintCallDock();
       status(null, 'Camera ready. Remote video appears after a peer frame decodes.');
       return { started: true, channel };
@@ -3892,7 +3928,7 @@
       const stageMount = $('callVideoStage'); if (stageMount) stageMount.hidden = true;
       $('callAudioStart').disabled = true; $('callAudioStart').textContent = 'Retry audio';
       button.textContent = 'Start call request'; $('callPreviewAudio').disabled = false; $('callPreviewVideo').disabled = false;
-      showCallTerminal({ title: 'CALL ENDED', reason: 'You ended this call. Capture, playback, endpoint media handles, and the shared call lifecycle were stopped.', canRetry: true, contactId: call.contactId, mediaKind: call.mediaMode || 1 });
+      showCallTerminal({ title: 'CALL ENDED', reason: 'You ended this call. Capture, playback, endpoint media handles, and the shared call lifecycle were stopped.', canRetry: true, contactId: call.contactId, mediaKind: call.requestedMediaMode || call.mediaMode || 1 });
     } catch (error) {
       if (activeCallState !== call) return;
       clearCallHandshake(call.callId);
@@ -3914,7 +3950,11 @@
     let call = null;
     try {
       const wantsVideo = allowVideo === null ? invite.media_mode === 'video' : !!allowVideo;
-      const answerMode = invite.media_mode === 'video' && wantsVideo && await probeWebCallVideo() ? 2 : 1;
+      const canVideo = invite.media_mode === 'video' && await probeWebCallVideo();
+      // Answering a video invite with the audio button keeps the call video-capable
+      // (so you still see the caller's video), with only *your* camera starting off.
+      const answerMode = canVideo ? 2 : 1;
+      const startWithCameraOff = canVideo && !wantsVideo;
       const control = await ensureCallSession();
       if (incomingCallState !== invite || activeCallState) return;
       if (!window.SereinCallPermissions?.requestCapture) throw new Error('The browser permission module is unavailable.');
@@ -3928,6 +3968,8 @@
         contactId: contact.id,
         name: invite.groupInvite ? `Group call (${invite.participants.length} people)` : (contact.name || contact.username),
         mediaMode: answerMode,
+        requestedMediaMode: invite.media_mode === 'video' ? 2 : 1,
+        startWithCameraOff,
         callerDeviceId: invite.caller_device_id,
         isCaller: false,
         isGroupInvitee: !!invite.groupInvite,

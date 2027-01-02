@@ -165,6 +165,7 @@
     let sending = true;
     let sendGeneration = 0;
     let lastKeyframeRequestAt = -Infinity;
+    let lastCompletedFrameAt = time();
     // Track authorization, mirroring the audio session: the relay only relays objects on a
     // track it authorized for this device, so publishing before `publish_ok` would be dropped
     // without a word. Both directions are requested before a camera is opened.
@@ -417,7 +418,14 @@
           return false;
         }
         const complete = reassembler.push({ objectId: live ? BigInt(event.object_id) : event.object_id, payload: packet });
-        if (!complete) { stats.fragmentsIgnored += 1; return true; }
+        if (!complete) {
+          stats.fragmentsIgnored += 1;
+          if (live && time() - lastCompletedFrameAt > 1500) {
+            void requestKeyframe('after_failure').catch(() => {});
+          }
+          return true;
+        }
+        lastCompletedFrameAt = time();
         let clear;
         try {
           clear = open.decryptEncodedFrame(complete);

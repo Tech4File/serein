@@ -1063,6 +1063,50 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { border-radiu
    group grid with an optional spotlight. Every remote surface is a placeholder in this build,
    so the placeholders are styled as deliberate cards, not as broken video. */
 
+.call-preview-shell[data-video-live="true"] .call-video-stage {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background: #07110e;
+}
+
+.call-preview-shell[data-video-live="true"] .call-video-remote-tile {
+  position: absolute;
+  inset: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: #07110e;
+}
+
+.call-preview-shell[data-video-live="true"] .call-video-remote-tile canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.call-preview-shell[data-video-live="true"] .call-video-local-tile {
+  position: absolute;
+  right: 14px;
+  bottom: 104px;
+  width: min(28%, 126px);
+  aspect-ratio: 3 / 4;
+  border-radius: 14px;
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  z-index: 12;
+}
+
+.call-preview-shell[data-video-live="true"] .call-video-local-tile canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
 .call-video-stage {
   display: flex;
   flex-direction: column;

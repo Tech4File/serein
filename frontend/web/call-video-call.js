@@ -77,8 +77,10 @@
     onLocalFrame = null,
     onSentFrame = () => {},
     onDecodedFrame = () => {},
+    startCameraOff = false,
     now,
   } = {}) {
+    const optsStartCameraOff = !!startCameraOff;
     if (!core || typeof core.frameVideoPayload !== 'function')
       throw new TypeError('The shared video plane core is required.');
     if (!handshake || typeof handshake.mediaSession !== 'function')
@@ -153,7 +155,8 @@
 
     let capture;
     let starting;
-    let cameraEnabled = true;
+    let captureStarted = false;
+    let cameraEnabled = !optsStartCameraOff;
     try {
       capture = await Capture.createVideoCapture({
       onStatus,
@@ -202,17 +205,36 @@
         try {
           await link.prepare();
           if (closed) throw new Error('The video call is closed.');
-          await capture.start();
-          if (closed) throw new Error('The video call is closed.');
+          if (cameraEnabled) {
+            await capture.start();
+            captureStarted = true;
+            if (closed) throw new Error('The video call is closed.');
+          } else {
+            link.setSending(false);
+          }
           return true;
         } catch (error) { stop(); throw error; }
       })();
       return starting;
     }
 
-    function setCameraEnabled(enabled) {
-      if (closed || !capture.setEnabled?.(enabled)) return false;
-      cameraEnabled = !!enabled;
+    async function setCameraEnabled(enabled) {
+      if (closed) return false;
+      const want = !!enabled;
+      if (want && !captureStarted) {
+        try {
+          await capture.start();
+          if (closed) return false;
+          captureStarted = true;
+          cameraEnabled = true;
+          link.setSending(true);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      if (!capture.setEnabled?.(want)) return false;
+      cameraEnabled = want;
       link.setSending(cameraEnabled);
       return true;
     }
@@ -255,7 +277,7 @@
       try { renderer.close(); } catch { /* already closed */ }
     }
 
-    return Object.freeze({ start, receiveObject, receiveControl, stats: snapshot, stop,
+    return Object.freeze({ start, receiveObject, receiveControl, requestKeyframe: reason => link.requestKeyframe(reason), stats: snapshot, stop,
       handleTrackEvent, setCameraEnabled,
       get cameraEnabled() { return cameraEnabled && !closed; } });
   }
@@ -395,8 +417,10 @@
     VideoDecoderCtor = global.VideoDecoder,
     EncodedVideoChunkCtor = global.EncodedVideoChunk,
     onStatus = () => {},
+    startCameraOff = false,
     now,
   } = {}) {
+    const optsStartCameraOff = !!startCameraOff;
     if (!core || typeof core.frameVideoPayload !== 'function')
       throw new TypeError('The shared video plane core is required.');
     if (!handshake || typeof handshake.mediaSession !== 'function')

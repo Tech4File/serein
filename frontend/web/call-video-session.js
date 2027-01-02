@@ -34,9 +34,9 @@
     width: 640,
     height: 480,
     framesPerSecond: 15,
-    bitrate: 300_000,
+    bitrate: 220_000,
     maxFrameBytes: 96 * 1024,
-    keyframeInterval: 120,
+    keyframeInterval: 45,
   });
 
   const H264_PROFILE = Object.freeze({
@@ -46,9 +46,9 @@
     width: 640,
     height: 480,
     framesPerSecond: 15,
-    bitrate: 400_000,
+    bitrate: 220_000,
     maxFrameBytes: 64 * 1024,
-    keyframeInterval: 15,
+    keyframeInterval: 45,
   });
 
   const PROFILES = Object.freeze({
@@ -554,7 +554,7 @@
                 ? normalizeH264KeyframePayload(raw, desc || cachedAvcc)
                 : normalizeH264DeltaPayload(raw);
               if (!payload || payload.length > activeProfile.maxFrameBytes) {
-                pendingKeyframe = true;
+                if (!keyframe) pendingKeyframe = true;
                 return;
               }
             }
@@ -573,8 +573,9 @@
           }
           sendFrame(framed);
         },
-        error: () => {
+        error: error => {
           if (closed) return;
+          if (typeof global.console?.warn === 'function') global.console.warn('Video encoder error:', error?.message || error);
           // An encoder failure means the local sender is dead; ask for a keyframe so the
           // stream restarts cleanly when a new encoder is configured.
           pendingKeyframe = true;
@@ -591,7 +592,7 @@
     function encodeFrame(videoFrame, { forceKeyframe = false } = {}) {
       ensureOpen();
       if (!encoderConfigured) buildEncoder();
-      const periodic = isH264 && framesSinceKeyframe >= activeProfile.keyframeInterval;
+      const periodic = framesSinceKeyframe >= activeProfile.keyframeInterval;
       const keyFrame = forceKeyframe || pendingKeyframe || periodic;
       encoder.encode(videoFrame, { keyFrame });
       return keyFrame;
@@ -632,10 +633,23 @@
             if (!buildDecoder(parsed)) return 'refused';
           } else if (!decoder || !decoderConfigured) {
             stats.droppedDeltas += 1;
+            requestKeyframe('after_failure');
             return 'dropped';
           }
         } else if (!decoder || !decoderConfigured) {
+          if (!gated.keyframe) {
+            stats.droppedDeltas += 1;
+            requestKeyframe('after_failure');
+            return 'dropped';
+          }
           buildDecoder();
+        }
+        if (decoder && typeof decoder.decodeQueueSize === 'number' && decoder.decodeQueueSize > 8) {
+          stats.decodeFailures += 1;
+          decoderConfigured = false;
+          try { receiver.noteDecodeFailure(); } catch { /* receiver already closed */ }
+          requestKeyframe('after_failure');
+          return 'dropped';
         }
         const timestamp = Number.isSafeInteger(wireTimestampUs) && wireTimestampUs >= 0
           ? wireTimestampUs

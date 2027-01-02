@@ -30,10 +30,10 @@ dialog{width:min(410px,calc(100% - 28px));border:1px solid var(--border-strong);
    than a dark rectangle pasted onto it. */
 #callReadinessDialog.call-preview-dialog,#callIncomingDialog.call-preview-dialog{width:min(440px,calc(100% - 24px));height:auto;min-height:min(520px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);padding:0;overflow:hidden;border:1px solid var(--call-border);border-radius:26px;background:var(--call-bg);color:var(--call-text);box-shadow:0 28px 90px #06101d55}
 .call-preview-shell{position:relative;display:flex;flex-direction:column;min-height:min(520px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);overflow-y:auto;overscroll-behavior:contain;background:var(--call-bg);background-image:var(--call-pattern);color:var(--call-text)}
-.call-stage-header{display:grid;grid-template-columns:auto 1fr auto;align-items:start;gap:10px;min-height:56px;padding:calc(10px + env(safe-area-inset-top)) 14px 6px}
-.call-stage-identity{min-width:0;display:grid;gap:2px;justify-items:start;padding-top:2px}
-.call-stage-label{padding:0;border:0;background:none;color:var(--call-muted);font-size:10px;font-weight:800;letter-spacing:.13em;text-transform:uppercase}
-.call-stage-timer{margin:0;color:var(--call-text);font-size:13px;font-variant-numeric:tabular-nums;letter-spacing:.02em}
+.call-stage-header{display:grid;grid-template-columns:38px 1fr auto;align-items:center;gap:10px;min-height:56px;padding:calc(10px + env(safe-area-inset-top)) 14px 6px}
+.call-stage-identity{min-width:0;display:grid;gap:2px;justify-items:center;text-align:center;padding-top:2px}
+.call-stage-label{padding:0;border:0;background:none;color:var(--call-muted);font-size:10px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;text-align:center}
+.call-stage-timer{margin:0;color:var(--call-text);font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:.04em;text-align:center}
 .call-stage-header-actions{display:flex;gap:8px}
 .call-stage-icon{width:38px;height:38px;display:grid;place-items:center;padding:0;border:0;border-radius:50%;background:var(--call-controlbg);color:var(--call-text)}
 .call-stage-icon svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
@@ -41,6 +41,17 @@ dialog{width:min(410px,calc(100% - 28px));border:1px solid var(--border-strong);
 .call-stage-security{display:flex;align-items:center;justify-content:center;gap:6px;margin:0 0 12px;color:var(--call-muted);font-size:11px}
 .call-stage-security[hidden]{display:none!important}
 .call-stage-dock[hidden]{display:none!important}
+.call-preview-shell[data-video-live="true"]{background:#07110e;background-image:none;color:#f3fff8;height:min(760px,calc(100dvh - 24px));overflow:hidden}
+.call-preview-shell[data-video-live="true"] .call-stage-header{position:absolute;top:0;left:0;right:0;z-index:15;padding:calc(12px + env(safe-area-inset-top)) 14px 18px;background:linear-gradient(180deg,rgba(4,12,9,0.82),rgba(4,12,9,0))}
+.call-preview-shell[data-video-live="true"] .call-stage-label,.call-preview-shell[data-video-live="true"] .call-stage-timer{color:#f3fff8;text-shadow:0 1px 4px rgba(0,0,0,0.65)}
+.call-preview-shell[data-video-live="true"] .call-stage-icon{background:rgba(255,255,255,0.18);color:#fff;backdrop-filter:blur(8px)}
+.call-preview-shell[data-video-live="true"] .call-stage-body{position:relative;flex:1;min-height:0;padding:0;justify-content:stretch;align-items:stretch}
+.call-preview-shell[data-video-live="true"] .call-stage-security,.call-preview-shell[data-video-live="true"] #callPreviewAvatar,.call-preview-shell[data-video-live="true"] #callPreviewContact,.call-preview-shell[data-video-live="true"] #callPreviewModeNote,.call-preview-shell[data-video-live="true"] #callControlStatus{display:none!important}
+.call-preview-shell[data-video-live="true"] .call-stage-dock{position:absolute;left:0;right:0;bottom:0;z-index:15;background:linear-gradient(0deg,rgba(4,12,9,0.86),rgba(4,12,9,0.35),transparent);border-radius:0;padding-top:18px}
+.call-preview-shell[data-video-live="true"] .call-stage-dock-button{background:rgba(255,255,255,0.18);color:#fff;backdrop-filter:blur(8px)}
+.call-preview-shell[data-video-live="true"] .call-stage-dock-button[aria-pressed="true"]{background:#f3fff8;color:#0b1c15}
+.call-preview-shell[data-phase="connected"] #callControlStatus{display:none}
+@media(max-width:520px){.call-preview-shell[data-video-live="true"]{height:100dvh}}
 .call-stage-security svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .call-stage-avatar{width:min(168px,38vw);aspect-ratio:1;display:grid;place-items:center;border-radius:50%;background:var(--call-avatar);color:var(--call-avatartext);box-shadow:0 16px 48px #00000030}
 .call-stage-avatar span{font-size:clamp(38px,11vw,54px);font-weight:600;letter-spacing:.03em}
