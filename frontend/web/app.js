@@ -1122,26 +1122,40 @@
     if (mute) mute.hidden = !live;
     if (camera) {
       camera.hidden = !live;
-      // The camera control is real only for a video-mode call whose endpoint handshake
-      // negotiated kind 2 (or a Web-only VP8 room). Everything else keeps it disabled.
+      // The camera control is real for a video-mode call whose endpoint handshake negotiated
+      // kind 2 (or a Web-only VP8 room), AND on a connected 1:1 audio-only call it offers a
+      // fresh encrypted video-call switch carrying the call timer forward.
       const inRoom = !!callRoomSession?.committed;
+      const canSwitchAudioToVideo = !inRoom && activeCallState?.mediaMode === 1
+        && callLifecycle?.phase === 'connected' && !activeCallState.ending;
       const videoCall = inRoom
         ? (callRoomMedia?.videoProfile === 1 && callLifecycle?.phase === 'connected' && !activeCallState.ending)
         : (activeCallState?.mediaMode === 2 && activeCallState.endpointSetupVerified
           && callLifecycle?.phase === 'connected' && !activeCallState.ending);
       const camOn = inRoom ? !!callRoomMedia?.cameraEnabled : !!callVideoMediaChannel?.cameraEnabled;
-      camera.disabled = !videoCall || !!callVideoStarting;
+      camera.disabled = (!videoCall && !canSwitchAudioToVideo) || !!callVideoStarting;
       camera.setAttribute('aria-disabled', String(camera.disabled));
-      camera.setAttribute('aria-pressed', String(camOn && !callVideoStarting));
-      camera.title = videoCall ? 'Turn the camera on or off for this call' : (inRoom ? 'Group video is enabled only for Web-only VP8 rooms' : 'Video is not negotiated on this call');
+      camera.setAttribute('aria-pressed', String(videoCall && camOn && !callVideoStarting));
+      camera.title = videoCall
+        ? 'Turn the camera on or off for this call'
+        : canSwitchAudioToVideo
+          ? 'Switch to a fresh encrypted video call (keeps call timer)'
+          : (inRoom ? 'Group video is enabled only for Web-only VP8 rooms' : 'Video is not negotiated on this call');
       camera.setAttribute('aria-label', videoCall
         ? (camOn ? 'Camera on. Turn the camera off' : 'Camera off. Turn the camera on')
-        : 'Camera, unavailable on this call');
+        : canSwitchAudioToVideo
+          ? 'Switch to video call'
+          : 'Camera, unavailable on this call');
       const camSvg = camera.querySelector('svg');
       if (camSvg) {
         camSvg.innerHTML = (videoCall && camOn && !callVideoStarting)
           ? '<rect x="3" y="6" width="12" height="12" rx="3"/><path d="M15 10.5 21 7v10l-6-3.5z"/>'
           : '<rect x="3" y="6" width="12" height="12" rx="3"/><path d="M15 10.5 21 7v10l-6-3.5zM3 3l18 18"/>';
+      }
+      const modeToggle = $('callPreviewModeToggle');
+      if (modeToggle) {
+        modeToggle.hidden = !canSwitchAudioToVideo;
+        modeToggle.disabled = !canSwitchAudioToVideo;
       }
     }
     if (speaker) speaker.hidden = !live;
@@ -1273,7 +1287,14 @@
         }
         return;
       }
-      if (activeCallState?.callId === callId) await failEndpointCallSetup(new Error('Authenticated endpoint setup did not complete within 60 seconds.'));
+      if (activeCallState?.callId === callId) {
+        if (callLifecycle?.phase === 'connected' || callRoomSession?.committed) {
+          callRoomSession?.abortStage();
+          setActiveCallStatus('ROOM UPGRADE TIMED OUT · CALL CONTINUES', 'The invited participant did not finish setup within 60 seconds. Your current call continues.');
+          return;
+        }
+        await failEndpointCallSetup(new Error('Authenticated endpoint setup did not complete within 60 seconds.'));
+      }
     }
   });
   let incomingRingtone = null;
@@ -1474,7 +1495,13 @@
     if (miniTitle) miniTitle.textContent = `${callPreviewState.mediaKind === 2 ? 'Video call' : 'Audio call'} · ${callPreviewState.name}`;
     if (miniDetail) {
       const miniLabel = typeof shortCallHeaderLabel === 'function' ? shortCallHeaderLabel(activeCallState.status) : activeCallState.status;
-      miniDetail.textContent = `${miniLabel}${callStagePhase() === 'connected' && typeof elapsed === 'number' ? ` · ${formatCallDuration(elapsed)}` : ''}`;
+      miniDetail.textContent = `${miniLabel}${callStagePhase() === 'connected' && typeof elapsed === 'number' ? ` · ${formatCallDuration(elapsed + (activeCallState.carryElapsedMs || 0))}` : ''}`;
+    }
+    const miniTimer = $('callPreviewMiniTimer');
+    if (miniTimer) {
+      const showTimer = callStagePhase() === 'connected' && typeof elapsed === 'number';
+      miniTimer.hidden = !showTimer;
+      if (showTimer) miniTimer.textContent = formatCallDuration(elapsed + (activeCallState.carryElapsedMs || 0));
     }
     if (miniResume) miniResume.textContent = 'Return to call';
     if (miniDismiss) { miniDismiss.textContent = 'End'; miniDismiss.setAttribute('aria-label', 'End active call'); }
@@ -1869,6 +1896,10 @@
         const resumed = await callVideoMediaChannel.setCameraEnabled(true);
         paintCallDock();
         $('callControlStatus').textContent = resumed ? 'Camera resumed.' : 'The local camera track is no longer available.';
+        return;
+      }
+      if (!callRoomSession?.committed && activeCallState?.mediaMode === 1 && callLifecycle?.phase === 'connected' && !activeCallState.ending) {
+        await switchAudioCallToVideo();
         return;
       }
       const call = activeCallState;
@@ -3216,11 +3247,18 @@
   function startCallDuration() {
     stopCallDuration();
     const paint = () => {
-      const elapsed = callLifecycle?.connectedElapsedMs;
+      const raw = callLifecycle?.connectedElapsedMs;
+      const elapsed = typeof raw === 'number' ? raw + (activeCallState?.carryElapsedMs || 0) : null;
       const time = $('callPreviewTime');
       if (time && typeof elapsed === 'number') time.textContent = formatCallDuration(elapsed);
       const mini = $('callPreviewMiniDetail');
       if (mini && typeof elapsed === 'number' && activeCallState) mini.textContent = `Connected · ${formatCallDuration(elapsed)} · tap Return to call.`;
+      const miniTimer = $('callPreviewMiniTimer');
+      if (miniTimer) {
+        const showTimer = typeof elapsed === 'number' && callStagePhase() === 'connected';
+        miniTimer.hidden = !showTimer;
+        if (showTimer) miniTimer.textContent = formatCallDuration(elapsed);
+      }
     };
     paint();
     callDurationTimer = setInterval(paint, 1000);
@@ -3713,7 +3751,6 @@
       setActiveCallStatus('RINGING · INVITE DELIVERED', `The hub authorized this call and delivered the signed request to ${activeCallState.name}'s pinned device. Waiting for an answer; no audio is connected.`);
     } else if (event.kind === 'participant_connecting') {
       stopOutgoingRingback();
-      callDeadlines?.arm(event.call_id, 'setup');
       activeCallState.participants = event.participants;
       if (event.media_mode === 'audio' && activeCallState.mediaMode === 2) {
         activeCallState.mediaMode = 1;
@@ -3722,7 +3759,14 @@
       }
       const joinedCount = Array.isArray(event.participants) ? event.participants.filter(p => p?.joined).length : 0;
       const acceptedPending = Array.isArray(event.participants) ? event.participants.filter(p => !p?.joined && p?.device_id).length : 0;
-      if (activeCallState.isGroupInvitee || (joinedCount >= 2 && acceptedPending >= 1) || callRoomSession?.committed) {
+      const isGroupUpgrade = !activeCallState.isGroupInvitee
+        && ((joinedCount >= 2 && acceptedPending >= 1) || !!callRoomSession?.committed);
+      if (isGroupUpgrade) {
+        if (callDeadlines?.active?.callId === event.call_id && callDeadlines.active.phase === 'setup') callDeadlines.cancel(event.call_id);
+      } else {
+        callDeadlines?.arm(event.call_id, 'setup');
+      }
+      if (activeCallState.isGroupInvitee || isGroupUpgrade) {
         setActiveCallStatus('UPGRADING ROOM · STAGING KEYS', 'A new participant accepted. Staging the sender-key room epoch over authenticated QUIC/MOQT while the active call continues.');
         void maybeStartRoomUpgrade(activeCallState, event);
         return;
@@ -3850,8 +3894,8 @@
       if (pendingMicrophonePrompt === controller) pendingMicrophonePrompt = null;
     }
   }
-  async function startCallControl() {
-    const selectedId = state.selected?.id;
+  async function startCallControl({ carryElapsedMs = 0, targetContactId = null } = {}) {
+    const selectedId = targetContactId || state.selected?.id;
     let contact = state.contacts.find(item => item.id === selectedId);
     const button = $('callStartControl'), status = $('callControlStatus');
     if (!contact || contact.deleted || contact.blocked || contact.historyOnly) { status.textContent = 'Calls are available only in an active contact chat.'; return; }
@@ -3892,7 +3936,7 @@
       callRosterState = null;
       if (callVideoStageView) { callVideoStageView.destroy(); callVideoStageView = null; }
       const stageMount = $('callVideoStage'); if (stageMount) stageMount.hidden = true;
-      activeCallState = { callId, contactId: contact.id, name: contact.name || contact.username, mediaMode: mode, requestedMediaMode: mode, recipientDeviceId, invitedDeviceIds: devices, isCaller: true, requestSent: false, membershipEpoch: 1, status: 'CALLING · REQUEST SENT' };
+      activeCallState = { callId, contactId: contact.id, name: contact.name || contact.username, mediaMode: mode, requestedMediaMode: mode, carryElapsedMs: Math.max(0, Number(carryElapsedMs) || 0), recipientDeviceId, invitedDeviceIds: devices, isCaller: true, requestSent: false, membershipEpoch: 1, status: 'CALLING · REQUEST SENT' };
       resetCallMediaEvidence();
       await ensureCallLifecycle(callId);
       callPreviewState = { ...(callPreviewState || {}), contactId: contact.id, name: contact.name || contact.username, mediaKind: mode, callId, minimized: false };
@@ -4102,7 +4146,24 @@
       }
     } finally { button.disabled = false; }
   }
-  async function endCallControl() {
+  async function switchAudioCallToVideo() {
+    const call = activeCallState;
+    if (!call || call.ending || call.mediaMode !== 1 || callRoomSession?.committed || callLifecycle?.phase !== 'connected') return;
+    if (!await probeWebCallVideo()) {
+      toast('This browser does not support video calling.');
+      return;
+    }
+    const carryElapsedMs = (call.carryElapsedMs || 0) + (callLifecycle?.connectedElapsedMs || 0);
+    setCallMorePanel(false);
+    setActiveCallStatus('SWITCHING TO VIDEO…', 'Starting a fresh encrypted video call while keeping your call timer.');
+    await endCallControl({ silent: true });
+    if (activeCallState) return;
+    setCallPreviewMode(2);
+    paintCallStagePhase();
+    paintCallDock();
+    await startCallControl({ carryElapsedMs, targetContactId: call.contactId });
+  }
+  async function endCallControl({ silent = false } = {}) {
     const call = activeCallState;
     const button = $('callStartControl'), status = $('callControlStatus');
     if (!call || call.ending) return;
@@ -4134,7 +4195,7 @@
       const stageMount = $('callVideoStage'); if (stageMount) stageMount.hidden = true;
       $('callAudioStart').disabled = true; $('callAudioStart').textContent = 'Retry audio';
       button.textContent = 'Start call request'; $('callPreviewAudio').disabled = false; $('callPreviewVideo').disabled = false;
-      showCallTerminal({ title: 'CALL ENDED', reason: 'You ended this call. Capture, playback, endpoint media handles, and the shared call lifecycle were stopped.', canRetry: true, contactId: call.contactId, mediaKind: call.requestedMediaMode || call.mediaMode || 1 });
+      if (!silent) showCallTerminal({ title: 'CALL ENDED', reason: 'You ended this call. Capture, playback, endpoint media handles, and the shared call lifecycle were stopped.', canRetry: true, contactId: call.contactId, mediaKind: call.requestedMediaMode || call.mediaMode || 1 });
     } catch (error) {
       if (activeCallState !== call) return;
       clearCallHandshake(call.callId);
@@ -4370,6 +4431,7 @@
     $('callPreviewPip').addEventListener('click', () => { void toggleCallPip(); });
     $('callPreviewSpeaker').addEventListener('click', () => { toast('Use your browser or operating system audio output picker. A web call cannot force speakerphone routing.'); });
     $('callPreviewCamera').addEventListener('click', () => { if (!$('callPreviewCamera').disabled) void onCallStageControl('camera'); });
+    $('callPreviewModeToggle')?.addEventListener('click', () => { if (!$('callPreviewModeToggle').disabled) void switchAudioCallToVideo(); });
     $('callPreviewMessageDock').addEventListener('click', () => { closeCallReadinessSurface(); closeContactProfilePanel(); el.messageInput.focus(); }); $('callPreviewResume').addEventListener('click', () => resumeCallReadiness().catch(error => toast(`Call could not be reopened: ${error.message}`))); $('callPreviewDismiss').addEventListener('click', dismissMinimizedCall); $('callStartControl').addEventListener('click', () => activeCallState ? endCallControl() : startCallControl()); $('callAudioStart').addEventListener('click', startCallAudio); $('callAnswerIncoming').addEventListener('click', () => { void answerIncomingCall({ allowVideo: false }); }); $('callAnswerIncomingVideo')?.addEventListener('click', () => { void answerIncomingCall({ allowVideo: true }); }); $('callDeclineIncoming').addEventListener('click', declineIncomingCall);
     const cleanupOnUnload = () => {
       try { stopCallVideoPlane(); } catch { }

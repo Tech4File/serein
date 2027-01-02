@@ -1633,3 +1633,5 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { border-radiu
 .call-roster-badge { padding: 3px 7px; border-radius: 999px; background: var(--workspace-surface); border: 1px solid var(--workspace-border); color: var(--workspace-muted); font-size: .65rem; font-weight: 680; white-space: nowrap; }
 .call-roster-badge.is-live { background: var(--workspace-accent-soft); border-color: color-mix(in srgb, var(--workspace-accent) 30%, var(--workspace-border)); color: var(--workspace-accent); }
 .call-roster-badge.is-warn { background: color-mix(in srgb, #d97706 16%, var(--workspace-surface)); border-color: color-mix(in srgb, #d97706 38%, var(--workspace-border)); color: #b45309; }
+.call-preview-mini-timer { flex: 0 0 auto; padding: 3px 8px; border-radius: 999px; background: color-mix(in srgb, var(--workspace-accent) 18%, transparent); color: inherit; font-size: .72rem; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.call-preview-mini-timer[hidden] { display: none !important; }

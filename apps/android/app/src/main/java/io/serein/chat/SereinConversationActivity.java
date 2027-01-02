@@ -353,6 +353,10 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             setCallStatus("Incoming invitation reached the 120-second ring deadline; signed decline sent through the hub.");return;
         }
         if(activeControlCallId==null||!activeControlCallId.equals(callId))return;
+        if(phase==2&&(callMediaConnected||callReconnecting)){
+            setCallStatus("An invited contact did not finish setup within 60 seconds. Your existing call continues.");
+            return;
+        }
         String reason=phase==1?"No eligible device answered within 120 seconds.":"Authenticated endpoint setup did not complete within 60 seconds.";
         if(callController!=null&&activeControlPeerDeviceId!=null){
             if(activeControlCallIsCaller)callController.endCall(callId,activeControlMembershipEpoch,activeControlPeerDeviceId);
@@ -433,10 +437,20 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         switch(kind){
             case "calling": setCallStatus("Ringing\u2026 the hub authorized this call and delivered the invitation to the pinned recipient device. Waiting for an answer; Connected appears only after encrypted audio is verified in both directions.");updateCallLiveBanner("Ringing…",false);break;
             case "participant_connecting":
-                armAndroidCallDeadline(activeControlCallId,2);
                 JSONArray participants=event.optJSONArray("participants");
-                for(int i=0;participants!=null&&i<participants.length();i++){JSONObject p=participants.optJSONObject(i);if(p!=null&&peerUser.equals(p.optString("user_id"))&&!p.isNull("device_id"))activeControlPeerDeviceId=p.optString("device_id");}
-                setCallStatus("Recipient accepted · awaiting authenticated endpoint setup. No call is Connected until bidirectional media is verified.");break;
+                int joinedCount=0,acceptedPending=0;
+                for(int i=0;participants!=null&&i<participants.length();i++){
+                    JSONObject p=participants.optJSONObject(i);
+                    if(p==null)continue;
+                    if(p.optBoolean("joined"))joinedCount++;
+                    else if(!p.isNull("device_id"))acceptedPending++;
+                    if(peerUser.equals(p.optString("user_id"))&&!p.isNull("device_id"))activeControlPeerDeviceId=p.optString("device_id");
+                }
+                boolean isGroupUpgrade=(callMediaConnected||callReconnecting)&&joinedCount>=2&&acceptedPending>=1;
+                if(!isGroupUpgrade)armAndroidCallDeadline(activeControlCallId,2);
+                setCallStatus(isGroupUpgrade
+                    ?"A new participant accepted · staging sender keys while your existing call continues."
+                    :"Recipient accepted · awaiting authenticated endpoint setup. No call is Connected until bidirectional media is verified.");break;
             case "participant_joined": setCallStatus("Hub reports endpoint setup completion only; this is not media readiness. NOT CONNECTED.");break;
             case "setup_failed": if(establishedRoomContinues(event)){setCallStatus("An invited contact could not complete endpoint setup. The existing call continues.");break;} finishAndroidCallControl("Endpoint setup failed or expired; no media was active.");break;
             case "declined": if(establishedRoomContinues(event)){setCallStatus("An invited contact declined. The existing call continues.");break;} finishAndroidCallControl("Call invitation declined.");break;
