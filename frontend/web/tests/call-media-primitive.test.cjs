@@ -121,7 +121,7 @@ test('browser media capture starts only after pinned endpoint confirmation and d
   assert.match(webUi, /class="call-stage-dock"/);
   assert.match(webUi, /id="callPreviewEnd" class="call-stage-end"/);
   assert.match(webUi, /Calls use authenticated WebTransport over QUIC\/MOQT/);
-  assert.match(webUi, /Enable encrypted audio/);
+  assert.match(webUi, /Starting encrypted audio/);
   assert.match(webAudio, /getUserMedia\(\{ audio: \{ channelCount: 1, sampleRate: 48000 \}, video: false \}\)/);
   assert.match(webAudio, /handshake\.mediaReady/);
   assert.match(webAudio, /ENCRYPTED AUDIO FLOW DETECTED · PEER PROOF PENDING/);

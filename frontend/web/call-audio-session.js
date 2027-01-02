@@ -484,7 +484,7 @@
     }
     function queueEncryptedFrame(frame) {
       if (!frame) return;
-      if (closed || !outbound || pendingSendFrames >= MAX_PENDING_SEND_FRAMES) { frame.close(); return; }
+      if (closed || !outbound || pendingSendFrames >= MAX_PENDING_SEND_FRAMES) { if (typeof frame.close === 'function') frame.close(); return; }
       pendingSendFrames += 1;
       const encoded = new Uint8Array(frame.byteLength);
       const generation = captureGeneration;
@@ -496,7 +496,7 @@
         duration = frame.duration || 20000;
       } catch (error) {
         encoded.fill(0); pendingPlaintext.delete(encoded); pendingSendFrames -= 1; throw error;
-      } finally { frame.close(); }
+      } finally { if (typeof frame.close === 'function') frame.close(); }
       // An encoder may emit pre-mute input after the mute toggle. Its timestamp
       // identifies that older capture even though output arrives later.
       if (timestamp < invalidatedBeforeTimestamp) {

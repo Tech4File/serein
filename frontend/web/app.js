@@ -1114,10 +1114,10 @@
     if (end) end.hidden = !live;
     if (answer) { answer.hidden = live; }
     if (audio) {
-      // "Enable encrypted audio" is the one step a caller must take, so it is the primary
-      // button while setup is verified and hidden until then.
-      const ready = !!activeCallState?.endpointSetupVerified;
-      audio.hidden = !live || (!ready && !callAudioSession?.started && !callRoomMedia?.started);
+      // Encrypted audio starts automatically once endpoint keys and hub admission verify.
+      // Show this button only if auto-start failed so the user can retry; never duplicate End call.
+      const showRetry = !!(live && activeCallState?.audioStartFailed && !callAudioSession?.started && !callRoomMedia?.started);
+      audio.hidden = !showRetry;
     }
     if (mute) mute.hidden = !live;
     if (camera) {
@@ -1354,7 +1354,7 @@
     for (const id of ['callPreviewAudio', 'callPreviewVideo', 'callStartControl', 'callAudioStart', 'callPreviewEnd', 'callPreviewMute', 'callPreviewMessage', 'callPreviewMessageDock', 'callPreviewSpeaker', 'callPreviewCamera', 'callPreviewMoreDock', 'callPreviewMore', 'callPreviewMinimize', 'callControlStatus']) {
       const el = $(id); if (el) { el.hidden = true; }
     }
-    for (const id of ['callActiveDock', 'callHeaderAddPerson', 'callPreviewTime']) {
+    for (const id of ['callActiveDock', 'callHeaderAddPerson', 'callPreviewTime', 'callVideoStage']) {
       const el = $(id); if (el) { el.hidden = true; }
     }
     const secLine = $('callSecurityLabel')?.closest('.call-stage-security');
@@ -1490,17 +1490,22 @@
   function callStageParticipants() {
     const fromRoster = callRosterParticipants();
     if (fromRoster) return fromRoster;
-    const selfName = state.profile?.username || state.account?.username || 'You';
-    const selfId = String(state.device?.id || 'self');
+    const selfName = state.profile?.username || state.account?.username || state.user?.display_name || state.user?.username || 'You';
+    const selfUserId = callSelfUserId();
+    const selfId = selfUserId || String(state.device?.id || 'self');
     const participants = [{ id: selfId, name: selfName, self: true }];
     const seen = new Set([selfId]);
+    if (selfUserId) seen.add(selfUserId);
+    if (state.device?.id) seen.add(String(state.device.id));
     // The hub roster, once a multi-party call exists, is the source of truth for who is on the
     // call. Until then this is you and the one contact in the preview.
     for (const member of (Array.isArray(activeCallState?.participants) ? activeCallState.participants : [])) {
       const id = String(member?.id ?? member?.user_id ?? '');
       if (!id || seen.has(id)) continue;
       seen.add(id);
-      participants.push({ id, name: String(member.name || member.username || 'Participant'), muted: !!member.muted, videoLive: member.videoLive === true });
+      const match = (state.contacts || []).find(contact => String(contact?.id) === id);
+      const label = match?.name || match?.username || member.name || member.username || 'Participant';
+      participants.push({ id, name: String(label), muted: !!member.muted, videoLive: member.videoLive === true });
     }
     if (participants.length === 1) {
       const peerId = callPreviewState?.contactId || state.selected?.id;
@@ -2411,10 +2416,14 @@
     if (call.endpointSetupVerified) return true;
     call.endpointSetupVerified = true;
     callDeadlines?.cancel(call.callId);
-    setActiveCallStatus('ENDPOINT SETUP VERIFIED · AUDIO NOT STARTED', 'Both pinned endpoint confirmations passed. Enable microphone explicitly to request encrypted audio tracks; no Connected claim is made.');
-    $('callAudioStart').disabled = false;
-    $('callAudioStart').textContent = 'Enable encrypted audio';
+    setActiveCallStatus('KEYS VERIFIED · STARTING AUDIO', 'End-to-end encryption keys verified. Starting encrypted audio…');
+    $('callAudioStart').disabled = true;
+    $('callAudioStart').textContent = 'Retry audio';
     paintCallDock();
+    if (!call.audioAutoStartAttempted && !call.ending) {
+      call.audioAutoStartAttempted = true;
+      void startCallAudio();
+    }
     return true;
   }
   async function handleVerifiedCallSetupControl(message) {
@@ -2990,9 +2999,12 @@
     if (audio) await audio.stop().catch(() => { });
     if (activeCallState !== call) return;
     clearCallHandshake(call.callId);
+    callRosterState = null;
+    if (callVideoStageView) { callVideoStageView.destroy(); callVideoStageView = null; }
+    const stageMount = $('callVideoStage'); if (stageMount) stageMount.hidden = true;
     const terminal = { contactId: call.contactId, mediaKind: call.mediaMode || 1 };
     activeCallState = null; renderCallPreviewMinibar();
-    $('callAudioStart').disabled = true; $('callAudioStart').textContent = 'Enable encrypted audio';
+    $('callAudioStart').disabled = true; $('callAudioStart').textContent = 'Retry audio';
     $('callStartControl').textContent = 'Start call request'; $('callStartControl').disabled = false;
     $('callPreviewAudio').disabled = false;
     $('callPreviewVideo').disabled = false;
@@ -3016,6 +3028,9 @@
       audioWasActive ? `${description} Audio capture and playback are stopping; the signed call session will be ended.` : `${description} No call media was started.`);
     if (callAudioSession) { await callAudioSession.stop().catch(() => { }); callAudioSession = null; }
     clearCallHandshake(call.callId);
+    callRosterState = null;
+    if (callVideoStageView) { callVideoStageView.destroy(); callVideoStageView = null; }
+    const stageMount = $('callVideoStage'); if (stageMount) stageMount.hidden = true;
     try {
       if (call.isCaller) await callSessionControl?.endCall({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) });
       else await callSessionControl?.leaveCall({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) });
@@ -3620,6 +3635,9 @@
       await ensureCallSession();
       if (activeCallState || callPreviewState !== view || callReadinessMode !== mode || !$('callReadinessDialog').open) { button.disabled = false; return; }
       const callId = crypto.randomUUID(), recipientDeviceId = [...devices].sort()[0];
+      callRosterState = null;
+      if (callVideoStageView) { callVideoStageView.destroy(); callVideoStageView = null; }
+      const stageMount = $('callVideoStage'); if (stageMount) stageMount.hidden = true;
       activeCallState = { callId, contactId: contact.id, name: contact.name || contact.username, mediaMode: mode, recipientDeviceId, invitedDeviceIds: devices, isCaller: true, requestSent: false, membershipEpoch: 1, status: 'CALLING · REQUEST SENT' };
       resetCallMediaEvidence();
       await ensureCallLifecycle(callId);
@@ -3809,15 +3827,20 @@
       if (activeCallState !== call || call.ending || callAudioSession !== session) throw new Error('Call ended during audio setup.');
       await session.start();
       if (activeCallState !== call || call.ending || callAudioSession !== session) throw new Error('Call ended during audio setup.');
+      call.audioStartFailed = false;
       refreshWebCallControls();
-      button.textContent = 'End call';
+      button.disabled = true;
+      button.hidden = true;
     } catch (error) {
       if (callAudioSession === session && session) { stopCallMediaReadiness(); callAudioSession = null; }
       if (session) await session.stop().catch(() => { });
       if (activeCallState === call && !call.ending) {
+        call.audioStartFailed = true;
         setActiveCallStatus('AUDIO START FAILED · NOT CONNECTED', error.message || 'Audio capture or media setup failed.');
         $('callControlStatus').textContent = error.message || 'Audio capture or media setup failed.';
-        button.textContent = 'Enable encrypted audio';
+        button.textContent = 'Retry audio';
+        button.disabled = false;
+        paintCallDock();
       }
     } finally { button.disabled = false; }
   }
@@ -3848,8 +3871,10 @@
       else await control.leaveCall({ callId: call.callId, membershipEpoch: call.membershipEpoch || 1, recipientDeviceId: callPeerDeviceId(call) });
       if (activeCallState !== call) return;
       callDeadlines?.cancel(call.callId);
-      clearCallHandshake(call.callId); releaseCallLifecycle('local_end'); activeCallState = null; renderCallPreviewMinibar();
-      $('callAudioStart').disabled = true; $('callAudioStart').textContent = 'Enable encrypted audio';
+      clearCallHandshake(call.callId); callRosterState = null; releaseCallLifecycle('local_end'); activeCallState = null; renderCallPreviewMinibar();
+      if (callVideoStageView) { callVideoStageView.destroy(); callVideoStageView = null; }
+      const stageMount = $('callVideoStage'); if (stageMount) stageMount.hidden = true;
+      $('callAudioStart').disabled = true; $('callAudioStart').textContent = 'Retry audio';
       button.textContent = 'Start call request'; $('callPreviewAudio').disabled = false; $('callPreviewVideo').disabled = false;
       showCallTerminal({ title: 'CALL ENDED', reason: 'You ended this call. Capture, playback, endpoint media handles, and the shared call lifecycle were stopped.', canRetry: true, contactId: call.contactId, mediaKind: call.mediaMode || 1 });
     } catch (error) {
@@ -3994,8 +4019,8 @@
     $('callPreviewContact').textContent = name;
     $('callPreviewInitials').textContent = name.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0] || '').join('').toUpperCase() || 'S';
     if (activeCallState) {
-      $('callAudioStart').disabled = !activeCallState.endpointSetupVerified;
-      $('callAudioStart').textContent = callAudioSession?.started ? 'End call' : activeCallState.endpointSetupVerified ? 'Enable encrypted audio' : 'Waiting for endpoint setup';
+      $('callAudioStart').disabled = !activeCallState.audioStartFailed;
+      $('callAudioStart').textContent = activeCallState.audioStartFailed ? 'Retry audio' : 'Starting encrypted audio…';
       $('callPreviewStatus').textContent = activeCallState.status;
       $('callPreviewModeNote').textContent = activeCallState.detail || 'Call control is active; media is not ready.';
       $('callControlStatus').textContent = 'A signed call-control session exists. Media starts only after endpoint verification.';

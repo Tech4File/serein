@@ -339,7 +339,7 @@ test('call actions use QUIC control and never expose a transport-only test or pr
   assert.match(webHtml, /id="callPreviewMute"[^>]*disabled/);
   assert.match(webHtml, /Calls use authenticated WebTransport over QUIC\/MOQT/);
   assert.match(webHtml, /Web↔Web video uses VP8/);
-  assert.match(webApp, /Enable encrypted audio/);
+  assert.match(webApp, /Starting encrypted audio/);
 });
 
 test('web adapter refuses insecure contexts and unsupported methods', async () => {
