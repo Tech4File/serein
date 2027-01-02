@@ -567,10 +567,11 @@ impl Connection {
         }
         let driver = h3.as_mut().ok_or(())?;
         for frame in result.application_frames {
+            let frame_kind = crate::h3_call_connection::frame_kind_name(&frame);
             let output = match driver.receive(frame) {
                 Ok(actions) => actions,
                 Err(error) => {
-                    tracing::warn!(?error, "WebTransport H3 receive failed");
+                    tracing::warn!(?error, frame_kind, "WebTransport H3 receive failed");
                     return Err(());
                 }
             };

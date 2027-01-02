@@ -169,6 +169,41 @@ impl H3CallConnection {
                 // the CONNECT stream ends this session just like FIN or CLOSE.
                 Ok(self.close().map(H3CallOutput::Event).into_iter().collect())
             }
+            Frame::ResetStream {
+                stream_id,
+                application_error_code,
+                final_size,
+            } => {
+                // A reset on a non-CONNECT stream (for example an aborted uni
+                // media stream or peer-cancelled request) must not tear down the
+                // whole WebTransport call session.
+                tracing::debug!(
+                    stream_id,
+                    application_error_code,
+                    final_size,
+                    "WebTransport ignored ResetStream on non-CONNECT stream"
+                );
+                Ok(Vec::new())
+            }
+            Frame::StopSending {
+                stream_id,
+                application_error_code,
+            } => {
+                tracing::debug!(
+                    stream_id,
+                    application_error_code,
+                    "WebTransport received StopSending"
+                );
+                Ok(Vec::new())
+            }
+            Frame::Padding
+            | Frame::Ping
+            | Frame::NewConnectionId { .. }
+            | Frame::RetireConnectionId(_)
+            | Frame::DataBlocked(_) => {
+                // Normal RFC 9000 connection-level frames forwarded by QuicEndpoint.
+                Ok(Vec::new())
+            }
             Frame::Datagram(data) => {
                 // Datagrams never create session state or cross device admission.
                 // Drop instead of queuing or turning loss/reordering into a control failure.
@@ -182,7 +217,13 @@ impl H3CallConnection {
                     .into_iter()
                     .collect())
             }
-            _ => Err(H3CallError::InvalidFrame),
+            other => {
+                tracing::warn!(
+                    frame = frame_kind_name(&other),
+                    "WebTransport H3 rejected unexpected frame"
+                );
+                Err(H3CallError::InvalidFrame)
+            }
         }
     }
     fn receive_uni(
@@ -221,7 +262,10 @@ impl H3CallConnection {
                 Err(VarIntError::Truncated { .. }) if !stream.reassembly.is_finished() => {
                     return Ok(Vec::new())
                 }
-                Err(_) => return Err(H3CallError::InvalidFrame),
+                Err(error) => {
+                    tracing::warn!(?error, stream_id = id, "WebTransport uni stream type varint invalid");
+                    return Err(H3CallError::InvalidFrame);
+                }
             }
         }
         let kind = stream.kind.ok_or(H3CallError::InvalidFrame)?;
@@ -281,6 +325,12 @@ impl H3CallConnection {
                 if close_capsule || self.connect_reassembly.is_finished() {
                     if !close_capsule && (!self.data_frames.is_empty() || !self.capsules.is_empty())
                     {
+                        tracing::warn!(
+                            stream_id = id,
+                            data_frames_len = self.data_frames.len(),
+                            capsules_len = self.capsules.len(),
+                            "WebTransport CONNECT FIN with incomplete frame/capsule bytes"
+                        );
                         return Err(H3CallError::InvalidFrame);
                     }
                     self.failed = true;
@@ -469,6 +519,7 @@ impl H3CallConnection {
                 return Err(H3CallError::TooLarge);
             }
             if kind == 1 || matches!(kind, 3 | 4 | 5 | 7 | 0xd | 0x41) {
+                tracing::warn!(frame_kind = kind, size, "WebTransport CONNECT stream received forbidden H3 frame type");
                 return Err(H3CallError::InvalidFrame);
             }
             let end = a + b + size as usize;
@@ -498,6 +549,7 @@ impl H3CallConnection {
                     if capsule == CLOSE_WEBTRANSPORT_SESSION {
                         let body = &self.capsules[c + d..finish];
                         if body.len() < 4 || std::str::from_utf8(&body[4..]).is_err() {
+                            tracing::warn!(capsule_len = len, "WebTransport CLOSE capsule malformed");
                             return Err(H3CallError::InvalidFrame);
                         }
                         return Ok(true);
@@ -505,6 +557,7 @@ impl H3CallConnection {
                     // Drain is advisory. This owner never opens another session or
                     // initiates request streams, so existing media/control may continue.
                     if capsule == DRAIN_WEBTRANSPORT_SESSION && len != 0 {
+                        tracing::warn!(capsule_len = len, "WebTransport DRAIN capsule had non-zero length");
                         return Err(H3CallError::InvalidFrame);
                     }
                     self.capsules.drain(..finish);
@@ -548,6 +601,32 @@ impl H3CallConnection {
     pub fn close(&mut self) -> Option<QuicServerEvent> {
         self.failed = true;
         self.bridge.as_mut().and_then(WebTransportCallBridge::close)
+    }
+}
+
+pub(crate) fn frame_kind_name(frame: &Frame) -> &'static str {
+    match frame {
+        Frame::Padding => "Padding",
+        Frame::Ping => "Ping",
+        Frame::Ack { .. } => "Ack",
+        Frame::ResetStream { .. } => "ResetStream",
+        Frame::StopSending { .. } => "StopSending",
+        Frame::Crypto { .. } => "Crypto",
+        Frame::NewToken(_) => "NewToken",
+        Frame::Stream { .. } => "Stream",
+        Frame::MaxData(_) => "MaxData",
+        Frame::MaxStreamData { .. } => "MaxStreamData",
+        Frame::MaxStreams { .. } => "MaxStreams",
+        Frame::DataBlocked(_) => "DataBlocked",
+        Frame::StreamDataBlocked { .. } => "StreamDataBlocked",
+        Frame::StreamsBlocked { .. } => "StreamsBlocked",
+        Frame::NewConnectionId { .. } => "NewConnectionId",
+        Frame::RetireConnectionId(_) => "RetireConnectionId",
+        Frame::PathChallenge(_) => "PathChallenge",
+        Frame::PathResponse(_) => "PathResponse",
+        Frame::ConnectionClose { .. } => "ConnectionClose",
+        Frame::HandshakeDone => "HandshakeDone",
+        Frame::Datagram(_) => "Datagram",
     }
 }
 
@@ -718,6 +797,51 @@ mod tests {
             server.close().is_none(),
             "close notification is emitted only once"
         );
+    }
+    #[test]
+    fn ignores_benign_quic_transport_frames_and_non_connect_reset() {
+        let mut server = new_server();
+        server.start().unwrap();
+        assert!(server.receive(settings()).unwrap().is_empty());
+        assert_eq!(server.receive(connect()).unwrap().len(), 2);
+        // Normal RFC 9000 connection-level frames and non-CONNECT resets/StopSending
+        // must not tear down an established WebTransport call session.
+        assert!(server
+            .receive(Frame::NewConnectionId {
+                sequence: 1,
+                retire_prior_to: 0,
+                connection_id: vec![1, 2, 3, 4],
+                stateless_reset_token: [7; 16],
+            })
+            .unwrap()
+            .is_empty());
+        assert!(server.receive(Frame::RetireConnectionId(0)).unwrap().is_empty());
+        assert!(server.receive(Frame::DataBlocked(1024)).unwrap().is_empty());
+        assert!(server
+            .receive(Frame::StopSending {
+                stream_id: 2,
+                application_error_code: 0,
+            })
+            .unwrap()
+            .is_empty());
+        assert!(server
+            .receive(Frame::ResetStream {
+                stream_id: 2,
+                application_error_code: 0,
+                final_size: 0,
+            })
+            .unwrap()
+            .is_empty());
+        assert!(!server.is_closed());
+        // Resetting the CONNECT stream itself still closes the session.
+        server
+            .receive(Frame::ResetStream {
+                stream_id: 0,
+                application_error_code: 0,
+                final_size: 0,
+            })
+            .unwrap();
+        assert!(server.is_closed());
     }
     #[test]
     fn reordered_connect_waits_for_valid_settings_and_is_bounded() {

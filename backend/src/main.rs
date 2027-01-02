@@ -1441,6 +1441,11 @@ async fn webtransport_binding(
         .filter(|origin| *origin == listener.origin.as_str())
         .map(str::to_owned)
     else {
+        warn!(
+            received_origin = ?headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()),
+            expected_origin = %listener.origin,
+            "rejected webtransport-binding request: Origin header missing or not matching SEREIN_WEBTRANSPORT_ORIGIN"
+        );
         return api_error(
             StatusCode::FORBIDDEN,
             "an allowlisted HTTPS origin is required",
@@ -1932,7 +1937,11 @@ async fn security_headers(State(state): State<AppState>, request: Request, next:
                     .any(|allowed| allowed == &origin)
             });
         if !allowed {
-            warn!("rejected request from an origin not listed in ALLOWED_WEB_ORIGINS");
+            warn!(
+                received_origin = ?origin.to_str().ok(),
+                path = %request.uri().path(),
+                "rejected request from an origin not listed in ALLOWED_WEB_ORIGINS"
+            );
             return api_error(StatusCode::FORBIDDEN, "request origin is not allowed");
         }
     }

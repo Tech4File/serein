@@ -111,7 +111,10 @@
     try { text = new TextDecoder('utf-8', { fatal: true }).decode(raw); } catch { throw new Error('Server identity response is not valid UTF-8.'); }
     let value;
     try { value = JSON.parse(text); } catch { throw new Error(`Server identity endpoint returned invalid JSON (HTTP ${response.status}).`); }
-    if (!response.ok || !value || typeof value !== 'object') throw new Error(`Server identity endpoint failed (HTTP ${response.status}).`);
+    if (!response.ok || !value || typeof value !== 'object') {
+      const detail = typeof value?.error === 'string' && value.error.trim() ? `: ${value.error.trim().slice(0, 160)}` : '';
+      throw new Error(`Server identity endpoint failed (HTTP ${response.status})${detail}.`);
+    }
     return value;
   }
   const verifiedAt = new Map();

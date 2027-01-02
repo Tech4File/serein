@@ -1100,6 +1100,8 @@
       : (roomReady ? 'Connect the call before adding someone' : 'Adding people requires the rebuilt shared WASM core with room exports');
     const addBtn = $('callAddPerson');
     if (addBtn) { addBtn.hidden = !canAdd; addBtn.disabled = !canAdd; }
+    const end = $('callPreviewEnd');
+    if (end) end.hidden = !live;
     if (answer) { answer.hidden = live; }
     if (audio) {
       // "Enable encrypted audio" is the one step a caller must take, so it is the primary
@@ -1327,6 +1329,7 @@
     return Math.min(CALL_TERMINAL_MAX_MS, Math.max(CALL_TERMINAL_MIN_MS, base));
   }
   function showCallTerminal({ title = 'CALL ENDED', reason, canRetry = false, contactId = null, mediaKind = 1, brief = false, holdMs = null } = {}) {
+    stopOutgoingRingback();
     callTerminalState = { contactId, mediaKind, canRetry, reason };
     const block = $('callTerminal');
     $('callTerminalTitle').textContent = title;
@@ -1360,7 +1363,7 @@
     if (terminalCloseTimer) { clearTimeout(terminalCloseTimer); terminalCloseTimer = 0; }
     callTerminalState = null;
     $('callTerminal').hidden = true;
-    for (const id of ['callPreviewAudio', 'callPreviewMessage', 'callPreviewMessageDock', 'callPreviewSpeaker', 'callPreviewCamera', 'callPreviewMoreDock', 'callPreviewMore', 'callPreviewMinimize', 'callControlStatus']) {
+    for (const id of ['callPreviewAudio', 'callPreviewEnd', 'callStartControl', 'callAudioStart', 'callPreviewMute', 'callPreviewMessage', 'callPreviewMessageDock', 'callPreviewSpeaker', 'callPreviewCamera', 'callPreviewMoreDock', 'callPreviewMore', 'callPreviewMinimize', 'callControlStatus']) {
       const el = $(id); if (el) { el.hidden = false; }
     }
     $('callPreviewVideo').hidden = false;
@@ -3777,6 +3780,7 @@
     const call = activeCallState;
     const button = $('callStartControl'), status = $('callControlStatus');
     if (!call || call.ending) return;
+    stopOutgoingRingback();
     if (!callSessionControl) {
       await finishActiveCall('CALL ENDED', 'The transport is unavailable. Local media has been stopped.', 'local_end');
       return;
