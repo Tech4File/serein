@@ -232,7 +232,7 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             @Override public void onMediaStatus(String message){if(!isFinishing()){
                 String text=message==null?"":message;
                 if(text.startsWith("RECONNECTING")){pauseCallDurationTicker();callReconnecting=true;updateCallLiveBanner("Reconnecting…",false);refreshCallActionButtons();}
-                else if(text.startsWith("RECONNECTED ·")){callReconnecting=false;callMediaConnected=true;updateCallLiveBanner("Connected",true);startCallDurationTicker();refreshCallActionButtons();}
+                else if(text.startsWith("RECONNECTED ·")){callReconnecting=false;callMediaConnected=true;startCallDurationTicker();updateCallLiveBanner("Connected",true);refreshCallActionButtons();}
                 else if(text.startsWith("RECONNECT FAILED")||text.startsWith("RECONNECT VERIFIED")&&text.contains("NOT RESTORED")){callReconnecting=false;updateCallLiveBanner("Connecting…",false);}
                 else if(text.startsWith("Connected: encrypted ")){cancelAndroidCallDeadline(activeControlCallId);callMediaConnected=true;callReconnecting=false;callMuted=false;callSpeakerphoneEnabled=false;updateCallLiveBanner("Connected",true);refreshCallActionButtons();startCallDurationTicker();}
                 setCallStatus(text);}}
@@ -431,7 +431,7 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         }
         activeControlMembershipEpoch=Math.max(1,event.optLong("membership_epoch",activeControlMembershipEpoch));
         switch(kind){
-            case "calling": updateCallLiveBanner("Ringing…",false); setCallStatus("Ringing\u2026 the hub authorized this call and delivered the invitation to the pinned recipient device. Waiting for an answer; Connected appears only after encrypted audio is verified in both directions.");break;
+            case "calling": setCallStatus("Ringing\u2026 the hub authorized this call and delivered the invitation to the pinned recipient device. Waiting for an answer; Connected appears only after encrypted audio is verified in both directions.");updateCallLiveBanner("Ringing…",false);break;
             case "participant_connecting":
                 armAndroidCallDeadline(activeControlCallId,2);
                 JSONArray participants=event.optJSONArray("participants");
