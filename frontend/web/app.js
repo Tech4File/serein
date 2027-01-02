@@ -654,7 +654,17 @@
     $('accountPassword').setAttribute('aria-invalid', String(reg && password.length > 0 && (!lengthOk || !upperOk || !lowerOk || !digitOk || !bytesOk)));
     $('confirmPassword').setAttribute('aria-invalid', String(reg && confirm.length > 0 && confirm !== password));
   }
-  function authMode(mode) { state.authMode = mode; const reg = mode === 'register'; $('signinTab').classList.toggle('active', !reg); $('registerTab').classList.toggle('active', reg); $('registerFields').classList.toggle('hidden', !reg); $('signinFields').classList.toggle('hidden', reg); $('confirmPasswordWrap').classList.toggle('hidden', !reg); $('authTitle').textContent = reg ? 'Create your account' : 'Sign in'; $('authSubtitle').textContent = reg ? 'A profile for the people you choose.' : 'Continue to your conversations.'; $('authSubmit').innerHTML = reg ? 'Create account <span>→</span>' : 'Sign in <span>→</span>'; updateAuthValidation(); }
+  function resetPasswordFieldsAndToggles() {
+    $('accountPassword').value = '';
+    $('confirmPassword').value = '';
+    document.querySelectorAll('[data-toggle-password]').forEach(button => {
+      const input = $(button.dataset.togglePassword);
+      if (input) input.type = 'password';
+      button.setAttribute('aria-pressed', 'false');
+      button.setAttribute('aria-label', `Show ${button.dataset.togglePassword === 'confirmPassword' ? 'confirmation password' : 'password'}`);
+    });
+  }
+  function authMode(mode) { const changed = state.authMode !== mode; state.authMode = mode; const reg = mode === 'register'; if (changed) resetPasswordFieldsAndToggles(); $('signinTab').classList.toggle('active', !reg); $('registerTab').classList.toggle('active', reg); $('registerFields').classList.toggle('hidden', !reg); $('signinFields').classList.toggle('hidden', reg); $('confirmPasswordWrap').classList.toggle('hidden', !reg); $('authTitle').textContent = reg ? 'Create your account' : 'Sign in'; $('authSubtitle').textContent = reg ? 'A profile for the people you choose.' : 'Continue to your conversations.'; $('authSubmit').innerHTML = reg ? 'Create account <span>→</span>' : 'Sign in <span>→</span>'; updateAuthValidation(); }
   function maskedEmail(email) {
     const [local, domain = ''] = (email || '').split('@');
     if (!local || !domain) return 'your email address';
@@ -1344,6 +1354,11 @@
     for (const id of ['callPreviewAudio', 'callPreviewVideo', 'callStartControl', 'callAudioStart', 'callPreviewEnd', 'callPreviewMute', 'callPreviewMessage', 'callPreviewMessageDock', 'callPreviewSpeaker', 'callPreviewCamera', 'callPreviewMoreDock', 'callPreviewMore', 'callPreviewMinimize', 'callControlStatus']) {
       const el = $(id); if (el) { el.hidden = true; }
     }
+    for (const id of ['callActiveDock', 'callHeaderAddPerson', 'callPreviewTime']) {
+      const el = $(id); if (el) { el.hidden = true; }
+    }
+    const secLine = $('callSecurityLabel')?.closest('.call-stage-security');
+    if (secLine) secLine.hidden = true;
     setCallMorePanel(false);
     $('callPreviewMode')?.classList?.add('is-hidden');
     block.hidden = false;
@@ -1363,9 +1378,11 @@
     if (terminalCloseTimer) { clearTimeout(terminalCloseTimer); terminalCloseTimer = 0; }
     callTerminalState = null;
     $('callTerminal').hidden = true;
-    for (const id of ['callPreviewAudio', 'callPreviewEnd', 'callStartControl', 'callAudioStart', 'callPreviewMute', 'callPreviewMessage', 'callPreviewMessageDock', 'callPreviewSpeaker', 'callPreviewCamera', 'callPreviewMoreDock', 'callPreviewMore', 'callPreviewMinimize', 'callControlStatus']) {
+    for (const id of ['callPreviewAudio', 'callPreviewEnd', 'callStartControl', 'callAudioStart', 'callPreviewMute', 'callPreviewMessage', 'callPreviewMessageDock', 'callPreviewSpeaker', 'callPreviewCamera', 'callPreviewMoreDock', 'callPreviewMore', 'callPreviewMinimize', 'callControlStatus', 'callHeaderAddPerson', 'callPreviewTime']) {
       const el = $(id); if (el) { el.hidden = false; }
     }
+    const secLine = $('callSecurityLabel')?.closest('.call-stage-security');
+    if (secLine) secLine.hidden = false;
     $('callPreviewVideo').hidden = false;
     paintCallStagePhase(); paintCallDock();
     $('callPreviewMode')?.classList?.remove('is-hidden');
@@ -2482,8 +2499,11 @@
         if (!call.isCaller) return;
         // Other eligible devices can win. This winner was checked against the
         // signed invite targets and has now confirmed the pinned handshake.
-        if (lifecycle.phase === 'creating' || lifecycle.phase === 'ringing') lifecycle.inviteDelivered(winner);
-        if (activeCallState?.isCaller && lifecycle.phase === 'ringing') lifecycle.answerWon(winner);
+        const winnerBytes = callUuidBytes(winner);
+        try {
+          if (lifecycle.phase === 'creating' || lifecycle.phase === 'ringing') lifecycle.inviteDelivered(winnerBytes);
+          if (activeCallState?.isCaller && lifecycle.phase === 'ringing') lifecycle.answerWon(winnerBytes);
+        } finally { winnerBytes.fill(0); }
       })) throw new Error('The shared lifecycle refused the verified answer.');
       if (!callLifecycleGate(lifecycle => lifecycle.peerIdentityVerified())
         || !callLifecycleGate(lifecycle => lifecycle.verifyMembershipEpoch(epoch, epoch))
@@ -2689,6 +2709,12 @@
           await finishActiveCall('CALL TRANSPORT LOST · NOT CONNECTED', `The authenticated QUIC session closed. ${error.message || 'Retry the secure connection before placing another call.'}`);
         }
         await stoppingAudio;
+        if (!call && state.user && !state.signingOut && generation === callSessionGeneration) {
+          setTimeout(() => {
+            if (state.user && !state.signingOut && !callSessionTransport && !callSessionConnectPromise && generation === callSessionGeneration)
+              void ensureCallSession().catch(() => { });
+          }, 3000);
+        }
         return;
       }
     }
@@ -3019,6 +3045,7 @@
   function callLifecycleGate(operation) {
     if (!callLifecycle) return false;
     try { operation(callLifecycle); return true; } catch (error) {
+      console.warn('Call lifecycle gate rejected:', error?.message || error, 'phase=', (() => { try { return callLifecycle?.phase; } catch { return 'unknown'; } })());
       if (activeCallState) setActiveCallStatus('CALL GATE REJECTED · NOT CONNECTED', `The shared call lifecycle rejected a setup gate: ${error.message || 'invalid state transition'}. The call cannot be shown as Connected.`);
       return false;
     }
@@ -3282,7 +3309,10 @@
     if (event.kind === 'invite') {
       if (event.caller_user_id === state.user?.id) return;
       let contact = state.contacts.find(item => item.id === event.caller_user_id && !item.deleted && !item.blocked && !item.historyOnly);
-      if (!contact) { await refreshContacts().catch(() => { }); contact = state.contacts.find(item => item.id === event.caller_user_id && !item.deleted && !item.blocked && !item.historyOnly); }
+      if (!contact || !contact.devices.some(device => device.id === event.caller_device_id)) {
+        await refreshContacts().catch(() => { });
+        contact = state.contacts.find(item => item.id === event.caller_user_id && !item.deleted && !item.blocked && !item.historyOnly);
+      }
       if (!contact || !contact.devices.some(device => device.id === event.caller_device_id)) return;
       if (incomingCallState && incomingCallState.call_id !== event.call_id) return;
       const groupInvite = Array.isArray(event.participants) && event.participants.length > 2;
@@ -3303,6 +3333,8 @@
         ? 'Group calls need the rebuilt shared WASM core with room exports. Declining affects only your invitation and never ends an established call.'
         : 'Incoming hub-routed invitation. Answering claims your account’s single seat for this call — if another of your devices answers first, this one stops ringing. Camera, microphone, keys, and media are not ready.';
       $('callAnswerIncoming').disabled = groupInvite && !roomCapable;
+      const declineBtn = $('callDeclineIncoming');
+      if (declineBtn) declineBtn.disabled = false;
       $('callAnswerIncoming').title = groupInvite && !roomCapable
         ? 'Rebuilt shared WASM core with room exports is required to join group calls.'
         : 'Answer this call with audio';
@@ -3403,7 +3435,10 @@
     if (!activeCallState || event.call_id !== activeCallState.callId) return;
     if (event.kind === 'calling') {
       if (activeCallState.isCaller) {
-        callLifecycleGate(lifecycle => lifecycle.inviteDelivered(callPeerDeviceId(activeCallState)));
+        callLifecycleGate(lifecycle => {
+          const peerBytes = callUuidBytes(callPeerDeviceId(activeCallState));
+          try { lifecycle.inviteDelivered(peerBytes); } finally { peerBytes.fill(0); }
+        });
         startOutgoingRingback();
       }
       setActiveCallStatus('RINGING · INVITE DELIVERED', `The hub authorized this call and delivered the signed request to ${activeCallState.name}'s pinned device. Waiting for an answer; no audio is connected.`);
@@ -3868,8 +3903,13 @@
       callPreviewState = { contactId: contact.id, name: call.name, mediaKind: answerMode, callId: invite.call_id, minimized: false };
       await ensureCallLifecycle(invite.call_id);
       if (activeCallState !== call || incomingCallState !== invite || callSessionControl !== control) throw new Error('The invitation is no longer active.');
-      callLifecycleGate(lifecycle => lifecycle.inviteDelivered(state.device.id));
-      callLifecycleGate(lifecycle => lifecycle.answerWon(state.device.id));
+      callLifecycleGate(lifecycle => {
+        const localBytes = callUuidBytes(state.device.id);
+        try {
+          lifecycle.inviteDelivered(localBytes);
+          lifecycle.answerWon(localBytes);
+        } finally { localBytes.fill(0); }
+      });
       await control.answerInvite(invite, { video: answerMode === 2 });
       if (activeCallState !== call || incomingCallState !== invite) return;
       stopIncomingRingtone('answered');
@@ -3900,7 +3940,8 @@
     pendingMicrophonePrompt?.abort();
     const button = $('callDeclineIncoming'); button.disabled = true;
     try { await ensureCallSession(); await callSessionControl.declineInvite(invite); stopIncomingRingtone('declined'); $('incomingCallStatus').textContent = 'Decline sent securely through QUIC/MOQT.'; $('callIncomingDialog').close(); incomingCallState = null; }
-    catch (error) { $('incomingCallStatus').textContent = `Decline was not sent: ${error.message || 'QUIC transport unavailable'}`; button.disabled = false; }
+    catch (error) { $('incomingCallStatus').textContent = `Decline was not sent: ${error.message || 'QUIC transport unavailable'}`; }
+    finally { button.disabled = false; }
   }
   function clearCallPreview() {
     pendingMicrophonePrompt?.abort();

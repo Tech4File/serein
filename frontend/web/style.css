@@ -28,8 +28,8 @@ dialog{width:min(410px,calc(100% - 28px));border:1px solid var(--border-strong);
    a timer, and a docked row of round controls with the red end button in the middle-right.
    Every colour comes from the theme tokens so the light theme gets a light stage rather
    than a dark rectangle pasted onto it. */
-#callReadinessDialog.call-preview-dialog,#callIncomingDialog.call-preview-dialog{width:min(460px,calc(100% - 24px));height:min(820px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);padding:0;overflow:hidden;border:1px solid var(--call-border);border-radius:26px;background:var(--call-bg);color:var(--call-text);box-shadow:0 28px 90px #06101d55}
-.call-preview-shell{position:relative;display:flex;flex-direction:column;min-height:100%;background:var(--call-bg);background-image:var(--call-pattern);color:var(--call-text)}
+#callReadinessDialog.call-preview-dialog,#callIncomingDialog.call-preview-dialog{width:min(440px,calc(100% - 24px));height:auto;min-height:min(520px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);padding:0;overflow:hidden;border:1px solid var(--call-border);border-radius:26px;background:var(--call-bg);color:var(--call-text);box-shadow:0 28px 90px #06101d55}
+.call-preview-shell{position:relative;display:flex;flex-direction:column;min-height:min(520px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);overflow-y:auto;overscroll-behavior:contain;background:var(--call-bg);background-image:var(--call-pattern);color:var(--call-text)}
 .call-stage-header{display:grid;grid-template-columns:auto 1fr auto;align-items:start;gap:10px;min-height:56px;padding:calc(10px + env(safe-area-inset-top)) 14px 6px}
 .call-stage-identity{min-width:0;display:grid;gap:2px;justify-items:start;padding-top:2px}
 .call-stage-label{padding:0;border:0;background:none;color:var(--call-muted);font-size:10px;font-weight:800;letter-spacing:.13em;text-transform:uppercase}
@@ -38,9 +38,11 @@ dialog{width:min(410px,calc(100% - 28px));border:1px solid var(--border-strong);
 .call-stage-icon{width:38px;height:38px;display:grid;place-items:center;padding:0;border:0;border-radius:50%;background:var(--call-controlbg);color:var(--call-text)}
 .call-stage-icon svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .call-stage-body{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:4px 22px 10px;text-align:center}
-.call-stage-security{display:flex;align-items:center;justify-content:center;gap:6px;margin:0 0 14px;color:var(--call-muted);font-size:11px}
+.call-stage-security{display:flex;align-items:center;justify-content:center;gap:6px;margin:0 0 12px;color:var(--call-muted);font-size:11px}
+.call-stage-security[hidden]{display:none!important}
+.call-stage-dock[hidden]{display:none!important}
 .call-stage-security svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-.call-stage-avatar{width:min(190px,44vw);aspect-ratio:1;display:grid;place-items:center;border-radius:50%;background:var(--call-avatar);color:var(--call-avatartext);box-shadow:0 16px 48px #00000030}
+.call-stage-avatar{width:min(168px,38vw);aspect-ratio:1;display:grid;place-items:center;border-radius:50%;background:var(--call-avatar);color:var(--call-avatartext);box-shadow:0 16px 48px #00000030}
 .call-stage-avatar span{font-size:clamp(38px,11vw,54px);font-weight:600;letter-spacing:.03em}
 .call-stage-name{max-width:100%;margin:16px 0 2px;color:var(--call-text);font-size:clamp(21px,5.6vw,25px);font-weight:600;letter-spacing:-.01em;overflow-wrap:anywhere}
 .call-stage-substatus{margin:0;color:var(--call-muted);font-size:13px;line-height:1.45}
@@ -80,9 +82,10 @@ dialog{width:min(410px,calc(100% - 28px));border:1px solid var(--border-strong);
 .call-stage-incoming-answer svg{background:var(--call-green);color:var(--call-ongreen);stroke:none;fill:var(--call-ongreen)}
 .call-stage-incoming-answer svg path{fill:var(--call-ongreen)}
 .call-stage-incoming-action:disabled{opacity:.42}
-.call-terminal{display:grid;justify-items:center;gap:8px;padding:10px 22px 16px;text-align:center}
+.call-terminal{display:grid;justify-items:center;gap:10px;margin:0 18px 18px;padding:16px 20px;border:1px solid var(--call-border);border-radius:18px;background:var(--call-dockbg);text-align:center}
 .call-terminal[hidden]{display:none!important}
 .call-terminal-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+.call-terminal-actions .call-stage-answer{min-width:140px;min-height:44px;margin-top:4px;padding:0 20px}
 .call-stage-limit{max-height:0;overflow:hidden;margin:0;padding:0 20px;color:var(--call-muted);font-size:10px;line-height:1.55;background:var(--call-dockbg);transition:max-height .2s ease,padding .2s ease}
 .call-stage-limit b{color:var(--call-text)}
 .call-preview-shell:focus-within .call-stage-limit,.call-stage-limit:focus,.call-stage-limit:hover{max-height:220px;overflow:auto;padding:10px 20px calc(12px + env(safe-area-inset-bottom))}
@@ -320,8 +323,8 @@ dialog{font-size:max(.9rem,calc(.9rem * var(--font-scale,1)));padding:24px;max-h
 @media(prefers-reduced-motion:reduce){.call-preview-minibar,.call-preview-shell,.call-preview-action{animation:none!important;transition:none!important}}
 
 /* Call terminal state: shown after a call ends, with an explicit retry path. */
-.call-terminal { display: grid; gap: 0.75rem; justify-items: center; padding: 1rem; border-radius: 18px; background: var(--surface-raised, rgba(15, 23, 42, 0.06)); text-align: center; }
-.call-terminal[hidden] { display: none; }
-.call-terminal-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; justify-content: center; }
+.call-terminal { display: grid; gap: 10px; justify-items: center; margin: 0 18px 18px; padding: 16px 20px; border: 1px solid var(--call-border); border-radius: 18px; background: var(--call-dockbg); text-align: center; }
+.call-terminal[hidden] { display: none !important; }
+.call-terminal-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
 .call-incoming-avatar { margin: 0 auto 0.5rem; }
 .call-preview-control[disabled], .call-preview-mode button[disabled] { opacity: 0.55; cursor: not-allowed; }

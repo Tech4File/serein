@@ -14,8 +14,8 @@ test('the Web call flow is gated by the shared core call lifecycle', () => {
   // call bytes are zeroed after the core copies them
   assert.match(app, /finally\s*\{\s*callBytes\.fill\(0\);\s*localBytes\.fill\(0\);\s*\}/);
   // every setup gate is claimed only from verified evidence
-  assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.inviteDelivered\(callPeerDeviceId\(activeCallState\)\)\)/);
-  assert.match(app, /if\s*\(lifecycle\.phase === 'creating' \|\| lifecycle\.phase === 'ringing'\) lifecycle\.inviteDelivered\(winner\);\s*if\s*\(activeCallState\?\.isCaller\s*&&\s*lifecycle\.phase\s*===\s*'ringing'\)\s*lifecycle\.answerWon\(winner\);/);
+  assert.match(app, /lifecycle\.inviteDelivered\(peerBytes\)/);
+  assert.match(app, /if\s*\(lifecycle\.phase === 'creating' \|\| lifecycle\.phase === 'ringing'\) lifecycle\.inviteDelivered\(winnerBytes\);\s*if\s*\(activeCallState\?\.isCaller\s*&&\s*lifecycle\.phase\s*===\s*'ringing'\)\s*lifecycle\.answerWon\(winnerBytes\);/);
   assert.match(app, /!call\.invitedDeviceIds\.includes\(peerDeviceId\)/);
   assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.peerIdentityVerified\(\)\)/);
   assert.match(app, /callLifecycleGate\(lifecycle\s*=>\s*lifecycle\.verifyMembershipEpoch\(epoch,\s*epoch\)\)/);
