@@ -573,9 +573,8 @@
           }
           sendFrame(framed);
         },
-        error: error => {
+        error: () => {
           if (closed) return;
-          if (typeof global.console?.warn === 'function') global.console.warn('Video encoder error:', error?.message || error);
           // An encoder failure means the local sender is dead; ask for a keyframe so the
           // stream restarts cleanly when a new encoder is configured.
           pendingKeyframe = true;
