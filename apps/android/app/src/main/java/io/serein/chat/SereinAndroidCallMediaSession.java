@@ -11,6 +11,8 @@ import android.media.MediaCodec;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.NoiseSuppressor;
 import android.os.SystemClock;
 import android.util.Base64;
 import org.json.JSONObject;
@@ -85,6 +87,8 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
     private volatile boolean speakerphoneEnabled;
     private volatile AudioRecord recorder;
     private volatile Thread mediaThread;
+    private AcousticEchoCanceler echoCanceler;
+    private NoiseSuppressor noiseSuppressor;
 
     private int savedAudioMode = AudioManager.MODE_NORMAL;
     private boolean savedSpeakerState;
@@ -222,7 +226,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
         long objectId = event.optLong("object_id", -1);
         if (objectId < 0 || objectId > MAX_MOQT_VARINT) return false;
         String encoded = event.optString("payload_b64", "");
-        if (encoded.isEmpty() || encoded.length() > 1262 || !encoded.matches("[A-Za-z0-9_-]+")) return false;
+        if (encoded.isEmpty() || encoded.length() > 1262 || !isBase64Url(encoded)) return false;
         byte[] payload;
         try { payload = Base64.decode(encoded, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING); }
         catch (IllegalArgumentException malformed) { return false; }
@@ -305,6 +309,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
             if (input.getState() != AudioRecord.STATE_INITIALIZED)
                 throw new IllegalStateException("Android microphone could not initialize for this call.");
             enterCommunicationAudioMode();
+            attachVoiceEffects(input.getAudioSessionId());
             input.startRecording();
             listener.onStatus("Opus tracks are authorized. Microphone capture is active; waiting for bidirectional encrypted audio. NOT CONNECTED.");
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -349,6 +354,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
             }
             stopCodec(encoder);
             stopCodec(decoder);
+            releaseVoiceEffects();
             restoreAudioMode();
         }
     }
@@ -390,6 +396,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
             if (input.getState() != AudioRecord.STATE_INITIALIZED)
                 throw new IllegalStateException("Android microphone could not initialize for this call.");
             enterCommunicationAudioMode();
+            attachVoiceEffects(input.getAudioSessionId());
             input.startRecording();
             listener.onStatus("Authenticated " + profileLabel() + " tracks are authorized. Microphone capture is active; waiting for bidirectional encrypted audio. NOT CONNECTED.");
             while (!closed.get()) {
@@ -421,6 +428,7 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
                 try { speaker.pause(); speaker.flush(); speaker.stop(); } catch (RuntimeException ignored) {}
                 try { speaker.release(); } catch (RuntimeException ignored) {}
             }
+            releaseVoiceEffects();
             restoreAudioMode();
         }
     }
@@ -575,13 +583,50 @@ final class SereinAndroidCallMediaSession implements AutoCloseable {
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build();
         AudioTrack track = new AudioTrack.Builder().setAudioAttributes(attributes).setAudioFormat(format)
                 .setBufferSizeInBytes(Math.max(minimum * 2, frameBytes * 4))
-                .setTransferMode(AudioTrack.MODE_STREAM).build();
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY).build();
         if (track.getState() != AudioTrack.STATE_INITIALIZED) {
             track.release();
             throw new IllegalStateException("Android audio output could not initialize.");
         }
         track.play();
         return track;
+    }
+
+    private void attachVoiceEffects(int sessionId) {
+        if (sessionId <= 0) return;
+        try {
+            if (AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = AcousticEchoCanceler.create(sessionId);
+                if (echoCanceler != null) echoCanceler.setEnabled(true);
+            }
+        } catch (RuntimeException ignored) { echoCanceler = null; }
+        try {
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(sessionId);
+                if (noiseSuppressor != null) noiseSuppressor.setEnabled(true);
+            }
+        } catch (RuntimeException ignored) { noiseSuppressor = null; }
+    }
+
+    private void releaseVoiceEffects() {
+        if (echoCanceler != null) {
+            try { echoCanceler.release(); } catch (RuntimeException ignored) {}
+            echoCanceler = null;
+        }
+        if (noiseSuppressor != null) {
+            try { noiseSuppressor.release(); } catch (RuntimeException ignored) {}
+            noiseSuppressor = null;
+        }
+    }
+
+    private static boolean isBase64Url(String value) {
+        for (int i = 0, n = value.length(); i < n; i++) {
+            char c = value.charAt(i);
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+        }
+        return true;
     }
 
     private void enterCommunicationAudioMode() {

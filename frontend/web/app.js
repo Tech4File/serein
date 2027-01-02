@@ -1652,12 +1652,75 @@
       groupCallsAvailable,
       onSelect: id => { void inviteToCall(id); }
     });
+    renderAddPersonRoster();
     addPersonPicker.render({
       contacts: addPersonContacts(),
       inCallIds: callRosterInCallIds(),
       groupCallsAvailable
     });
     if (!dialog.open) dialog.showModal();
+  }
+  function renderAddPersonRoster() {
+    const host = $('callRosterSection');
+    if (!host) return;
+    const rows = callStageParticipants();
+    while (host.firstChild) host.removeChild(host.firstChild);
+    if (!activeCallState && !callPreviewState) { host.hidden = true; return; }
+    host.hidden = false;
+    const heading = document.createElement('p');
+    heading.className = 'eyebrow call-roster-heading';
+    heading.textContent = `IN THIS CALL (${rows.length})`;
+    host.appendChild(heading);
+    const list = document.createElement('ul');
+    list.className = 'call-roster-list';
+    for (const member of rows) {
+      const item = document.createElement('li');
+      item.className = 'call-roster-item';
+      const avatar = document.createElement('span');
+      avatar.className = 'call-roster-avatar';
+      const name = String(member.name || 'Participant');
+      avatar.textContent = name.slice(0, 1).toUpperCase();
+      const meta = document.createElement('div');
+      meta.className = 'call-roster-meta';
+      const title = document.createElement('b');
+      title.textContent = member.self ? `${name} (You)` : name;
+      const status = document.createElement('span');
+      if (member.self) {
+        const micLabel = callMuted ? 'Muted' : 'Mic on';
+        const camActive = !!((callRoomSession?.committed && callRoomMedia?.cameraEnabled) || callVideoMediaChannel?.cameraEnabled);
+        status.textContent = activeCallState?.mediaMode === 2 ? `${micLabel} · ${camActive ? 'Camera on' : 'Camera off'}` : `${micLabel} · Audio`;
+      } else {
+        status.textContent = member.joined === false ? 'Invited' : 'In this call';
+      }
+      meta.appendChild(title);
+      meta.appendChild(status);
+      item.appendChild(avatar);
+      item.appendChild(meta);
+      const icons = document.createElement('div');
+      icons.className = 'call-roster-icons';
+      if (member.self) {
+        const micIcon = document.createElement('span');
+        const muted = !!callMuted;
+        micIcon.className = muted ? 'call-roster-badge is-warn' : 'call-roster-badge is-live';
+        micIcon.textContent = muted ? 'Mic off' : 'Mic';
+        icons.appendChild(micIcon);
+        if (activeCallState?.mediaMode === 2) {
+          const camOn = !!((callRoomSession?.committed && callRoomMedia?.cameraEnabled) || callVideoMediaChannel?.cameraEnabled);
+          const camIcon = document.createElement('span');
+          camIcon.className = camOn ? 'call-roster-badge is-live' : 'call-roster-badge';
+          camIcon.textContent = camOn ? 'Cam' : 'Cam off';
+          icons.appendChild(camIcon);
+        }
+      } else {
+        const stateBadge = document.createElement('span');
+        stateBadge.className = member.joined === false ? 'call-roster-badge' : 'call-roster-badge is-live';
+        stateBadge.textContent = member.joined === false ? 'Invited' : 'Connected';
+        icons.appendChild(stateBadge);
+      }
+      item.appendChild(icons);
+      list.appendChild(item);
+    }
+    host.appendChild(list);
   }
   function closeAddPerson() {
     const dialog = $('addPersonDialog');

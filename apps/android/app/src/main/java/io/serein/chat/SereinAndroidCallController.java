@@ -253,6 +253,19 @@ final class SereinAndroidCallController implements AutoCloseable {
 
     UUID currentActiveCallId() { synchronized (callLock) { return activeCallId; } }
 
+    List<JSONObject> currentRoomParticipants() {
+        List<JSONObject> copy = new ArrayList<>();
+        synchronized (callLock) {
+            JSONArray parts = lastParticipants;
+            for (int i = 0; parts != null && i < parts.length(); i++) {
+                JSONObject p = parts.optJSONObject(i);
+                if (p == null) continue;
+                try { copy.add(new JSONObject(p.toString())); } catch (Exception ignored) { }
+            }
+        }
+        return copy;
+    }
+
     java.util.Set<String> currentRoomParticipantUserIds() {
         java.util.Set<String> ids = new java.util.HashSet<>();
         synchronized (callLock) {

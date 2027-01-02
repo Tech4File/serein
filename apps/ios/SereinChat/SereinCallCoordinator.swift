@@ -43,6 +43,17 @@ final class SereinCallCoordinator: ObservableObject {
     @Published private(set) var statusText = ""
     @Published private(set) var peerName = ""
     @Published private(set) var mediaMode: UInt8 = 1
+    @Published private(set) var requestedMediaMode: UInt8 = 1
+    var lastCallMediaMode: UInt8 { requestedMediaMode == 2 && Self.nativeVideoAvailable ? 2 : 1 }
+    struct RosterRow: Identifiable {
+        let id: String
+        let name: String
+        let detail: String
+        let active: Bool
+        let isSelf: Bool
+        let isMuted: Bool?
+        let cameraOn: Bool?
+    }
     @Published private(set) var isCaller = false
     @Published private(set) var keysConfirmed = false
     /// True only after the hub confirms the invitation was delivered to the peer
@@ -327,6 +338,29 @@ final class SereinCallCoordinator: ObservableObject {
         return "Member"
     }
 
+    func participantRosterRows() -> [RosterRow] {
+        var rows: [RosterRow] = []
+        let selfKey = localUserID?.uuidString.lowercased() ?? "self"
+        let selfDetail = (muted ? "Muted" : "Mic on") + (mediaMode == 2 ? (cameraEnabled ? " · Camera on" : " · Camera off") : " · Audio")
+        rows.append(RosterRow(id: selfKey, name: "You", detail: selfDetail, active: true,
+                              isSelf: true, isMuted: muted, cameraOn: mediaMode == 2 ? cameraEnabled : nil))
+        var seen = Set<String>([selfKey])
+        for participant in roomParticipants {
+            let key = participant.userID.uuidString.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            let detail = participant.joined ? "Joined call" : (participant.deviceID != nil ? "Connecting…" : "Invited")
+            rows.append(RosterRow(id: key, name: displayName(for: participant.userID), detail: detail,
+                                  active: participant.joined, isSelf: false, isMuted: nil, cameraOn: nil))
+        }
+        if let peerKey = engine?.callPeerUserID?.uuidString.lowercased(), seen.insert(peerKey).inserted {
+            let detail = phase == .connected ? "In this call" : "Connecting…"
+            rows.append(RosterRow(id: peerKey, name: peerName.isEmpty ? "Contact" : peerName,
+                                  detail: detail, active: phase == .connected, isSelf: false,
+                                  isMuted: nil, cameraOn: nil))
+        }
+        return rows
+    }
+
     /// Invites an accepted contact into the current live call room via kind-10 `add_member`.
     /// Per backend `CallControlKind::AddMember`, `recipientDeviceID` on the signed envelope
     /// must be one of the invited contact's eligible devices (never an existing peer's device).
@@ -396,6 +430,7 @@ final class SereinCallCoordinator: ObservableObject {
         self.localUserID = localUserID
         self.localDeviceID = localDeviceID
         self.mediaMode = mediaMode
+        self.requestedMediaMode = mediaMode
         isCaller = true
         peerName = engine.peerDisplayName
         phase = .preparing
@@ -484,6 +519,7 @@ final class SereinCallCoordinator: ObservableObject {
         cameraConsent = startCamera
         cameraEnabled = startCamera
         mediaMode = keepVideoMode ? 2 : 1
+        requestedMediaMode = mediaMode
         statusText = incomingIsGroup
             ? "Answering group call over the authenticated QUIC/MOQT session…"
             : "Answering over the authenticated QUIC/MOQT session…"

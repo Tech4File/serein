@@ -79,6 +79,10 @@ public final class SereinConversationActivity extends Activity {
     private ImageButton audioCallButton, videoCallButton;
     private LinearLayout callActionRow;
     private Button muteCallButton, speakerCallButton, addPersonCallButton, endCallButton;
+    private LinearLayout callLiveBanner, callEndedBanner;
+    private TextView callLiveTitle, callLiveTimer, callStageBadge, callAudioPipLabel, callEndedText;
+    private Button callAgainButton, callEndedDismissButton, callBannerPipButton;
+    private int lastRequestedCallMode = 1;
     private SereinAndroidCallController callController;
     private SereinCallRinger callRinger;
     private long callConnectedAtMs;
@@ -215,7 +219,9 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
                 if(isFinishing())return;
                 callRemoteVideoVisible=visible;
                 if(callVideoView!=null&&activeCallMediaMode==2)callVideoView.setContentDescription(visible?"Decoded remote video":"Waiting for remote video");
-                if(callPipButton!=null)callPipButton.setVisibility(visible?View.VISIBLE:View.GONE);
+                if(callPipButton!=null)callPipButton.setVisibility((visible||callMediaConnected)?View.VISIBLE:View.GONE);
+                if(callAudioPipLabel!=null)callAudioPipLabel.setVisibility(visible?View.GONE:View.VISIBLE);
+                if(callStageBadge!=null)updateCallStageBadge();
                 setCallStatus(visible?"Remote video decoded and rendering. Encrypted audio and video are separate paths.":(callMediaConnected?"Video is not currently decoded; encrypted audio continues.":callStatusText));
             }
             @Override public void onVideoStatus(String message){
@@ -225,10 +231,10 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             }
             @Override public void onMediaStatus(String message){if(!isFinishing()){
                 String text=message==null?"":message;
-                if(text.startsWith("RECONNECTING")){pauseCallDurationTicker();callReconnecting=true;refreshCallActionButtons();}
-                else if(text.startsWith("RECONNECTED ·")){callReconnecting=false;callMediaConnected=true;startCallDurationTicker();refreshCallActionButtons();}
-                else if(text.startsWith("RECONNECT FAILED")||text.startsWith("RECONNECT VERIFIED")&&text.contains("NOT RESTORED")){callReconnecting=false;}
-                else if(text.startsWith("Connected: encrypted ")){cancelAndroidCallDeadline(activeControlCallId);callMediaConnected=true;callReconnecting=false;callMuted=false;callSpeakerphoneEnabled=false;refreshCallActionButtons();startCallDurationTicker();}
+                if(text.startsWith("RECONNECTING")){pauseCallDurationTicker();callReconnecting=true;updateCallLiveBanner("Reconnecting…",false);refreshCallActionButtons();}
+                else if(text.startsWith("RECONNECTED ·")){callReconnecting=false;callMediaConnected=true;updateCallLiveBanner("Connected",true);startCallDurationTicker();refreshCallActionButtons();}
+                else if(text.startsWith("RECONNECT FAILED")||text.startsWith("RECONNECT VERIFIED")&&text.contains("NOT RESTORED")){callReconnecting=false;updateCallLiveBanner("Connecting…",false);}
+                else if(text.startsWith("Connected: encrypted ")){cancelAndroidCallDeadline(activeControlCallId);callMediaConnected=true;callReconnecting=false;callMuted=false;callSpeakerphoneEnabled=false;updateCallLiveBanner("Connected",true);refreshCallActionButtons();startCallDurationTicker();}
                 setCallStatus(text);}}
             @Override public void onGroupAudioState(UUID callId,long epoch,boolean captureStarted,String message){
                 if(isFinishing()||activeControlCallId==null||!activeControlCallId.equals(callId))return;
@@ -304,15 +310,19 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
     }
     private void placeAndroidCall(int mode){
         String mediaName=mode==1?"audio":"video";
-                setCallStatus("Creating signed call invitation…");creatingControlCall=true;refreshCallButtons();
-                callController.createOneToOne(mode).whenComplete((callId,error)->runOnUiThread(()->{
-                    if(isFinishing())return;
-                    creatingControlCall=false;
-                    if(error!=null){setCallStatus("Call invitation was not sent: "+safeError(error));refreshCallButtons();drainDeferredCallEvents();return;}
-                    activeControlCallId=callId;activeControlPeerDeviceId=null;activeControlMembershipEpoch=1;activeControlCallIsCaller=true;activeCallMediaMode=mode;callCameraEnabled=mode==2;
-                    armAndroidCallDeadline(callId,1);
-                    setCallStatus("Call request sent; waiting for an invite-delivery event. Endpoint setup and "+mediaName+" media are not ready.");refreshCallButtons();drainDeferredCallEvents();
-                }));
+        lastRequestedCallMode=mode;
+        hideCallEndedBanner();
+        updateCallLiveBanner("Calling…",false);
+        setCallStatus("Creating signed call invitation…");creatingControlCall=true;refreshCallButtons();
+        callController.createOneToOne(mode).whenComplete((callId,error)->runOnUiThread(()->{
+            if(isFinishing())return;
+            creatingControlCall=false;
+            if(error!=null){hideCallLiveBanner();setCallStatus("Call invitation was not sent: "+safeError(error));refreshCallButtons();drainDeferredCallEvents();return;}
+            activeControlCallId=callId;activeControlPeerDeviceId=null;activeControlMembershipEpoch=1;activeControlCallIsCaller=true;activeCallMediaMode=mode;callCameraEnabled=mode==2;
+            armAndroidCallDeadline(callId,1);
+            updateCallLiveBanner("Calling…",false);
+            setCallStatus("Call request sent; waiting for an invite-delivery event. Endpoint setup and "+mediaName+" media are not ready.");refreshCallButtons();drainDeferredCallEvents();
+        }));
     }
     private void drainDeferredCallEvents(){while(started&&!creatingControlCall&&!deferredCallEvents.isEmpty())handleAndroidCallEvent(deferredCallEvents.removeFirst());}
     private void armAndroidCallDeadline(UUID callId,int phase){
@@ -421,7 +431,7 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         }
         activeControlMembershipEpoch=Math.max(1,event.optLong("membership_epoch",activeControlMembershipEpoch));
         switch(kind){
-            case "calling": setCallStatus("Ringing\u2026 the hub authorized this call and delivered the invitation to the pinned recipient device. Waiting for an answer; Connected appears only after encrypted audio is verified in both directions.");break;
+            case "calling": updateCallLiveBanner("Ringing…",false); setCallStatus("Ringing\u2026 the hub authorized this call and delivered the invitation to the pinned recipient device. Waiting for an answer; Connected appears only after encrypted audio is verified in both directions.");break;
             case "participant_connecting":
                 armAndroidCallDeadline(activeControlCallId,2);
                 JSONArray participants=event.optJSONArray("participants");
@@ -484,8 +494,10 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         boolean groupInvite=invitedMembers!=null&&invitedMembers.length()>2;
         boolean keepVideoMode=!groupInvite&&"video".equals(invite.optString("media_mode"))&&callController.nativeVideoAvailable();
         boolean video=withVideo&&keepVideoMode;
-        try{activeControlCallId=UUID.fromString(invite.getString("call_id"));activeControlPeerDeviceId=invite.getString("caller_device_id");activeControlMembershipEpoch=invite.getLong("membership_epoch");activeControlCallIsCaller=false;activeCallMediaMode=keepVideoMode?2:1;callCameraEnabled=video;}
+        try{activeControlCallId=UUID.fromString(invite.getString("call_id"));activeControlPeerDeviceId=invite.getString("caller_device_id");activeControlMembershipEpoch=invite.getLong("membership_epoch");activeControlCallIsCaller=false;activeCallMediaMode=keepVideoMode?2:1;lastRequestedCallMode=activeCallMediaMode;callCameraEnabled=video;}
         catch(Exception invalid){stopIncomingCallRing("malformed_invite");cancelAndroidCallDeadline(null);if(incomingCallDialog!=null&&incomingCallDialog.isShowing())incomingCallDialog.dismiss();incomingCallDialog=null;pendingIncomingCall=null;setCallStatus("Incoming call context was malformed.");refreshCallButtons();return;}
+        hideCallEndedBanner();
+        updateCallLiveBanner("Connecting…",false);
         pendingIncomingCall=null;incomingCallDialog=null;stopIncomingCallRing("answered");armAndroidCallDeadline(activeControlCallId,2);
         setCallStatus(video?"Sending signed video answer; waiting for authenticated endpoint setup. No media is active.":"Sending signed answer; waiting for authenticated endpoint setup. No media is active.");refreshCallButtons();
         callController.answerInvite(invite,video).whenComplete((ignored,error)->runOnUiThread(()->{if(isFinishing())return;if(error!=null){finishAndroidCallControl("Answer failed: "+safeError(error));}else setCallStatus("Answer accepted by the hub. Connecting\u2026 endpoint setup is running; Connected appears only after encrypted audio is verified in both directions.");}));
@@ -649,6 +661,10 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             if(!callMediaConnected||isFinishing())return;
             Long coreElapsed=callController==null?null:callController.connectedElapsedMs();
             long seconds=coreElapsed!=null?Math.max(0,coreElapsed/1000):Math.max(0,(System.currentTimeMillis()-callConnectedAtMs)/1000);
+            String clock=String.format(java.util.Locale.ROOT,"%02d:%02d",seconds/60,seconds%60);
+            if(callLiveTimer!=null){callLiveTimer.setText(clock);callLiveTimer.setVisibility(View.VISIBLE);}
+            if(callStageBadge!=null)updateCallStageBadge(clock);
+            if(callAudioPipLabel!=null&&!callRemoteVideoVisible)callAudioPipLabel.setText(contact.optString("display_name","Call")+"\n"+clock);
             setCallStatus(String.format(java.util.Locale.ROOT,
                 "Connected · %02d:%02d · encrypted audio verified in both directions.",seconds/60,seconds%60));
             startCallDurationTicker();
@@ -693,9 +709,11 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         if(callPipContainer!=null)callPipContainer.setVisibility(View.GONE);
         if(callPipButton!=null)callPipButton.setVisibility(View.GONE);
         if(callCameraButton!=null)callCameraButton.setVisibility(View.GONE);
+        hideCallLiveBanner();
         refreshCallActionButtons();
         if(incomingCallDialog!=null&&incomingCallDialog.isShowing())incomingCallDialog.dismiss();incomingCallDialog=null;
         setCallStatus(message);refreshCallButtons();
+        if(!isFinishing()&&!isDestroyed()&&message!=null&&!message.isEmpty())showCallEndedBanner(message);
     }
     private boolean callGroupAudioActive;
     private void toggleCallMute(){
@@ -711,16 +729,123 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
     private void refreshCallActionButtons(){
         boolean visible=(callMediaConnected||callGroupAudioActive)&&activeControlCallId!=null;
         if(callActionRow!=null)callActionRow.setVisibility(visible?View.VISIBLE:View.GONE);
+        int neutralBg=SereinUi.isDark(this)?0xFF202C33:0xFFF1F5F3;
+        int neutralFg=SereinUi.text(this);
+        int activeBg=SereinUi.accent(this);
+        int activeFg=SereinUi.isDark(this)?0xFF0B201A:0xFFFFFFFF;
         if(callCameraButton!=null){
             boolean videoControlActive=(callMediaConnected||callGroupAudioActive)&&activeCallMediaMode==2;
             callCameraButton.setVisibility(videoControlActive?View.VISIBLE:View.GONE);
-            callCameraButton.setText(callCameraEnabled?"Camera off":"Camera on");
+            styleCallActionButton(callCameraButton,
+                callCameraEnabled?R.drawable.ic_media_video_24:R.drawable.ic_call_video_off_24,
+                callCameraEnabled?"Cam on":"Cam off",
+                callCameraEnabled?activeBg:neutralBg,
+                callCameraEnabled?activeFg:neutralFg);
             callCameraButton.setContentDescription(callCameraEnabled?"Stop sending camera frames":"Start sending camera frames");
         }
-        if(muteCallButton!=null){muteCallButton.setText(callMuted?"Unmute":"Mute");muteCallButton.setContentDescription(callMuted?"Unmute microphone":"Mute microphone");muteCallButton.setEnabled(visible);}
-        if(speakerCallButton!=null){speakerCallButton.setText(callSpeakerphoneEnabled?"Earpiece":"Speaker");speakerCallButton.setContentDescription(callSpeakerphoneEnabled?"Route call audio away from speakerphone":"Route call audio to speakerphone");speakerCallButton.setEnabled(callMediaConnected);}
-        if(addPersonCallButton!=null){addPersonCallButton.setEnabled(visible&&callController!=null);addPersonCallButton.setVisibility(visible?View.VISIBLE:View.GONE);}
-        if(endCallButton!=null){endCallButton.setEnabled(activeControlCallId!=null);endCallButton.setVisibility(activeControlCallId!=null?View.VISIBLE:View.GONE);}
+        if(muteCallButton!=null){
+            styleCallActionButton(muteCallButton,
+                callMuted?R.drawable.ic_call_mic_off_24:R.drawable.ic_call_mic_24,
+                callMuted?"Unmute":"Mute",
+                callMuted?0xFFB45309:neutralBg,
+                callMuted?0xFFFFFFFF:neutralFg);
+            muteCallButton.setContentDescription(callMuted?"Unmute microphone":"Mute microphone");
+            muteCallButton.setEnabled(visible);
+        }
+        if(speakerCallButton!=null){
+            styleCallActionButton(speakerCallButton,
+                callSpeakerphoneEnabled?R.drawable.ic_call_speaker_24:R.drawable.ic_call_speaker_off_24,
+                callSpeakerphoneEnabled?"Earpiece":"Speaker",
+                callSpeakerphoneEnabled?activeBg:neutralBg,
+                callSpeakerphoneEnabled?activeFg:neutralFg);
+            speakerCallButton.setContentDescription(callSpeakerphoneEnabled?"Route call audio away from speakerphone":"Route call audio to speakerphone");
+            speakerCallButton.setEnabled(callMediaConnected);
+        }
+        if(addPersonCallButton!=null){
+            styleCallActionButton(addPersonCallButton,R.drawable.ic_call_add_person_24,"Add",neutralBg,neutralFg);
+            addPersonCallButton.setEnabled(visible&&callController!=null);
+            addPersonCallButton.setVisibility(visible?View.VISIBLE:View.GONE);
+        }
+        if(endCallButton!=null){
+            styleCallActionButton(endCallButton,R.drawable.ic_call_end_24,"End",0xFFD93025,0xFFFFFFFF);
+            endCallButton.setEnabled(activeControlCallId!=null);
+            endCallButton.setVisibility(activeControlCallId!=null?View.VISIBLE:View.GONE);
+        }
+        if(callPipButton!=null&&!isInPictureInPictureMode()){
+            callPipButton.setVisibility((callMediaConnected||callRemoteVideoVisible)&&activeControlCallId!=null?View.VISIBLE:View.GONE);
+        }
+        if(callBannerPipButton!=null&&!isInPictureInPictureMode()){
+            callBannerPipButton.setVisibility(callMediaConnected&&activeCallMediaMode!=2&&activeControlCallId!=null?View.VISIBLE:View.GONE);
+        }
+        updateCallStageBadge();
+    }
+    private void styleCallActionButton(Button button,int iconRes,String label,int bgColor,int fgColor){
+        button.setText(label);
+        button.setTextColor(fgColor);
+        button.setAllCaps(false);
+        button.setMaxLines(1);
+        button.setSingleLine(true);
+        button.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        button.setTextSize(SereinUi.fontSize(this,10));
+        button.setPadding(dp(2),dp(6),dp(2),dp(6));
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setMinHeight(dp(54));
+        button.setBackground(SereinUi.shape(this,bgColor,14));
+        android.graphics.drawable.Drawable icon=getDrawable(iconRes);
+        if(icon!=null){
+            icon=icon.mutate();
+            icon.setTint(fgColor);
+            icon.setBounds(0,0,dp(21),dp(21));
+            button.setCompoundDrawables(null,icon,null,null);
+            button.setCompoundDrawablePadding(dp(2));
+        }
+    }
+    private void updateCallLiveBanner(String label,boolean showTimer){
+        if(callLiveBanner==null)return;
+        callLiveBanner.setVisibility(View.VISIBLE);
+        String peerName=contact==null?"Call":contact.optString("display_name","Call");
+        if(callLiveTitle!=null)callLiveTitle.setText(peerName+" · "+label);
+        if(callLiveTimer!=null){
+            if(!showTimer){callLiveTimer.setVisibility(View.GONE);callLiveTimer.setText("");}
+            else if(callLiveTimer.getText().length()==0)callLiveTimer.setVisibility(View.VISIBLE);
+        }
+        updateCallStageBadge();
+    }
+    private void hideCallLiveBanner(){
+        if(callLiveBanner!=null)callLiveBanner.setVisibility(View.GONE);
+        if(callLiveTimer!=null){callLiveTimer.setText("");callLiveTimer.setVisibility(View.GONE);}
+    }
+    private void updateCallStageBadge(){updateCallStageBadge(callLiveTimer==null?"":callLiveTimer.getText().toString());}
+    private void updateCallStageBadge(String clock){
+        if(callStageBadge==null)return;
+        String peerName=contact==null?"Call":contact.optString("display_name","Call");
+        if(callRemoteVideoVisible){
+            callStageBadge.setText(clock.isEmpty()?peerName:peerName+" · "+clock);
+        }else if(activeCallMediaMode==2){
+            callStageBadge.setText(clock.isEmpty()?"Waiting for remote video":peerName+" · "+clock+" · audio live");
+        }else{
+            callStageBadge.setText(clock.isEmpty()?peerName:peerName+" · "+clock);
+        }
+    }
+    private void showCallEndedBanner(String message){
+        if(callEndedBanner==null||callEndedText==null)return;
+        callEndedText.setText(message);
+        callEndedBanner.setVisibility(View.VISIBLE);
+    }
+    private void hideCallEndedBanner(){
+        if(callEndedBanner!=null)callEndedBanner.setVisibility(View.GONE);
+    }
+    private void updateVideoTransform(int viewWidth,int viewHeight){
+        if(callVideoView==null||viewWidth<=0||viewHeight<=0)return;
+        float videoRatio=640f/480f;
+        float viewRatio=(float)viewWidth/(float)viewHeight;
+        float scaleX=1f,scaleY=1f;
+        if(viewRatio>videoRatio){scaleX=videoRatio/viewRatio;}
+        else{scaleY=viewRatio/videoRatio;}
+        android.graphics.Matrix matrix=new android.graphics.Matrix();
+        matrix.setScale(scaleX,scaleY,viewWidth/2f,viewHeight/2f);
+        callVideoView.setTransform(matrix);
     }
     private void showAddPersonPicker(){
         if(callController==null||activeControlCallId==null||(!callMediaConnected&&!callGroupAudioActive)){toast("Connect the call before adding someone.");return;}
@@ -731,40 +856,97 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             String selfUser=engine==null?"":engine.localUserId();
             String currentPeer=contact==null?"":contact.optString("user_id","");
             java.util.Set<String> roomMemberIds=callController.currentRoomParticipantUserIds();
-            LinearLayout list=SereinUi.column(this);list.setPadding(dp(14),dp(10),dp(14),dp(10));
-            final Dialog picker=new Dialog(this);
-            picker.setTitle("Add person to call");
-            int added=0;
+            java.util.Map<String,String> namesById=new java.util.HashMap<>();
+            if(contact!=null)namesById.put(currentPeer,contact.optString("display_name",contact.optString("username","Contact")));
             for(int i=0;i<rows.length();i++){
                 JSONObject row=rows.optJSONObject(i);
-                if(row==null||row.optBoolean("deleted")||row.optBoolean("blocked")||row.optBoolean("history_only"))continue;
-                String uid=row.optString("user_id","");
-                if(uid.isEmpty()||uid.equals(selfUser))continue;
-                String name=row.optString("display_name",row.optString("username","Contact"));
-                boolean inCall=uid.equals(currentPeer)||roomMemberIds.contains(uid);
-                JSONArray devs=row.optJSONArray("devices");
-                java.util.List<String> devIds=new java.util.ArrayList<>();
-                for(int d=0;devs!=null&&d<devs.length();d++){
-                    JSONObject dev=devs.optJSONObject(d);
-                    if(dev!=null&&!dev.optString("id","").isEmpty()&&!dev.optString("id","").equals(engine.localDeviceId()))
-                        devIds.add(dev.optString("id"));
-                }
-                Button item=SereinUi.button(this,inCall?(name+" · In this call"):(devIds.isEmpty()?(name+" · Offline"):name),!inCall&&!devIds.isEmpty());
-                item.setEnabled(!inCall&&!devIds.isEmpty());
-                item.setOnClickListener(v->{
-                    picker.dismiss();
-                    // Only locally pinned identities are ever trusted by SereinCallRoomSession.
-                    callController.addMember(uid,devIds,null).whenComplete((ignored,err)->runOnUiThread(()->{
-                        if(err!=null)toast("Could not invite "+name+": "+safeError(err));
-                        else setCallStatus("Invited "+name+" into this call. Their device key must already be pinned; your call continues while they answer.");
-                    }));
-                });
-                list.addView(item,SereinUi.margin(this,-1,dp(44),0,3,0,3));
-                added++;
+                if(row!=null&&!row.optString("user_id","").isEmpty())
+                    namesById.put(row.optString("user_id"),row.optString("display_name",row.optString("username","Contact")));
             }
-            if(added==0)list.addView(SereinUi.text(this,"No accepted contacts to invite.",12,SereinUi.muted(this),false));
-            ScrollView sc=new ScrollView(this);sc.addView(list);picker.setContentView(sc);picker.show();
+            LinearLayout rootSheet=SereinUi.column(this);rootSheet.setPadding(dp(14),dp(12),dp(14),dp(12));
+            rootSheet.addView(SereinUi.label(this,"IN THIS CALL"),SereinUi.margin(this,-1,-2,0,0,0,6));
+            LinearLayout rosterBox=SereinUi.column(this);
+            String selfMeta=(callMuted?"Muted":"Mic on")+(activeCallMediaMode==2?(callCameraEnabled?" · Camera on":" · Camera off"):" · Audio only");
+            rosterBox.addView(buildRosterRow("You",selfMeta,true),SereinUi.margin(this,-1,-2,0,0,0,4));
+            java.util.List<JSONObject> participants=callController.currentRoomParticipants();
+            java.util.Set<String> shownUsers=new java.util.HashSet<>();
+            shownUsers.add(selfUser);
+            for(JSONObject p:participants){
+                String uid=p.optString("user_id","");
+                if(uid.isEmpty()||!shownUsers.add(uid))continue;
+                String label=namesById.getOrDefault(uid,"Participant");
+                String state=p.optBoolean("joined")?"Joined call":(!p.isNull("device_id")?"Connecting…":"Invited");
+                rosterBox.addView(buildRosterRow(label,state,p.optBoolean("joined")),SereinUi.margin(this,-1,-2,0,0,0,4));
+            }
+            if(!currentPeer.isEmpty()&&shownUsers.add(currentPeer)){
+                rosterBox.addView(buildRosterRow(namesById.getOrDefault(currentPeer,"Contact"),callMediaConnected?"In this call":"Connecting…",callMediaConnected),SereinUi.margin(this,-1,-2,0,0,0,4));
+            }
+            rootSheet.addView(rosterBox,SereinUi.margin(this,-1,-2,0,0,0,10));
+            rootSheet.addView(SereinUi.divider(this),SereinUi.margin(this,-1,1,0,0,0,10));
+            rootSheet.addView(SereinUi.label(this,"ADD ACCEPTED CONTACT"),SereinUi.margin(this,-1,-2,0,0,0,6));
+            EditText search=SereinUi.field(this,"Search contacts…",false);
+            rootSheet.addView(search,SereinUi.margin(this,-1,dp(40),0,0,0,8));
+            LinearLayout list=SereinUi.column(this);
+            final Dialog picker=new Dialog(this);
+            picker.setTitle("Call participants");
+            final Runnable renderFiltered=()->{
+                list.removeAllViews();
+                String query=search.getText()==null?"":search.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
+                int added=0;
+                for(int i=0;i<rows.length();i++){
+                    JSONObject row=rows.optJSONObject(i);
+                    if(row==null||row.optBoolean("deleted")||row.optBoolean("blocked")||row.optBoolean("history_only"))continue;
+                    String uid=row.optString("user_id","");
+                    if(uid.isEmpty()||uid.equals(selfUser))continue;
+                    String name=row.optString("display_name",row.optString("username","Contact"));
+                    if(!query.isEmpty()&&!name.toLowerCase(java.util.Locale.ROOT).contains(query))continue;
+                    boolean inCall=uid.equals(currentPeer)||roomMemberIds.contains(uid);
+                    JSONArray devs=row.optJSONArray("devices");
+                    java.util.List<String> devIds=new java.util.ArrayList<>();
+                    for(int d=0;devs!=null&&d<devs.length();d++){
+                        JSONObject dev=devs.optJSONObject(d);
+                        if(dev!=null&&!dev.optString("id","").isEmpty()&&!dev.optString("id","").equals(engine.localDeviceId()))
+                            devIds.add(dev.optString("id"));
+                    }
+                    Button item=SereinUi.button(this,inCall?(name+" · In this call"):(devIds.isEmpty()?(name+" · Offline"):name),!inCall&&!devIds.isEmpty());
+                    item.setEnabled(!inCall&&!devIds.isEmpty());
+                    item.setOnClickListener(v->{
+                        picker.dismiss();
+                        // Only locally pinned identities are ever trusted by SereinCallRoomSession.
+                        callController.addMember(uid,devIds,null).whenComplete((ignored,err)->runOnUiThread(()->{
+                            if(err!=null)toast("Could not invite "+name+": "+safeError(err));
+                            else setCallStatus("Invited "+name+" into this call. Their device key must already be pinned; your call continues while they answer.");
+                        }));
+                    });
+                    list.addView(item,SereinUi.margin(this,-1,dp(44),0,3,0,3));
+                    added++;
+                }
+                if(added==0)list.addView(SereinUi.text(this,query.isEmpty()?"No accepted contacts to invite.":"No contacts match \""+query+"\".",12,SereinUi.muted(this),false));
+            };
+            search.addTextChangedListener(new android.text.TextWatcher(){
+                @Override public void beforeTextChanged(CharSequence s,int st,int c,int a){}
+                @Override public void onTextChanged(CharSequence s,int st,int b,int c){renderFiltered.run();}
+                @Override public void afterTextChanged(android.text.Editable e){}
+            });
+            renderFiltered.run();
+            ScrollView sc=new ScrollView(this);sc.addView(list);
+            rootSheet.addView(sc,new LinearLayout.LayoutParams(-1,-2));
+            picker.setContentView(rootSheet);
+            picker.show();
+            if(picker.getWindow()!=null)picker.getWindow().setLayout(Math.min(getResources().getDisplayMetrics().widthPixels-dp(24),dp(480)),-2);
         }));
+    }
+    private LinearLayout buildRosterRow(String name,String detail,boolean active){
+        LinearLayout row=SereinUi.row(this);
+        row.setPadding(dp(10),dp(7),dp(10),dp(7));
+        row.setBackground(SereinUi.shape(this,SereinUi.isDark(this)?0xFF1F2C33:0xFFF1F5F3,12));
+        TextView avatar=SereinUi.avatar(this,name.isEmpty()?"S":name.substring(0,1).toUpperCase(java.util.Locale.ROOT),30);
+        row.addView(avatar,SereinUi.margin(this,30,30,0,0,10,0));
+        LinearLayout meta=SereinUi.column(this);
+        meta.addView(SereinUi.text(this,name,13,SereinUi.text(this),true));
+        meta.addView(SereinUi.text(this,detail,10,active?SereinUi.accent(this):SereinUi.muted(this),false));
+        row.addView(meta,new LinearLayout.LayoutParams(0,-2,1));
+        return row;
     }
     private void setCallStatus(String value){callStatusText=value;if(status!=null)status.setText(value);}
     private int dp(float value){return (int)(value*getResources().getDisplayMetrics().density+0.5f);}
@@ -775,18 +957,40 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         String displayName=contact.optString("display_name","Conversation");String initial=displayName.isEmpty()?"S":displayName.substring(0,1).toUpperCase(java.util.Locale.getDefault());TextView avatar=SereinUi.avatar(this,initial,42);avatar.setBackground(SereinUi.shape(this,SereinUi.accent(this),21));LinearLayout.LayoutParams avatarParams=SereinUi.margin(this,42,42,1,0,10,0);top.addView(avatar,avatarParams);
         LinearLayout titleBox=SereinUi.column(this);TextView title=SereinUi.text(this,displayName,17,SereinUi.text(this),true);title.setMaxLines(1);titleBox.addView(title);presence=SereinUi.text(this,presenceSummary(contact),10,contact.optBoolean("online")?SereinUi.accent(this):SereinUi.muted(this),contact.optBoolean("online"));presence.setMaxLines(1);presence.setEllipsize(android.text.TextUtils.TruncateAt.END);presence.setVisibility(presence.getText().length()==0?View.GONE:View.VISIBLE);titleBox.addView(presence);status=SereinUi.text(this,"Preparing secure messaging…",10,SereinUi.muted(this),false);status.setMaxLines(1);status.setEllipsize(android.text.TextUtils.TruncateAt.END);titleBox.addView(status);top.addView(titleBox,new LinearLayout.LayoutParams(0,-2,1));
         audioCallButton=SereinUi.composerIconButton(this,R.drawable.ic_action_phone_24,"Start a signed QUIC/MOQT audio-call invitation · encrypted Opus after endpoint key confirmation",false);audioCallButton.setEnabled(false);top.addView(audioCallButton,new LinearLayout.LayoutParams(dp(SereinTokens.ICON_BUTTON_SIZE_DP),dp(SereinTokens.ICON_BUTTON_SIZE_DP)));audioCallButton.setOnClickListener(v->startAndroidCall(1));videoCallButton=SereinUi.composerIconButton(this,R.drawable.ic_media_video_24,"Start a signed QUIC/MOQT video-call invitation · Android video media unavailable",false);videoCallButton.setEnabled(false);top.addView(videoCallButton,new LinearLayout.LayoutParams(dp(SereinTokens.ICON_BUTTON_SIZE_DP),dp(SereinTokens.ICON_BUTTON_SIZE_DP)));videoCallButton.setOnClickListener(v->startAndroidCall(2));Button info=SereinUi.iconButton(this,"ⓘ","Contact profile and shared media");top.addView(info,new LinearLayout.LayoutParams(dp(SereinTokens.ICON_BUTTON_SIZE_DP),dp(SereinTokens.ICON_BUTTON_SIZE_DP)));info.setOnClickListener(v->showContactProfile());Button sync=SereinUi.iconButton(this,"⇄","Main-device history sync and key rotation");top.addView(sync,new LinearLayout.LayoutParams(dp(SereinTokens.ICON_BUTTON_SIZE_DP),dp(SereinTokens.ICON_BUTTON_SIZE_DP)));sync.setOnClickListener(v->showHistorySyncDialog());View keys=SereinUi.lockIconButton(this,"View device-key status");top.addView(keys,new LinearLayout.LayoutParams(dp(SereinTokens.ICON_BUTTON_SIZE_DP),dp(SereinTokens.ICON_BUTTON_SIZE_DP)));keys.setOnClickListener(v->showPeerKeys());root.addView(top);
-        callActionRow=SereinUi.row(this);callActionRow.setGravity(Gravity.CENTER);callActionRow.setPadding(dp(12),dp(4),dp(12),dp(4));callActionRow.setBackgroundColor(SereinUi.surface(this));
-        muteCallButton=SereinUi.button(this,"Mute",false);muteCallButton.setOnClickListener(v->toggleCallMute());callActionRow.addView(muteCallButton,new LinearLayout.LayoutParams(0,dp(42),1));
-        speakerCallButton=SereinUi.button(this,"Speaker",false);speakerCallButton.setOnClickListener(v->toggleCallSpeakerphone());callActionRow.addView(speakerCallButton,new LinearLayout.LayoutParams(0,dp(42),1));
-        addPersonCallButton=SereinUi.button(this,"Add +",false);addPersonCallButton.setContentDescription("Add an accepted contact to this call");addPersonCallButton.setOnClickListener(v->showAddPersonPicker());callActionRow.addView(addPersonCallButton,new LinearLayout.LayoutParams(0,dp(42),1));
-        callCameraButton=SereinUi.button(this,"Camera off",false);callCameraButton.setVisibility(View.GONE);callCameraButton.setOnClickListener(v->toggleCallCamera());callActionRow.addView(callCameraButton,new LinearLayout.LayoutParams(0,dp(42),1));
-        endCallButton=SereinUi.button(this,"End",true);endCallButton.setContentDescription("End this call");endCallButton.setOnClickListener(v->endAndroidCallControl());callActionRow.addView(endCallButton,new LinearLayout.LayoutParams(0,dp(42),1));
+        callLiveBanner=SereinUi.row(this);callLiveBanner.setPadding(dp(12),dp(6),dp(12),dp(6));callLiveBanner.setBackgroundColor(0xFF0B141A);callLiveBanner.setVisibility(View.GONE);
+        callLiveTitle=SereinUi.text(this,"",12,0xFFE6F4EF,true);callLiveTitle.setMaxLines(1);callLiveTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        callLiveBanner.addView(callLiveTitle,new LinearLayout.LayoutParams(0,-2,1));
+        callLiveTimer=SereinUi.text(this,"",15,0xFF34D399,true);callLiveTimer.setTypeface(android.graphics.Typeface.MONOSPACE,android.graphics.Typeface.BOLD);callLiveTimer.setVisibility(View.GONE);
+        callLiveBanner.addView(callLiveTimer,SereinUi.margin(this,-2,-2,8,0,0,0));
+        callBannerPipButton=SereinUi.button(this,"PiP",false);callBannerPipButton.setVisibility(View.GONE);
+        styleCallActionButton(callBannerPipButton,R.drawable.ic_call_pip_24,"PiP",0x33FFFFFF,0xFFFFFFFF);
+        callBannerPipButton.setMinHeight(dp(34));callBannerPipButton.setPadding(dp(8),dp(2),dp(8),dp(2));
+        callBannerPipButton.setContentDescription("Minimize live audio call to picture-in-picture");
+        callBannerPipButton.setOnClickListener(v->enterLiveVideoPip());
+        callLiveBanner.addView(callBannerPipButton,SereinUi.margin(this,-2,-2,8,0,0,0));
+        root.addView(callLiveBanner,new LinearLayout.LayoutParams(-1,-2));
+        callEndedBanner=SereinUi.row(this);callEndedBanner.setPadding(dp(12),dp(6),dp(10),dp(6));callEndedBanner.setBackgroundColor(SereinUi.surface(this));callEndedBanner.setVisibility(View.GONE);
+        callEndedText=SereinUi.text(this,"",11,SereinUi.muted(this),false);callEndedText.setMaxLines(2);callEndedText.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        callEndedBanner.addView(callEndedText,new LinearLayout.LayoutParams(0,-2,1));
+        callAgainButton=SereinUi.button(this,"Call again",true);callAgainButton.setPadding(dp(10),dp(4),dp(10),dp(4));callAgainButton.setMinHeight(dp(34));
+        callAgainButton.setOnClickListener(v->{int mode=(lastRequestedCallMode==2&&callController!=null&&callController.nativeVideoAvailable())?2:1;hideCallEndedBanner();continueAndroidStart(mode);});
+        callEndedBanner.addView(callAgainButton,SereinUi.margin(this,-2,dp(34),8,0,4,0));
+        callEndedDismissButton=SereinUi.button(this,"×",false);callEndedDismissButton.setContentDescription("Dismiss call status");callEndedDismissButton.setPadding(dp(8),dp(2),dp(8),dp(2));callEndedDismissButton.setMinHeight(dp(34));
+        callEndedDismissButton.setOnClickListener(v->hideCallEndedBanner());
+        callEndedBanner.addView(callEndedDismissButton,new LinearLayout.LayoutParams(dp(36),dp(34)));
+        root.addView(callEndedBanner,new LinearLayout.LayoutParams(-1,-2));
+        callActionRow=SereinUi.row(this);callActionRow.setGravity(Gravity.CENTER);callActionRow.setPadding(dp(6),dp(6),dp(6),dp(6));callActionRow.setBackgroundColor(SereinUi.surface(this));
+        muteCallButton=SereinUi.button(this,"Mute",false);muteCallButton.setOnClickListener(v->toggleCallMute());callActionRow.addView(muteCallButton,new LinearLayout.LayoutParams(0,dp(56),1));((LinearLayout.LayoutParams)muteCallButton.getLayoutParams()).setMargins(dp(3),0,dp(3),0);
+        speakerCallButton=SereinUi.button(this,"Speaker",false);speakerCallButton.setOnClickListener(v->toggleCallSpeakerphone());callActionRow.addView(speakerCallButton,new LinearLayout.LayoutParams(0,dp(56),1));((LinearLayout.LayoutParams)speakerCallButton.getLayoutParams()).setMargins(dp(3),0,dp(3),0);
+        addPersonCallButton=SereinUi.button(this,"Add",false);addPersonCallButton.setContentDescription("Add an accepted contact to this call");addPersonCallButton.setOnClickListener(v->showAddPersonPicker());callActionRow.addView(addPersonCallButton,new LinearLayout.LayoutParams(0,dp(56),1));((LinearLayout.LayoutParams)addPersonCallButton.getLayoutParams()).setMargins(dp(3),0,dp(3),0);
+        callCameraButton=SereinUi.button(this,"Cam off",false);callCameraButton.setVisibility(View.GONE);callCameraButton.setOnClickListener(v->toggleCallCamera());callActionRow.addView(callCameraButton,new LinearLayout.LayoutParams(0,dp(56),1));((LinearLayout.LayoutParams)callCameraButton.getLayoutParams()).setMargins(dp(3),0,dp(3),0);
+        endCallButton=SereinUi.button(this,"End",true);endCallButton.setContentDescription("End this call");endCallButton.setOnClickListener(v->endAndroidCallControl());callActionRow.addView(endCallButton,new LinearLayout.LayoutParams(0,dp(56),1));((LinearLayout.LayoutParams)endCallButton.getLayoutParams()).setMargins(dp(3),0,dp(3),0);
         callActionRow.setVisibility(View.GONE);root.addView(callActionRow,new LinearLayout.LayoutParams(-1,-2));
         callVideoView=new android.view.TextureView(this);
         callVideoView.setVisibility(View.GONE);
         callVideoView.setSurfaceTextureListener(new android.view.TextureView.SurfaceTextureListener(){
-            @Override public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture texture,int width,int height){attachCallVideoSurface();}
-            @Override public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture texture,int width,int height){}
+            @Override public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture texture,int width,int height){attachCallVideoSurface();updateVideoTransform(width,height);}
+            @Override public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture texture,int width,int height){updateVideoTransform(width,height);}
             @Override public boolean onSurfaceTextureDestroyed(android.graphics.SurfaceTexture texture){
                 if(callController!=null)callController.setVideoSurface(null);
                 if(callVideoSurface!=null){callVideoSurface.release();callVideoSurface=null;}
@@ -795,13 +999,24 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
             @Override public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture texture){}
         });
         callPipContainer=new FrameLayout(this);
+        callPipContainer.setBackgroundColor(0xFF0B141A);
         callPipContainer.setVisibility(View.GONE);
         callPipContainer.addView(callVideoView,new FrameLayout.LayoutParams(-1,-1));
+        callAudioPipLabel=SereinUi.text(this,displayName,16,0xFFFFFFFF,true);callAudioPipLabel.setGravity(Gravity.CENTER);callAudioPipLabel.setVisibility(View.GONE);
+        callPipContainer.addView(callAudioPipLabel,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
+        callStageBadge=SereinUi.text(this,displayName,11,0xFFFFFFFF,true);
+        callStageBadge.setPadding(dp(10),dp(4),dp(10),dp(4));
+        callStageBadge.setBackground(SereinUi.shape(this,0x99000000,12));
+        FrameLayout.LayoutParams badgeParams=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.START);badgeParams.setMargins(dp(10),0,0,dp(10));
+        callPipContainer.addView(callStageBadge,badgeParams);
         callPipButton=SereinUi.button(this,"PiP",false);callPipButton.setVisibility(View.GONE);
-        callPipButton.setContentDescription("Show decoded remote video in picture-in-picture");
+        styleCallActionButton(callPipButton,R.drawable.ic_call_pip_24,"PiP",0x99000000,0xFFFFFFFF);
+        callPipButton.setMinHeight(dp(40));callPipButton.setPadding(dp(10),dp(4),dp(10),dp(4));
+        callPipButton.setContentDescription("Show live call in picture-in-picture");
         callPipButton.setOnClickListener(v->enterLiveVideoPip());
-        callPipContainer.addView(callPipButton,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.END));
-        root.addView(callPipContainer,new LinearLayout.LayoutParams(-1,dp(220)));
+        FrameLayout.LayoutParams pipBtnParams=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.END);pipBtnParams.setMargins(0,dp(8),dp(8),0);
+        callPipContainer.addView(callPipButton,pipBtnParams);
+        root.addView(callPipContainer,new LinearLayout.LayoutParams(-1,dp(260)));
         selectionBar=SereinUi.row(this);selectionBar.setGravity(Gravity.CENTER_VERTICAL);selectionBar.setPadding(dp(14),dp(5),dp(10),dp(5));selectionBar.setBackgroundColor(SereinUi.surface(this));selectionBar.setVisibility(View.GONE);root.addView(selectionBar,new LinearLayout.LayoutParams(-1,dp(48)));
         FrameLayout chatArea=new FrameLayout(this);messageScroll=new EmojiAwareScrollView();messageScroll.setFillViewport(false);messageScroll.setBackground(new SereinChatWallpaper(this));messages=new LinearLayout(this);messages.setOrientation(LinearLayout.VERTICAL);messages.setPadding(dp(10),dp(8),dp(10),dp(8));messageScroll.addView(messages);chatArea.addView(messageScroll,new FrameLayout.LayoutParams(-1,-1));Button jumpLatest=SereinUi.button(this,"↓",true);jumpLatest.setTextSize(SereinUi.fontSize(this,22));jumpLatest.setVisibility(View.GONE);jumpLatest.setBackground(SereinUi.shape(this,SereinUi.surface(this),dp(25)));FrameLayout.LayoutParams jumpParams=new FrameLayout.LayoutParams(dp(50),dp(50),Gravity.CENTER);chatArea.addView(jumpLatest,jumpParams);jumpLatest.setOnClickListener(v->messageScroll.post(()->messageScroll.fullScroll(View.FOCUS_DOWN)));messageScroll.setOnScrollChangeListener((View view,int x,int y,int oldX,int oldY)->{int distance=messages.getHeight()-messageScroll.getHeight()-y;jumpLatest.setVisibility(distance>Math.max(dp(150),(int)(messageScroll.getHeight()*.55f))?View.VISIBLE:View.GONE);messageScroll.post(this::loadVisibleInlineGifs);});
         emojiPanel=buildEmojiPanel();emojiPanel.setVisibility(View.GONE);int panelWidth=Math.min(getResources().getDisplayMetrics().widthPixels-dp(24),dp(560));FrameLayout.LayoutParams pickerParams=new FrameLayout.LayoutParams(panelWidth,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);chatArea.addView(emojiPanel,pickerParams);root.addView(chatArea,new LinearLayout.LayoutParams(-1,0,1));
@@ -979,9 +1194,9 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
     private String safeError(Throwable error){Throwable value=error;while(value.getCause()!=null&&(value instanceof java.util.concurrent.CompletionException||value instanceof java.util.concurrent.ExecutionException))value=value.getCause();String message=value.getMessage();return message==null?"Encrypted operation failed; no cleartext was sent.":message;}
     private void toast(String value){Toast.makeText(this,value==null?"Operation failed.":value,Toast.LENGTH_LONG).show();}
     private boolean enterLiveVideoPip(){
-        if(!callRemoteVideoVisible||!callMediaConnected||!getPackageManager().hasSystemFeature("android.software.picture_in_picture"))return false;
+        if((!callRemoteVideoVisible&&!callMediaConnected)||!getPackageManager().hasSystemFeature("android.software.picture_in_picture"))return false;
         try { return enterPictureInPictureMode(new android.app.PictureInPictureParams.Builder()
-                .setAspectRatio(new android.util.Rational(4,3)).build()); }
+                .setAspectRatio(callRemoteVideoVisible?new android.util.Rational(4,3):new android.util.Rational(16,9)).build()); }
         catch(RuntimeException refused){return false;}
     }
     @Override protected void onUserLeaveHint(){super.onUserLeaveHint();enterLiveVideoPip();}
@@ -994,13 +1209,22 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
                 View child=root.getChildAt(i);
                 if(child!=callPipContainer){pipChildVisibility.put(child,child.getVisibility());child.setVisibility(View.GONE);}
             }
+            callPipContainer.setVisibility(View.VISIBLE);
             callPipButton.setVisibility(View.GONE);
+            if(callAudioPipLabel!=null){
+                String clock=callLiveTimer==null?"":callLiveTimer.getText().toString();
+                String title=contact==null?"Call":contact.optString("display_name","Call");
+                callAudioPipLabel.setText(clock.isEmpty()?title:title+"\n"+clock);
+                callAudioPipLabel.setVisibility(callRemoteVideoVisible?View.GONE:View.VISIBLE);
+            }
             callPipContainer.setLayoutParams(new LinearLayout.LayoutParams(-1,-1));
         }else{
             for(java.util.Map.Entry<View,Integer> entry:pipChildVisibility.entrySet())entry.getKey().setVisibility(entry.getValue());
             pipChildVisibility.clear();
-            callPipContainer.setLayoutParams(new LinearLayout.LayoutParams(-1,dp(220)));
-            callPipButton.setVisibility(callRemoteVideoVisible?View.VISIBLE:View.GONE);
+            if(callAudioPipLabel!=null)callAudioPipLabel.setVisibility(View.GONE);
+            callPipContainer.setVisibility(activeCallMediaMode==2&&activeControlCallId!=null?View.VISIBLE:View.GONE);
+            callPipContainer.setLayoutParams(new LinearLayout.LayoutParams(-1,dp(260)));
+            callPipButton.setVisibility((callRemoteVideoVisible||callMediaConnected)&&activeControlCallId!=null?View.VISIBLE:View.GONE);
             refreshCallActionButtons();
         }
     }

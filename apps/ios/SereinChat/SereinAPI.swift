@@ -608,7 +608,11 @@ private final class SereinNotificationDelegate: NSObject, UNUserNotificationCent
         let data = try await request(components.string ?? "/api/v1/contact-lookup")
         return try JSONDecoder().decode(SereinContactLookupEnvelope.self, from: data).result
     }
+    private var presenceRefreshInFlight = false
     func refreshContactPresence() async {
+        guard !presenceRefreshInFlight else { return }
+        presenceRefreshInFlight = true
+        defer { presenceRefreshInFlight = false }
         do {
             let data = try await request("/api/v1/contacts")
             contacts = try JSONDecoder().decode([SereinContact].self, from: data)

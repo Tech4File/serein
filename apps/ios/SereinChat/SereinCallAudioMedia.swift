@@ -191,6 +191,7 @@ final class SereinCallAudioMedia {
     private func startEngine() throws {
         guard let outputFormat else { throw SereinCoreBridge.RatchetError.invalidInput }
         let input = engine.inputNode
+        try? input.setVoiceProcessingEnabled(true)
         let inputFormat = input.inputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
               let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
@@ -243,12 +244,20 @@ final class SereinCallAudioMedia {
         guard !closed, started else { return }
         lock.lock(); defer { lock.unlock() }
         captureBuffer.append(pcm)
-        while captureBuffer.count >= Self.frameBytes {
-            let frame = captureBuffer.prefix(Self.frameBytes)
-            captureBuffer.removeFirst(Self.frameBytes)
-            enqueue(Data(frame))
+        var offset = captureBuffer.startIndex
+        let end = captureBuffer.endIndex
+        while end - offset >= Self.frameBytes {
+            let next = offset + Self.frameBytes
+            enqueue(Data(captureBuffer[offset..<next]))
+            offset = next
         }
-        if captureBuffer.count > Self.frameBytes * 4 { captureBuffer.removeAll(keepingCapacity: true) }
+        if offset > captureBuffer.startIndex {
+            let remaining = end - offset
+            captureBuffer = remaining > 0 && remaining <= Self.frameBytes * 4
+                ? Data(captureBuffer[offset..<end]) : Data()
+        } else if captureBuffer.count > Self.frameBytes * 4 {
+            captureBuffer.removeAll(keepingCapacity: true)
+        }
     }
 
     private func enqueue(_ frame: Data) {
@@ -471,7 +480,11 @@ final class SereinCallAudioMedia {
 
     private static func decodeCanonicalBase64URL(_ value: String) throws -> Data {
         guard !value.isEmpty, value.count <= 4_096, value.count % 4 != 1,
-              value.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else {
+              value.unicodeScalars.allSatisfy({ scalar in
+                  let v = scalar.value
+                  return (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+                      || (v >= 0x30 && v <= 0x39) || v == 0x2D || v == 0x5F
+              }) else {
             throw SereinCoreBridge.RatchetError.invalidInput
         }
         var standard = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")

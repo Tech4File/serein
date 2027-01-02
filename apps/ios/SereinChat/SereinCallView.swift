@@ -92,90 +92,250 @@ struct SereinCallOverlay: View {
         .background(Color(uiColor: .systemBackground))
     }
 
+    private var isVideoStage: Bool {
+        calls.video != nil || (calls.isGroupCall && calls.roomVideoProfile == 2)
+    }
+
+    private var stageBackground: Color {
+        isVideoStage ? Color(red: 0.043, green: 0.078, blue: 0.102) : Color(uiColor: .systemBackground)
+    }
+
     private var callSurface: some View {
-        VStack(spacing: 22) {
-            if let video = calls.video {
-                SereinCallVideoSurface(media: video)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 220)
-                    .background(Color.black, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(alignment: .bottomLeading) {
-                        if !calls.remoteVideoVisible {
-                            Text("Waiting for a decoded video frame")
-                                .font(.system(size: 10, relativeTo: .body))
-                                .padding(6).background(.black.opacity(0.55), in: Capsule())
-                                .foregroundStyle(.white).padding(8)
+        ZStack {
+            stageBackground.ignoresSafeArea()
+            if isVideoStage {
+                videoStageContent
+            } else {
+                ScrollView {
+                    VStack(spacing: 20) {
+                        Spacer(minLength: 16)
+                        ZStack {
+                            Circle().fill(Color.primary.opacity(0.08)).frame(width: 108, height: 108)
+                            Text(initials).font(.system(size: 38, weight: .semibold, design: .rounded)).foregroundStyle(SereinPalette.green)
                         }
-                    }
-                    .padding(.horizontal, 16)
-                if calls.remoteVideoVisible {
-                    Button("Picture in Picture") { calls.startPictureInPicture() }
-                        .font(.system(size: 12, relativeTo: .body))
-                }
-            } else if calls.isGroupCall && calls.roomVideoProfile == 2 {
-                SereinCallGroupVideoSurface(displayView: calls.roomVideoDisplayView)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 220)
-                    .background(Color.black, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(alignment: .bottomLeading) {
-                        Text(calls.roomVideoVisible
-                             ? (calls.roomVideoActiveSenderName.isEmpty ? "Active speaker video" : calls.roomVideoActiveSenderName)
-                             : "Waiting for a decoded group video frame")
-                            .font(.system(size: 10, relativeTo: .body))
-                            .padding(6).background(.black.opacity(0.55), in: Capsule())
-                            .foregroundStyle(.white).padding(8)
-                    }
-                    .padding(.horizontal, 16)
-            }
-            Spacer(minLength: 8)
-            ZStack {
-                Circle().fill(Color.primary.opacity(0.08)).frame(width: 108, height: 108)
-                Text(initials).font(.system(size: 38, weight: .semibold, design: .rounded)).foregroundStyle(SereinPalette.green)
-            }
-            VStack(spacing: 6) {
-                Text(calls.peerName).font(.system(size: 24, weight: .semibold, design: .rounded)).lineLimit(1)
-                Text(calls.mediaMode == 2 ? "Video call · encrypted H.264 + audio" : "Audio call · QUIC/MOQT")
-                    .font(.system(size: 12, weight: .medium, relativeTo: .body)).foregroundStyle(.secondary)
-                if calls.phase == .connected {
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        if let elapsed = calls.connectedElapsed {
-                            Text(Self.clock(elapsed))
-                                .font(.system(size: 20, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(SereinPalette.green)
-                                .accessibilityLabel("Connected call duration")
+                        VStack(spacing: 6) {
+                            Text(calls.peerName).font(.system(size: 24, weight: .semibold, design: .rounded)).lineLimit(1)
+                            Text(calls.mediaMode == 2 ? "Video call · encrypted H.264 + audio" : "Audio call · QUIC/MOQT")
+                                .font(.system(size: 12, weight: .medium, relativeTo: .body)).foregroundStyle(.secondary)
+                            if calls.phase == .connected {
+                                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                    if let elapsed = calls.connectedElapsed {
+                                        Text(Self.clock(elapsed))
+                                            .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(SereinPalette.green)
+                                            .accessibilityLabel("Connected call duration")
+                                    }
+                                }
+                            }
+                            Text(phaseLabel.uppercased())
+                                .font(.system(size: 11, weight: .bold, relativeTo: .body)).tracking(1.2)
+                                .foregroundStyle(accent)
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background(accent.opacity(0.12), in: Capsule())
                         }
+                        if !calls.statusText.isEmpty {
+                            Text(calls.statusText)
+                                .font(.system(size: 12, relativeTo: .body))
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 24)
+                        }
+                        readinessSummary
+                        Spacer(minLength: 12)
                     }
+                    .padding(.top, 20)
+                    .padding(.bottom, 12)
+                    .frame(maxWidth: .infinity)
                 }
-                Text(phaseLabel.uppercased())
-                    .font(.system(size: 11, weight: .bold, relativeTo: .body)).tracking(1.2)
-                    .foregroundStyle(accent)
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .background(accent.opacity(0.12), in: Capsule())
+                .safeAreaInset(edge: .bottom) {
+                    controls
+                        .padding(.vertical, 16)
+                        .frame(maxWidth: .infinity)
+                        .background(Color(uiColor: .systemBackground).opacity(0.96))
+                }
             }
-            if !calls.statusText.isEmpty {
-                Text(calls.statusText)
-                    .font(.system(size: 12, relativeTo: .body))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 24)
-            }
-            readinessSummary
-            Spacer(minLength: 8)
-            controls
         }
-        .padding(.vertical, 24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(uiColor: .systemBackground))
         .onChange(of: scenePhase) { phase in
             // Pause hidden video work unless active PiP still needs the decoded frames.
             calls.setVideoRenderingAllowed(phase == .active)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(calls.peerName) call, \(phaseLabel)")
+        .sheet(isPresented: $showAddPersonPicker) { addPersonSheet }
+    }
+
+    private var videoStageContent: some View {
+        ZStack {
+            if let video = calls.video {
+                SereinCallVideoSurface(media: video)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black)
+                    .ignoresSafeArea()
+            } else if calls.isGroupCall && calls.roomVideoProfile == 2 {
+                SereinCallGroupVideoSurface(displayView: calls.roomVideoDisplayView)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black)
+                    .ignoresSafeArea()
+            }
+            if calls.video != nil && !calls.remoteVideoVisible {
+                VStack(spacing: 12) {
+                    ZStack {
+                        Circle().fill(Color.white.opacity(0.12)).frame(width: 96, height: 96)
+                        Text(initials).font(.system(size: 34, weight: .semibold, design: .rounded)).foregroundStyle(.white)
+                    }
+                    Text("Waiting for a decoded video frame")
+                        .font(.system(size: 12, weight: .medium, relativeTo: .body))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(.black.opacity(0.6), in: Capsule())
+                        .foregroundStyle(.white)
+                }
+            } else if calls.isGroupCall && calls.roomVideoProfile == 2 && !calls.roomVideoVisible {
+                Text("Waiting for a decoded group video frame")
+                    .font(.system(size: 12, weight: .medium, relativeTo: .body))
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .foregroundStyle(.white)
+            }
+            VStack(spacing: 0) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(calls.isGroupCall && !calls.roomVideoActiveSenderName.isEmpty ? calls.roomVideoActiveSenderName : calls.peerName)
+                            .font(.system(size: 18, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white).lineLimit(1)
+                        HStack(spacing: 8) {
+                            Text(phaseLabel.uppercased())
+                                .font(.system(size: 10, weight: .bold)).tracking(1.0)
+                                .foregroundStyle(calls.phase == .connected ? Color(red: 0.2, green: 0.83, blue: 0.6) : .white.opacity(0.85))
+                            if calls.phase == .connected {
+                                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                    if let elapsed = calls.connectedElapsed {
+                                        Text(Self.clock(elapsed))
+                                            .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    Spacer()
+                    if calls.remoteVideoVisible, calls.video != nil {
+                        Button { calls.startPictureInPicture() } label: {
+                            Label("Picture in Picture", systemImage: "pip.enter")
+                                .labelStyle(.iconOnly)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 40, height: 40)
+                                .background(.black.opacity(0.5), in: Circle())
+                        }
+                        .accessibilityLabel("Picture in Picture")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                Spacer()
+                if !calls.videoStatus.isEmpty && !calls.remoteVideoVisible && !calls.roomVideoVisible {
+                    Text(calls.videoStatus)
+                        .font(.system(size: 11, relativeTo: .body))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(.black.opacity(0.45), in: Capsule())
+                        .padding(.bottom, 10)
+                }
+                controls
+                    .padding(.vertical, 14)
+                    .padding(.horizontal, 16)
+                    .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 18)
+            }
+        }
     }
 
     @State private var showAddPersonPicker = false
+    @State private var inviteSearch = ""
+
+    private var addPersonSheet: some View {
+        NavigationView {
+            List {
+                Section("In this call") {
+                    ForEach(calls.participantRosterRows()) { row in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(row.name)
+                                    .font(.system(size: 14, weight: .semibold, relativeTo: .body))
+                                Text(row.detail)
+                                    .font(.system(size: 11, relativeTo: .body)).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let isMuted = row.isMuted {
+                                Image(systemName: isMuted ? "mic.slash.fill" : "mic.fill")
+                                    .foregroundStyle(isMuted ? .orange : SereinPalette.green)
+                            }
+                            if let camOn = row.cameraOn {
+                                Image(systemName: camOn ? "video.fill" : "video.slash.fill")
+                                    .foregroundStyle(camOn ? SereinPalette.green : .secondary)
+                            }
+                            if !row.isSelf {
+                                Image(systemName: row.active ? "checkmark.circle.fill" : "clock")
+                                    .foregroundStyle(row.active ? SereinPalette.green : .secondary)
+                            }
+                        }
+                    }
+                }
+                Section("Add accepted contact") {
+                    let query = inviteSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let candidates = calls.availableContactsForInvite().filter { entry in
+                        query.isEmpty
+                            || entry.contact.display_name.lowercased().contains(query)
+                            || entry.contact.username.lowercased().contains(query)
+                    }
+                    if candidates.isEmpty {
+                        Text(query.isEmpty ? "No accepted contacts are available to invite." : "No contacts match your search.")
+                            .font(.system(size: 12, relativeTo: .body)).foregroundStyle(.secondary)
+                    }
+                    ForEach(candidates, id: \.contact.user_id) { entry in
+                        Button {
+                            showAddPersonPicker = false
+                            inviteSearch = ""
+                            Task { await calls.addMember(contact: entry.contact) }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.contact.display_name)
+                                        .font(.system(size: 14, weight: .semibold, relativeTo: .body))
+                                    Text(entry.inRoom
+                                         ? "Already in this call"
+                                         : (entry.hasPinnedDevice
+                                            ? "@\(entry.contact.username) · pinned device ready"
+                                            : "@\(entry.contact.username) · open chat to pin key first"))
+                                        .font(.system(size: 11, relativeTo: .body)).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if entry.inRoom {
+                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.secondary)
+                                } else if entry.hasPinnedDevice {
+                                    Image(systemName: "person.badge.plus").foregroundStyle(SereinPalette.green)
+                                }
+                            }
+                        }
+                        .disabled(entry.inRoom || !entry.hasPinnedDevice)
+                    }
+                }
+            }
+            .searchable(text: $inviteSearch, prompt: "Search contacts")
+            .navigationTitle("Call participants")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { showAddPersonPicker = false; inviteSearch = "" }
+                }
+            }
+        }
+    }
 
     private var readinessSummary: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -213,50 +373,6 @@ struct SereinCallOverlay: View {
         .padding(12)
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .padding(.horizontal, 24)
-        .sheet(isPresented: $showAddPersonPicker) {
-            NavigationView {
-                List {
-                    let candidates = calls.availableContactsForInvite()
-                    if candidates.isEmpty {
-                        Text("No accepted contacts are available to invite.")
-                            .font(.system(size: 12, relativeTo: .body)).foregroundStyle(.secondary)
-                    }
-                    ForEach(candidates, id: \.contact.user_id) { entry in
-                        Button {
-                            showAddPersonPicker = false
-                            Task { await calls.addMember(contact: entry.contact) }
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.contact.display_name)
-                                        .font(.system(size: 14, weight: .semibold, relativeTo: .body))
-                                    Text(entry.inRoom
-                                         ? "Already in this call"
-                                         : (entry.hasPinnedDevice
-                                            ? "@\(entry.contact.username) · pinned device ready"
-                                            : "@\(entry.contact.username) · open chat to pin key first"))
-                                        .font(.system(size: 11, relativeTo: .body)).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if entry.inRoom {
-                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.secondary)
-                                } else if entry.hasPinnedDevice {
-                                    Image(systemName: "person.badge.plus").foregroundStyle(SereinPalette.green)
-                                }
-                            }
-                        }
-                        .disabled(entry.inRoom || !entry.hasPinnedDevice)
-                    }
-                }
-                .navigationTitle("Add person to call")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { showAddPersonPicker = false }
-                    }
-                }
-            }
-        }
     }
 
     @ViewBuilder
@@ -318,6 +434,17 @@ struct SereinCallOverlay: View {
                     callButtonLabel(title: "End", systemImage: "phone.down.fill", color: .red)
                 }.buttonStyle(.plain)
             } else {
+                if !calls.incomingIsGroup {
+                    Button {
+                        let mode = calls.lastCallMediaMode
+                        calls.dismissTerminal()
+                        Task { await calls.startCall(mediaMode: mode) }
+                    } label: {
+                        callButtonLabel(title: "Call again",
+                                        systemImage: calls.lastCallMediaMode == 2 ? "video.fill" : "phone.fill",
+                                        color: SereinPalette.green)
+                    }.buttonStyle(.plain)
+                }
                 Button {
                     calls.dismissTerminal()
                     dismiss()
@@ -342,7 +469,8 @@ struct SereinCallOverlay: View {
                 .foregroundStyle(.white)
                 .frame(width: 64, height: 64)
                 .background(color, in: Circle())
-            Text(title).font(.system(size: 11, weight: .medium, relativeTo: .body)).foregroundStyle(.secondary)
+            Text(title).font(.system(size: 11, weight: .medium, relativeTo: .body))
+                .foregroundStyle(isVideoStage ? Color.white.opacity(0.9) : Color.secondary)
         }
         .contentShape(Rectangle())
         .accessibilityLabel(title)
