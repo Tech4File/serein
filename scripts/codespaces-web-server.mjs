@@ -13,6 +13,16 @@ if (!Number.isInteger(apiPort) || apiPort < 1 || apiPort > 65535) throw new Erro
 const version = (await fs.readFile(path.resolve(root, '../../VERSION'), 'utf8')).trim();
 
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('SEREIN_WEB_PORT must be 1..65535');
+let webTransportOrigin = '';
+let webTransportHost = '';
+if (process.env.SEREIN_WEBTRANSPORT_ORIGIN) {
+  const parsedWt = new URL(process.env.SEREIN_WEBTRANSPORT_ORIGIN);
+  if (parsedWt.protocol !== 'https:' || parsedWt.username || parsedWt.password || parsedWt.pathname !== '/' || parsedWt.search || parsedWt.hash) {
+    throw new Error('SEREIN_WEBTRANSPORT_ORIGIN must be an HTTPS origin without credentials, path, query, or fragment');
+  }
+  webTransportOrigin = parsedWt.origin;
+  webTransportHost = parsedWt.host;
+}
 let apiOrigin = '';
 if (apiBase) {
   const parsedApi = new URL(apiBase);
@@ -24,8 +34,24 @@ if (apiBase) {
 
 // Fixed loopback upstream only: never turn this development server into an open proxy.
 const isApiPath = pathname => pathname === '/healthz' || pathname === '/.well-known/serein/server-identity' || pathname === '/.well-known/serein/webtransport-binding' || pathname === '/api' || pathname.startsWith('/api/') || pathname === '/v1/ws';
-function proxy(req, res) {
-  const upstream = http.request({ hostname: '127.0.0.1', port: apiPort, method: req.method, path: req.url, headers: { ...req.headers, host: `127.0.0.1:${apiPort}` } }, reply => {
+function proxy(req, res, pathname) {
+  const headers = { ...req.headers, host: `127.0.0.1:${apiPort}` };
+  // GitHub Codespaces' Dev Tunnels proxy (Kestrel) rewrites the public HTTPS Origin
+  // header to http://localhost:<port> before forwarding into the container. Restore
+  // only the configured SEREIN_WEBTRANSPORT_ORIGIN on the public binding endpoint
+  // (never on arbitrary paths or arbitrary third-party origins). Backend production
+  // verification remains strict.
+  if (
+    webTransportOrigin
+    && pathname === '/.well-known/serein/webtransport-binding'
+    && (headers.origin === `http://localhost:${port}` || headers.origin === `http://127.0.0.1:${port}`)
+  ) {
+    const forwardedHost = String(headers['x-forwarded-host'] || headers['x-original-host'] || '').split(',')[0].trim();
+    if (!forwardedHost || forwardedHost === webTransportHost) {
+      headers.origin = webTransportOrigin;
+    }
+  }
+  const upstream = http.request({ hostname: '127.0.0.1', port: apiPort, method: req.method, path: req.url, headers }, reply => {
     res.writeHead(reply.statusCode || 502, reply.headers);
     reply.pipe(res);
   });
@@ -53,7 +79,7 @@ const server = http.createServer(async (req, res) => {
   let rawPath;
   try { rawPath = new URL(req.url || '/', 'http://localhost').pathname; }
   catch { res.writeHead(400).end('Bad request'); return; }
-  if (isApiPath(rawPath)) { proxy(req, res); return; }
+  if (isApiPath(rawPath)) { proxy(req, res, rawPath); return; }
   if (!['GET', 'HEAD'].includes(req.method || '')) {
     res.writeHead(405, { Allow: 'GET, HEAD' }).end();
     return;

@@ -154,7 +154,8 @@ class CodespacesSetupTests(unittest.TestCase):
             web_port = listener.getsockname()[1]
         env = os.environ.copy()
         env.update({"SEREIN_WEB_LISTEN_HOST": "127.0.0.1", "SEREIN_WEB_PORT": str(web_port),
-                    "SEREIN_API_PORT": str(backend.server_port), "SEREIN_DEV_API_BASE": ""})
+                    "SEREIN_API_PORT": str(backend.server_port), "SEREIN_DEV_API_BASE": "",
+                    "SEREIN_WEBTRANSPORT_ORIGIN": "https://codespace-5173.app.github.dev"})
         process = subprocess.Popen(["node", str(ROOT / "scripts/codespaces-web-server.mjs")], env=env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         base = f"http://127.0.0.1:{web_port}"
@@ -182,6 +183,17 @@ class CodespacesSetupTests(unittest.TestCase):
                 self.assertEqual(response.status, 201)
                 wt_value = json.load(response)
                 self.assertEqual(wt_value["path"], "/.well-known/serein/webtransport-binding")
+                self.assertEqual(wt_value["origin"], "https://example.test")
+            wt_rewritten = urllib.request.Request(base + "/.well-known/serein/webtransport-binding", data=b'{"challenge":"test"}',
+                        headers={"Origin": f"http://localhost:{web_port}", "Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(wt_rewritten, timeout=2) as response:
+                self.assertEqual(response.status, 201)
+                self.assertEqual(json.load(response)["origin"], "https://codespace-5173.app.github.dev")
+            wt_bad_fwd = urllib.request.Request(base + "/.well-known/serein/webtransport-binding", data=b'{"challenge":"test"}',
+                        headers={"Origin": f"http://localhost:{web_port}", "X-Forwarded-Host": "evil.example", "Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(wt_bad_fwd, timeout=2) as response:
+                self.assertEqual(response.status, 201)
+                self.assertEqual(json.load(response)["origin"], f"http://localhost:{web_port}")
             backend.shutdown()
             backend.server_close()
             with self.assertRaises(urllib.error.HTTPError) as error:
