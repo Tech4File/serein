@@ -156,7 +156,7 @@ public final class SereinConversationActivity extends Activity {
     private int gifRepeatedBatches,gifGeneration;
     private int pollCounter;
     private int defaultWindowAnimations;
-    private final Runnable pollTask = new Runnable() { @Override public void run() { if(engine!=null&&engine.ready()){engine.poll();pollCounter++;if(contact!=null&&!contact.optBoolean("deleted")&&!contact.optBoolean("blocked")&&!contact.optBoolean("history_only")){if(pollCounter%12==0)engine.refreshPeers();if(pollCounter%3==0)refreshContactPresence();if(pollCounter%6==0)engine.retryPending();}}if(started)handler.postDelayed(this,5000); } };
+    private final Runnable pollTask = new Runnable() { @Override public void run() { if(engine!=null&&engine.ready()){engine.poll();pollCounter++;if(contact!=null&&!contact.optBoolean("deleted")&&!contact.optBoolean("blocked")&&!contact.optBoolean("history_only")){if(pollCounter%12==0)engine.refreshPeers();if(pollCounter%3==0)refreshContactPresence();if(pollCounter%6==0){engine.retryPending();}}}if(started)handler.postDelayed(this,5000); } };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -483,12 +483,12 @@ status.setText(error==null?shortSecurityStatus():safeError(error));
         JSONArray invitedMembers=invite.optJSONArray("participants");
         boolean groupInvite=invitedMembers!=null&&invitedMembers.length()>2;
         boolean keepVideoMode=!groupInvite&&"video".equals(invite.optString("media_mode"))&&callController.nativeVideoAvailable();
-        boolean startCamera=withVideo&&keepVideoMode;
-        try{activeControlCallId=UUID.fromString(invite.getString("call_id"));activeControlPeerDeviceId=invite.getString("caller_device_id");activeControlMembershipEpoch=invite.getLong("membership_epoch");activeControlCallIsCaller=false;activeCallMediaMode=keepVideoMode?2:1;callCameraEnabled=startCamera;}
+        boolean video=withVideo&&keepVideoMode;
+        try{activeControlCallId=UUID.fromString(invite.getString("call_id"));activeControlPeerDeviceId=invite.getString("caller_device_id");activeControlMembershipEpoch=invite.getLong("membership_epoch");activeControlCallIsCaller=false;activeCallMediaMode=keepVideoMode?2:1;callCameraEnabled=video;}
         catch(Exception invalid){stopIncomingCallRing("malformed_invite");cancelAndroidCallDeadline(null);if(incomingCallDialog!=null&&incomingCallDialog.isShowing())incomingCallDialog.dismiss();incomingCallDialog=null;pendingIncomingCall=null;setCallStatus("Incoming call context was malformed.");refreshCallButtons();return;}
         pendingIncomingCall=null;incomingCallDialog=null;stopIncomingCallRing("answered");armAndroidCallDeadline(activeControlCallId,2);
-        setCallStatus(startCamera?"Sending signed video answer; waiting for authenticated endpoint setup. No media is active.":"Sending signed answer; waiting for authenticated endpoint setup. No media is active.");refreshCallButtons();
-        callController.answerInvite(invite,startCamera).whenComplete((ignored,error)->runOnUiThread(()->{if(isFinishing())return;if(error!=null){finishAndroidCallControl("Answer failed: "+safeError(error));}else setCallStatus("Answer accepted by the hub. Connecting\u2026 endpoint setup is running; Connected appears only after encrypted audio is verified in both directions.");}));
+        setCallStatus(video?"Sending signed video answer; waiting for authenticated endpoint setup. No media is active.":"Sending signed answer; waiting for authenticated endpoint setup. No media is active.");refreshCallButtons();
+        callController.answerInvite(invite,video).whenComplete((ignored,error)->runOnUiThread(()->{if(isFinishing())return;if(error!=null){finishAndroidCallControl("Answer failed: "+safeError(error));}else setCallStatus("Answer accepted by the hub. Connecting\u2026 endpoint setup is running; Connected appears only after encrypted audio is verified in both directions.");}));
     }
     private void startConfirmedAndroidAudio(UUID callId){
         if(callController==null||activeControlCallId==null||!activeControlCallId.equals(callId))return;
