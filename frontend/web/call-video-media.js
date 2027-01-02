@@ -334,7 +334,7 @@
       if (!Number.isSafeInteger(durationUs) || durationUs < 1 || durationUs > MAX_FRAME_DURATION_US)
         throw new RangeError('A video frame duration is outside the bound.');
       // Capture starts only after authorization, so an unready channel publishes nothing.
-      if (!sending || !publishReady || pendingFrames.size >= 2) return Promise.resolve(false);
+      if (!sending || !publishReady || pendingFrames.size >= 3) return Promise.resolve(false);
       const generation = sendGeneration;
       const keyframe = (framed[2] & 1) === 1;
       const timestamp = txTimestamp;

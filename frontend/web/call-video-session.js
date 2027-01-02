@@ -34,7 +34,7 @@
     width: 640,
     height: 480,
     framesPerSecond: 15,
-    bitrate: 220_000,
+    bitrate: 180_000,
     maxFrameBytes: 96 * 1024,
     keyframeInterval: 45,
   });
@@ -46,7 +46,7 @@
     width: 640,
     height: 480,
     framesPerSecond: 15,
-    bitrate: 220_000,
+    bitrate: 180_000,
     maxFrameBytes: 64 * 1024,
     keyframeInterval: 45,
   });

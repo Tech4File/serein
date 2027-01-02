@@ -387,3 +387,41 @@ test('single video setup rolls back its renderer when link creation fails', asyn
     peerDeviceId: DEVICE_B }), /peer session failed/);
   assert.equal(state.renderers[0].closed, true); assert.equal(state.channels[0].closed, true);
 });
+
+test('startVideoCall forwards requestKeyframe through createPeerLink and stops after close', async () => {
+  const reasons = [];
+  const win = loadPage(['call-video-call.js']);
+  win.SereinVideoMediaChannel = { async createVideoMediaChannel() {
+    return {
+      prepare: async () => true,
+      setSending() {},
+      publish: async () => true,
+      handleTrackEvent() {},
+      requestKeyframe: async reason => { reasons.push(reason); return true; },
+      stats: () => ({}),
+      close() {},
+    };
+  } };
+  win.SereinVideoSession = { async createVideoSession() {
+    return { stats: () => ({ encodeQueueSize: 0 }), close() {} };
+  } };
+  const rendererFactory = { probe: () => ({ supported: true }), createVideoRenderer: () => ({ close() {}, stats: () => ({}) }) };
+  const captureFactory = { probe: () => ({ supported: true }), async createVideoCapture() {
+    return { async start() {}, stop() {}, stats: () => ({}) };
+  } };
+  const call = await win.SereinVideoCall.startVideoCall({
+    core: { frameVideoPayload() {} },
+    handshake: { mediaReady: true, mediaSession: () => ({}) },
+    transport: { async sendMediaPacket() {} },
+    reassembler: { push() {} },
+    membershipEpoch: 1, callId: CALL_ID, localDeviceId: DEVICE_A, peerDeviceId: DEVICE_B,
+    initiator: true, sendControl: async () => {},
+    VideoEncoderCtor: function() {}, VideoDecoderCtor: function() {},
+    captureFactory, rendererFactory,
+  });
+  assert.equal(await call.requestKeyframe(2), true);
+  assert.deepEqual(reasons, [2]);
+  call.stop();
+  assert.equal(await call.requestKeyframe(2), false);
+  assert.deepEqual(reasons, [2]);
+});

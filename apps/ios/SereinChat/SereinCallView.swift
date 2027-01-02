@@ -235,6 +235,7 @@ struct SereinCallOverlay: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
+                .opacity(chromeVisible ? 1 : 0)
                 Spacer()
                 if !calls.videoStatus.isEmpty && !calls.remoteVideoVisible && !calls.roomVideoVisible {
                     Text(calls.videoStatus)
@@ -251,12 +252,18 @@ struct SereinCallOverlay: View {
                     .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                     .padding(.horizontal, 14)
                     .padding(.bottom, 18)
+                    .opacity(chromeVisible ? 1 : 0)
             }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            withAnimation(.easeInOut(duration: 0.22)) { chromeVisible.toggle() }
         }
     }
 
     @State private var showAddPersonPicker = false
     @State private var inviteSearch = ""
+    @State private var chromeVisible = true
 
     private var addPersonSheet: some View {
         NavigationView {

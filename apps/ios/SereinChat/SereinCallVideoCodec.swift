@@ -106,7 +106,7 @@ final class SereinCallVideoCodec: NSObject, AVCaptureVideoDataOutputSampleBuffer
             (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel as CFTypeRef),
             (kVTCompressionPropertyKey_AllowFrameReordering, NSNumber(value: false)),
             (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: Self.fps) as CFTypeRef),
-            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: 220_000) as CFTypeRef),
+            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: 180_000) as CFTypeRef),
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 45) as CFTypeRef)
         ]
         for (key, value) in settings {

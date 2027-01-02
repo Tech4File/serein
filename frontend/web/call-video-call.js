@@ -277,7 +277,7 @@
       try { renderer.close(); } catch { /* already closed */ }
     }
 
-    return Object.freeze({ start, receiveObject, receiveControl, requestKeyframe: reason => link.requestKeyframe(reason), stats: snapshot, stop,
+    return Object.freeze({ start, receiveObject, receiveControl, requestKeyframe: reason => (closed ? Promise.resolve(false) : link.requestKeyframe(reason)), stats: snapshot, stop,
       handleTrackEvent, setCameraEnabled,
       get cameraEnabled() { return cameraEnabled && !closed; } });
   }
@@ -322,6 +322,8 @@
     let closed = false;
     let session = null;
     let sending = true;
+    let lastPublishDropRecoveryAt = 0;
+    const linkNow = typeof now === 'function' ? now : () => (global.performance?.now?.() ?? Date.now());
 
     const channel = await Channel.createVideoMediaChannel({
       core,
@@ -355,8 +357,15 @@
         if (!sending || closed) return;
         void channel.publish(framed).then(sent => {
           if (closed || !sending) return;
-          if (sent) onSentFrame();
-          else session.acceptKeyframeDemand('after_failure');
+          if (sent) {
+            onSentFrame();
+          } else {
+            const at = linkNow();
+            if (at - lastPublishDropRecoveryAt >= 1500) {
+              lastPublishDropRecoveryAt = at;
+              session.acceptKeyframeDemand('after_failure');
+            }
+          }
         }).catch(() => {});
       },
       onFrame: frame => onFrame(frame),
@@ -379,12 +388,16 @@
       setSending(enabled) {
         sending = enabled;
         channel.setSending(enabled);
-        if (enabled) session.acceptKeyframeDemand('manual');
+        if (enabled) {
+          lastPublishDropRecoveryAt = 0;
+          session.acceptKeyframeDemand('manual');
+        }
       },
       encode: frame => session.encodeFrame(frame),
       queueSize: () => session.stats().encodeQueueSize,
       receiveObject: event => (closed ? false : channel.receiveObject(event)),
       receiveControl: control => (closed ? false : channel.receiveControl(control)),
+      requestKeyframe: reason => (closed ? Promise.resolve(false) : channel.requestKeyframe(reason)),
       sessionStats: () => session.stats(),
       channelStats: () => channel.stats(),
       close: () => {

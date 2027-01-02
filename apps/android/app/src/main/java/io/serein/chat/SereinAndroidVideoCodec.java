@@ -89,7 +89,7 @@ final class SereinAndroidVideoCodec implements AutoCloseable {
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline);
         format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel3);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, 220_000);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, 180_000);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3);
         if (android.os.Build.VERSION.SDK_INT >= 29) {
