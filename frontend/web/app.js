@@ -1137,6 +1137,12 @@
       camera.setAttribute('aria-label', videoCall
         ? (camOn ? 'Camera on. Turn the camera off' : 'Camera off. Turn the camera on')
         : 'Camera, unavailable on this call');
+      const camSvg = camera.querySelector('svg');
+      if (camSvg) {
+        camSvg.innerHTML = (videoCall && camOn && !callVideoStarting)
+          ? '<rect x="3" y="6" width="12" height="12" rx="3"/><path d="M15 10.5 21 7v10l-6-3.5z"/>'
+          : '<rect x="3" y="6" width="12" height="12" rx="3"/><path d="M15 10.5 21 7v10l-6-3.5zM3 3l18 18"/>';
+      }
     }
     if (speaker) speaker.hidden = !live;
     if ($('callPreviewMessageDock')) $('callPreviewMessageDock').hidden = live;
@@ -3091,7 +3097,17 @@
   function refreshWebCallControls() {
     const connected = callLifecycle?.phase === 'connected';
     const mute = $('callPreviewMute'), speaker = $('callPreviewSpeaker');
-    if (mute) { mute.disabled = !(connected || callRoomMedia?.started) || (!callAudioSession?.started && !callRoomMedia?.started); mute.setAttribute('aria-pressed', callMuted ? 'true' : 'false'); mute.querySelector('small').textContent = callMuted ? 'Unmute' : 'Mute'; }
+    if (mute) {
+      mute.disabled = !(connected || callRoomMedia?.started) || (!callAudioSession?.started && !callRoomMedia?.started);
+      mute.setAttribute('aria-pressed', callMuted ? 'true' : 'false');
+      mute.querySelector('small').textContent = callMuted ? 'Unmute' : 'Mute';
+      const muteSvg = mute.querySelector('svg');
+      if (muteSvg) {
+        muteSvg.innerHTML = callMuted
+          ? '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M3 3l18 18"/>'
+          : '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>';
+      }
+    }
     const pip = $('callPreviewPip'), remote = $('callVideoRemoteTile');
     if (pip) {
       const supported = document.pictureInPictureEnabled === true && typeof HTMLCanvasElement.prototype.captureStream === 'function'
@@ -3104,7 +3120,7 @@
       speaker.disabled = true;
       speaker.title = 'A browser cannot route call audio to a specific output device; use the operating system volume/output picker.';
       speaker.setAttribute('aria-disabled', 'true');
-      speaker.querySelector('small').textContent = 'Speaker (OS)';
+      speaker.querySelector('small').textContent = 'Speaker';
     }
   }
   let callPipOutput = null;
@@ -3206,7 +3222,7 @@
       callMuted = callAudioSession?.started ? callAudioSession.setMuted(!callMuted) : !callMuted;
       refreshWebCallControls();
       if (activeCallState && callLifecycle?.phase === 'connected') {
-        setActiveCallStatus(callRoomSession?.committed ? 'GROUP KEYS COMMITTED · MEDIA UNCONFIRMED' : 'CONNECTED · ENCRYPTED AUDIO BOTH WAYS', callMuted ? 'Microphone muted: silence frames are still encrypted and published so the call stays live.' : 'Microphone unmuted: encrypted audio is flowing again.');
+        setActiveCallStatus(callRoomSession?.committed ? 'GROUP KEYS COMMITTED · MEDIA UNCONFIRMED' : 'CONNECTED · ENCRYPTED AUDIO BOTH WAYS', callMuted ? 'Microphone muted' : 'End-to-end encrypted audio active');
       }
     } catch (error) { toast(error.message || 'Microphone mute could not be changed.'); }
   }
@@ -3892,6 +3908,7 @@
     const invite = incomingCallState;
     const roomCapable = !!(window.SereinCore?.roomCallAvailable && window.SereinCallRoomSession?.create);
     if (!invite || (invite.groupInvite && !roomCapable) || activeCallState) return;
+    hideCallTerminal();
     const button = $('callAnswerIncoming'); button.disabled = true;
     const videoButton = $('callAnswerIncomingVideo'); if (videoButton) videoButton.disabled = true;
     let call = null;

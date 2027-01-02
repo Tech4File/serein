@@ -181,11 +181,11 @@
     if (typeof firstObjectId !== 'bigint' || firstObjectId < 0n || firstObjectId > 0xffffffffffffffffn)
       throw new RangeError('First call media object ID must be an unsigned 64-bit BigInt.');
     const objectId = firstObjectId;
-    // Worst case is one packet per smallest chunk: each fragment carries its own packet and
-    // SCMF headers.
+    // Each record is u64 object_id (8) + u16 length (2) + SCMP header (20) + SCMF header (69)
+    // + fragment body (<= 811 bytes) = 99 + chunk_len bytes per fragment.
     const bodyLength = Math.max(1, wire.length - 69);
     const count = Math.ceil(bodyLength / 811);
-    const capacity = wire.length + count * 89 + 46;
+    const capacity = bodyLength + count * 99 + 64;
     const inputPtr = alloc(wire.length), outputPtr = alloc(capacity);
     try {
       write(inputPtr, wire);
@@ -227,9 +227,8 @@
   const callId = bytes(callValue, 'call ID', 16), sender = bytes(senderValue, 'sender device ID', 16);
   if (!Number.isSafeInteger(membershipEpoch) || membershipEpoch < 1 || membershipEpoch > Number.MAX_SAFE_INTEGER)
     throw new RangeError('Call membership epoch must be a positive safe integer.');
-  // Header plus fragment per record: 46 bytes of header, never more than the 900-byte
-  // object bound in total.
-  const capacity = packetRecords.length + Math.ceil(packetRecords.length / 100) * 46 + 46 * 4096;
+  // Header plus fragment per record: 46 bytes of SRMO header per record (each record >= 100 bytes).
+  const capacity = packetRecords.length + Math.ceil(packetRecords.length / 99) * 46 + 64;
   const inputPtr = alloc(packetRecords.length), callPtr = alloc(16), senderPtr = alloc(16), outputPtr = alloc(capacity);
   try {
     write(inputPtr, packetRecords); write(callPtr, callId); write(senderPtr, sender);
@@ -1378,7 +1377,7 @@
       }
       return Object.freeze({
         get phase() { ensureOpen(); const value = exports.serein_core_call_lifecycle_phase(handle); if (value < 0 || value > 5) throw new Error('Shared call lifecycle returned an invalid phase.'); return phaseNames[value]; },
-        get connectedElapsedMs() { ensureOpen(); const value = exports.serein_core_call_lifecycle_connected_elapsed_ms(handle, monotonicMilliseconds()); return value < 0 ? null : value; },
+        get connectedElapsedMs() { ensureOpen(); const value = exports.serein_core_call_lifecycle_connected_elapsed_ms(handle, monotonicMilliseconds()); return value < 0n ? null : Number(value); },
         inviteDelivered(deviceId) { withDevice(deviceId, 'serein_core_call_lifecycle_invite_delivered'); },
         answerWon(deviceId) { withDevice(deviceId, 'serein_core_call_lifecycle_answer_won'); },
         peerIdentityVerified() { ensureOpen(); status(exports.serein_core_call_lifecycle_peer_identity_verified(handle), 'Peer identity gate'); },
